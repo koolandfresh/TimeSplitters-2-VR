@@ -1,0 +1,1933 @@
+/*
+ * hle_d3d8_vertex.c -- vertex buffer draws and vertex shader constants,
+ * forwarded to the shadow device.
+ *
+ * Part of shadow mode (hle_d3d8.c, RECOMP_HLE_D3D8=shadow). Every replacement
+ * runs the title's own body first.
+ *
+ * A vertex buffer is a guest X_D3DVertexBuffer (Common, Data, Lock): Data is
+ * physical, so the vertices are read at guest 0x80000000 + Data, like texels
+ * (Cxbx-Reloaded, GetDataFromXboxResource). Rather than mirror buffers on the
+ * host, each draw hands the vertices it needs to the host's UP draws, the same
+ * path DrawVerticesUP takes (hle_d3d8.c).
+ *
+ * DrawIndexedVertices takes a pointer to 16-bit indices and adds the base
+ * vertex index set with SetIndices (Cxbx-Reloaded, Direct3D9.cpp). Burnout 2's
+ * XDK symbols do not name SetIndices, but every DrawIndexedVertices calls
+ * CDevice_SetStateVB with it (7,188 of each in a profiled minute): the lifted
+ * DrawIndexedVertices pushes the device's base index, and SetStateVB multiplies
+ * its argument by the stride and adds the buffer's Data when it sets the
+ * vertex array offsets. So the base is captured there. A title whose symbols
+ * do not name that function -- or name only the stdcall CDevice_SetStateVB_8,
+ * `this` on the stack -- never updates it; the first indexed buffer draw
+ * without it says so once, and draws with base 0.
+ *
+ * The host binds one stream, stream 0. A vertex program that reads another
+ * one -- Outrun 2's road takes v13 from stream 1 -- has those registers copied
+ * in beside each stream 0 vertex (shadow_expand_vertices in hle_d3d8.c),
+ * which finds them through hle_d3d8_stream_vertices below at the first
+ * vertex each buffer draw passes along. FVF draws use only stream 0.
+ *
+ * Vertex shader constants arrive through fastcall setters: register in ecx,
+ * data in edx, and for the NotInline pair a count of floats on the stack.
+ * The register is already 0..191, the host's range; Cxbx-Reloaded subtracts
+ * 96 on the way in only because its shared setter adds it back.
+ *
+ * XDK 3925 has only that shared setter, D3DDevice_SetVertexShaderConstant,
+ * and it is the exception to the line above: its register is -96-based and
+ * the XDK biases it itself, so the replacement at the bottom of this file
+ * adds 96 to reach the same range the fastcall ones already arrive in.
+ */
+#include "platform/xbox_winnt.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hle.h"
+
+#include "d3d8_xbox.h"
+#include "d3d8_vsh.h"
+#include "hle_d3d8_record.h"
+#include "xbox_vr.h"         /* gun draws: faces a title adds to a held gun */
+
+/* From hle_d3d8.c. */
+IDirect3DDevice8 *hle_d3d8_shadow_device(void);
+void hle_d3d8_shadow_draw(uint32_t xpt, uint32_t count, const void *verts,
+                          uint32_t stride, int from_buffer);
+void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *idx,
+                                  const void *verts, uint32_t stride, int from_buffer);
+void hle_d3d8_shadow_set_first_vertex(uint32_t first);
+void hle_d3d8_apply_pending_textures(void);   /* hle_d3d8_texture.c */
+void hle_d3d8_apply_pending_constants(void);  /* below */
+void hle_d3d8_texture_queue_reach(uint32_t addr);         /* hle_d3d8_texture.c */
+void hle_d3d8_texture_queue_flush(void);
+int  hle_d3d8_texture_queue_span(uint32_t lo, uint32_t hi);
+static uint32_t push_position(void);
+static int pb_on(void);
+int  hle_d3d8_pb_inline_on(void);
+
+/* Textures the XDK flushes at CDevice_SetStateVB bound by the walk, when it
+ * reaches them, rather than at the call (hle_d3d8_texture_queue_span).
+ * RECOMP_HLE_D3D8_TEX_BY_WALK=0 binds them at the call. */
+static int textures_by_walk(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_TEX_BY_WALK", 1);
+    return on && pb_on() && hle_d3d8_pb_inline_on();
+}
+
+#define CONTIG_BASE 0x80000000u
+#define CONTIG_SIZE (64u * 1024u * 1024u)    /* kernel.h XBOX_CONTIG_SIZE */
+#define MAX_CONSTANT_REGISTERS 192
+
+static uint32_t g_stream0_vb;        /* guest X_D3DVertexBuffer */
+static uint32_t g_stream0_stride;
+static uint32_t g_stream_vb[16], g_stream_stride[16];   /* every stream, 0 included */
+static uint32_t g_base_vertex;
+static int      g_base_vertex_seen;  /* CDevice_SetStateVB has run */
+static int      g_in_notinline;      /* inside SetVertexShaderConstantNotInline */
+static unsigned long g_skip_no_stream, g_skip_range;
+
+/* Vertex arrays the title programs itself, through BeginPush and EndPush.
+ *
+ * NV097_SET_VERTEX_DATA_ARRAY_FORMAT (0x1760 + 4i) gives attribute i its
+ * format and its own stride, NV097_SET_VERTEX_DATA_ARRAY_OFFSET (0x1720 + 4i)
+ * its own physical address. The XDK writes both from its stream and
+ * declaration state in CDevice_SetStateVB. A title may push its own instead
+ * and then call DrawVertices or DrawIndexedVertices: TimeSplitters: Future
+ * Perfect draws its models that way, every attribute in an array of its own,
+ * after selecting a declaration that matches. Stream 0 then describes
+ * whatever the last XDK-path draw used, and reading the draw's vertices from
+ * it gave a 24-byte vertex buffer to 28- to 36-byte layouts -- every model in
+ * the 2401 intro cutscene skipped as "stride", or drawn as shards.
+ *
+ * BeginPush runs CDevice_SetStateVB first, so the XDK's own arrays are
+ * written before the title's and the title's are what the GPU uses until the
+ * XDK has reason to write its own again: a new declaration
+ * (hle_d3d8_push_arrays_off, from the vertex shader selection in hle_d3d8.c)
+ * or a new stream. Until then each draw is gathered from the pushed arrays
+ * (push_gather) into one vertex laid out as the selected declaration says. */
+static uint32_t g_push_fmt[16], g_push_off[16];
+static uint32_t g_push_known;          /* attributes pushed since the last reset */
+static int      g_push_active;
+static unsigned long g_push_draws, g_push_failed;
+
+uint32_t hle_d3d8_shadow_program_object(void);   /* hle_d3d8.c */
+static int guest_readable(uint32_t va, uint64_t bytes);
+
+void hle_d3d8_push_arrays_off(void)
+{
+    g_push_active = 0;
+    g_push_known = 0;
+}
+
+/* Bytes of one X_D3DVSDT element: the low nibble is the type, the high one
+ * the component count (FLOAT 2, D3DCOLOR 0, NORMSHORT 1, PBYTE 4, SHORT 5,
+ * NORMPACKED3 6). 0 for a format this cannot size. */
+static UINT vsdt_bytes(uint32_t format)
+{
+    UINT count = (format >> 4) & 0xFu;
+
+    if (format == 0x72u)                 /* FLOAT2H: three floats */
+        return 12u;
+    switch (format & 0xFu) {
+    case 2:  return 4u * count;
+    case 0:
+    case 4:  return count;
+    case 1:
+    case 5:  return 2u * count;
+    case 6:  return 4u;
+    default: return 0u;
+    }
+}
+
+/* The commands between BeginPush's pointer and EndPush's: only the vertex
+ * array formats and offsets are kept. Stops at anything that is not a method
+ * header (a jump has no business inside one push). */
+static void push_scan(uint32_t start, uint32_t end)
+{
+    uint32_t va = start, pushed = 0;
+
+    while (va + 4u <= end) {
+        uint32_t w = HLE_MEM32(va);
+        uint32_t count, method, i;
+        int noninc;
+
+        va += 4u;
+        if ((w & 0xFFFF0003u) == 0x00020000u || (w & 3u) == 2u)
+            continue;                    /* return, call */
+        if ((w & 0x00030003u) != 0u || (w & 0xE0000000u) == 0x20000000u)
+            break;                       /* a jump, or not a command */
+        count = (w >> 18) & 0x7FFu;
+        method = w & 0x1FFCu;
+        noninc = (w & 0xE0000000u) == 0x40000000u;
+        for (i = 0; i < count && va + 4u <= end; i++, va += 4u) {
+            uint32_t m = noninc ? method : method + i * 4u;
+            uint32_t value = HLE_MEM32(va);
+
+            if (m >= 0x1720u && m < 0x1760u) {
+                g_push_off[(m - 0x1720u) / 4u] = value;
+                pushed |= 1u << ((m - 0x1720u) / 4u);
+            } else if (m >= 0x1760u && m < 0x17A0u) {
+                g_push_fmt[(m - 0x1760u) / 4u] = value;
+                pushed |= 1u << ((m - 0x1760u) / 4u);
+            }
+        }
+    }
+    if (pushed) {
+        static int said;
+        g_push_known |= pushed;
+        g_push_active = 1;
+        if (!said++)
+            fprintf(stderr, "[HLE-D3D8] the title pushes its own vertex arrays (BeginPush, "
+                    "attributes 0x%04X); its draws are gathered from them until the next "
+                    "declaration or stream\n", pushed);
+    }
+}
+
+/* hle_d3d8.c's D3DDevice_EndPush hands every push here: the commands from
+ * where the device's push pointer still points (what BeginPush handed out;
+ * BeginStateBig does not advance it) to where EndPush takes it back. */
+void hle_d3d8_push_arrays_scan(uint32_t start, uint32_t end)
+{
+    if (hle_d3d8_shadow_device() && start && end > start && end - start <= 0x10000u &&
+        guest_readable(start, end - start))
+        push_scan(start, end);
+}
+
+/* The vertices the GPU fetches for indices first .. first + vertices - 1 when
+ * the title's pushed arrays are in force: every register of the selected
+ * declaration read from its own array (address + index * stride) and laid
+ * out at its declared offset, so the rest of the draw path sees an ordinary
+ * stream 0 vertex. A register no push described stays zero. NULL (counted)
+ * when there is no declaration to lay them out by. */
+/* Inline vertices (SET_BEGIN_END ... INLINE_ARRAY ...) gathered the same way:
+ * `inl` holds them packed, every enabled attribute in order. NULL for arrays
+ * in guest memory. */
+static const uint8_t *g_gather_inline;
+static uint32_t       g_gather_inline_bytes;
+
+static uint8_t *push_gather_from(const uint32_t off[16], const uint32_t fmt[16],
+                                 uint32_t known, uint32_t first, uint32_t vertices,
+                                 uint32_t *stride);
+
+static uint8_t *push_gather(uint32_t first, uint32_t vertices, uint32_t *stride)
+{
+    return push_gather_from(g_push_off, g_push_fmt, g_push_known, first, vertices, stride);
+}
+
+static uint8_t *push_gather_from(const uint32_t off[16], const uint32_t fmt[16],
+                                 uint32_t known, uint32_t first, uint32_t vertices,
+                                 uint32_t *stride)
+{
+    uint32_t object = hle_d3d8_shadow_program_object(), extent = 0, i, v;
+    uint32_t inl_off[16], inl_size = 0;
+    uint8_t *out;
+
+    if (!object || !vertices || !guest_readable(object, 20u + 16u * 16u))
+        return NULL;
+    for (i = 0; i < 16u; i++) {
+        uint32_t attr = object + 20u + i * 16u, format = HLE_MEM32(attr + 8u);
+        UINT size;
+
+        if (format <= 0x02u)
+            continue;
+        if (!(size = vsdt_bytes(format)))
+            return NULL;
+        if (HLE_MEM32(attr + 4u) + size > extent)
+            extent = HLE_MEM32(attr + 4u) + size;
+    }
+    if (!extent || extent > 256u)
+        return NULL;
+    if (g_gather_inline) {
+        /* Inline: each enabled attribute packed after the previous one. */
+        for (i = 0; i < 16u; i++) {
+            inl_off[i] = inl_size;
+            if ((known & (1u << i)) && (fmt[i] & 0xFFu) > 0x02u)
+                inl_size += vsdt_bytes(fmt[i] & 0xFFu);
+        }
+        if (!inl_size || (uint64_t)(first + vertices) * inl_size > g_gather_inline_bytes)
+            return NULL;
+    }
+    out = calloc((size_t)vertices, extent);
+    if (!out)
+        return NULL;
+    for (i = 0; i < 16u; i++) {
+        uint32_t attr = object + 20u + i * 16u, format = HLE_MEM32(attr + 8u);
+        uint32_t offset = HLE_MEM32(attr + 4u), pushed = fmt[i];
+        uint32_t pstride = pushed >> 8, va = (off[i] & 0x7FFFFFFFu) | CONTIG_BASE;
+        UINT size, psize;
+
+        if (format <= 0x02u || !(known & (1u << i)) || (pushed & 0xFFu) <= 0x02u)
+            continue;
+        size = vsdt_bytes(format);
+        psize = vsdt_bytes(pushed & 0xFFu);
+        if (psize && psize < size)
+            size = psize;
+        if ((pushed & 0xFFu) != format) {
+            static int said;
+            if (said++ < 4)
+                fprintf(stderr, "[HLE-D3D8] pushed vertex array %u is format 0x%02X, the "
+                        "declaration says 0x%02X; read as the declaration\n",
+                        i, pushed & 0xFFu, format);
+        }
+        if (g_gather_inline) {
+            for (v = 0; v < vertices; v++)
+                memcpy(out + (size_t)v * extent + offset,
+                       g_gather_inline + (size_t)(first + v) * inl_size + inl_off[i], size);
+            continue;
+        }
+        if (!guest_readable(va, (uint64_t)(first + vertices - 1u) * pstride + size)) {
+            g_push_failed++;
+            continue;
+        }
+        for (v = 0; v < vertices; v++)
+            memcpy(out + (size_t)v * extent + offset,
+                   HLE_PTR(va + (first + v) * pstride), size);
+    }
+    *stride = extent;
+    return out;
+}
+
+/* ------------------------------------------------------------------------
+ * Vertex shader constants the title writes into the push buffer itself.
+ *
+ * Need for Speed Underground 2 never calls a SetVertexShaderConstant for its
+ * object transforms: its renderer (0x000A2EA7 and the code around it) takes
+ * the device's push pointer, writes SET_TRANSFORM_CONSTANT_LOAD (0x1EA4) and
+ * SET_TRANSFORM_CONSTANT (0x0B80) with the matrices, and moves the pointer
+ * on. Nothing executes the push buffer here, so every object was drawn with
+ * whatever c96..c99 last held -- the front end's 2D identity -- and the race
+ * came out as triangles stretched across the screen.
+ *
+ * So before each draw the push buffer is walked from where the last walk
+ * stopped to the device's put pointer (the first word of the device, as
+ * D3DDevice_BeginStateBig reads it), following jumps, one level of calls and
+ * returns, and the constant loads in it are applied in order. That is what
+ * the NV2A would have loaded by the time it reached the draw, whoever wrote
+ * the commands -- the XDK's own SetVertexShaderConstant writes are in there
+ * too, and replaying them again in order changes nothing. The viewport pair
+ * (58, 59) is left to shadow mode, which keeps its own, while the title has
+ * not freed it (X_D3DSCM_NORESERVEDCONSTANTS). Anything that is not
+ * a command header ends the walk and resynchronises at the put pointer.
+ * RECOMP_HLE_D3D8_PB_CONSTANTS=0 turns it off.
+ * ------------------------------------------------------------------------ */
+HLE_IMPORT_VAR(D3D_g_pDevice);
+int xbox_EnvSwitch(const char *name, int default_on);   /* xbox_memory_layout.c */
+
+#define PB_CONST_LOAD   0x1EA4u
+#define PB_CONST_FIRST  0x0B80u
+#define PB_CONST_END    0x0C00u
+#define PB_MAX_WORDS    (4u * 1024u * 1024u)
+/* Jumps one walk may follow. Each is the buffer wrapping or a detour into a
+ * segment built ahead of time and back: Turok: Evolution jumps into a
+ * prebuilt segment for every model it draws and back out of it, two jumps
+ * a model. At the old limit of 8 every walk over more than four models gave
+ * up and resynchronised at the put pointer, so the models after the fourth
+ * lost their matrices -- enemies drawn as slabs of sky -- and the walk's
+ * share of a frame's draws. A loop is still caught by PB_MAX_WORDS. */
+#define PB_MAX_JUMPS    4096
+
+static uint32_t g_pb_scan;              /* next unscanned word (VA); 0 = resync */
+static uint32_t g_pb_load;              /* the NV2A's constant load pointer */
+static float    g_pb_cur[4];
+static float    g_pb_run[MAX_CONSTANT_REGISTERS][4];
+static int      g_pb_run_first = -1, g_pb_run_count;
+static unsigned long g_pb_constants, g_pb_resyncs, g_pb_walks;
+
+static void pb_flush(void)
+{
+    if (g_pb_run_first >= 0 && g_pb_run_count > 0)
+        host_vsh_set_constant(g_pb_run_first, &g_pb_run[0][0], g_pb_run_count);
+    g_pb_run_first = -1;
+    g_pb_run_count = 0;
+}
+
+int hle_d3d8_reserved_constants_free(void);   /* hle_d3d8.c */
+
+static void pb_constant(uint32_t reg, const float v[4])
+{
+    /* 58 and 59 are the viewport, shadow mode's own -- unless the title has
+     * taken them (X_D3DSCM_NORESERVEDCONSTANTS): Gladius puts two rows of a
+     * skinning bone there, and dropped, every vertex on that bone was
+     * transformed by the viewport instead. */
+    if (reg >= MAX_CONSTANT_REGISTERS ||
+        ((reg == 58u || reg == 59u) && !hle_d3d8_reserved_constants_free())) {
+        pb_flush();
+        return;
+    }
+    if (g_pb_run_first < 0 || (uint32_t)(g_pb_run_first + g_pb_run_count) != reg ||
+        g_pb_run_count >= MAX_CONSTANT_REGISTERS) {
+        pb_flush();
+        g_pb_run_first = (int)reg;
+    }
+    memcpy(g_pb_run[g_pb_run_count++], v, sizeof g_pb_run[0]);
+    g_pb_constants++;
+}
+
+/* The NV2A's transform-program memory, as the title writes it itself:
+ * SET_TRANSFORM_PROGRAM_LOAD sets the slot the next instruction goes to,
+ * the 32 SET_TRANSFORM_PROGRAM methods each carry one of an instruction's
+ * four words (method / 4 % 4) and the fourth moves on to the next slot, and
+ * SET_TRANSFORM_PROGRAM_START names the slot a draw runs from. The XDK's own
+ * loads (replaced calls) are mirrored too, so the memory stays whole, but only
+ * a start the title wrote is handed on: the XDK's are the API's selections,
+ * which hle_d3d8.c has already seen. A program runs to the instruction whose
+ * final flag (bit 0 of its fourth word) is set. */
+#define PB_PROG_FIRST   0x0B00u
+#define PB_PROG_END     0x0B80u
+#define PB_PROG_LOAD    0x1E9Cu
+#define PB_PROG_START   0x1EA0u
+#define PB_PROG_SLOTS   136u
+static uint32_t g_pb_prog[PB_PROG_SLOTS][4];
+static uint32_t g_pb_prog_load;
+void hle_d3d8_pb_program_started(const DWORD *microcode, int count);   /* hle_d3d8.c */
+
+static void pb_program_method(uint32_t m, uint32_t v, int replaced)
+{
+    if (m == PB_PROG_LOAD) {
+        g_pb_prog_load = v;
+    } else if (m == PB_PROG_START) {
+        uint32_t end = v;
+
+        if (replaced || v >= PB_PROG_SLOTS)
+            return;
+        while (end < PB_PROG_SLOTS - 1u && !(g_pb_prog[end][3] & 1u))
+            end++;
+        hle_d3d8_pb_program_started((const DWORD *)g_pb_prog[v], (int)(end - v + 1u));
+    } else if (m >= PB_PROG_FIRST && m < PB_PROG_END && g_pb_prog_load < PB_PROG_SLOTS) {
+        uint32_t word = ((m - PB_PROG_FIRST) / 4u) & 3u;
+
+        g_pb_prog[g_pb_prog_load][word] = v;
+        if (word == 3u)
+            g_pb_prog_load++;
+    }
+}
+
+static void pb_method(uint32_t method, uint32_t value)
+{
+    if (method == PB_CONST_LOAD) {
+        g_pb_load = value;
+    } else if (method >= PB_CONST_FIRST && method < PB_CONST_END) {
+        uint32_t comp = ((method - PB_CONST_FIRST) / 4u) & 3u;
+
+        memcpy(&g_pb_cur[comp], &value, sizeof value);
+        if (comp == 3u)
+            pb_constant(g_pb_load++, g_pb_cur);
+    }
+}
+
+static int pb_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_CONSTANTS", 1);
+    return on;
+}
+
+/* Immediate-mode vertices the title writes into the push buffer itself
+ * (hle_d3d8.c, hle_d3d8_pb_inline_method): SET_BEGIN_END and the
+ * SET_VERTEX_DATA* family, 0x1880-0x1AFF. Halo 2's LTCG build inlines
+ * D3DDevice_Begin, SetVertexData2f and End at every use, so its loading screen
+ * and movie quads exist nowhere but here. */
+#define PB_BEGIN_END        0x17FCu
+#define PB_VDATA_FIRST      0x1880u
+#define PB_VDATA_END        0x1B00u
+int  hle_d3d8_pb_inline_on(void);
+void hle_d3d8_pb_inline_method(uint32_t method, uint32_t value);
+
+/* ...and a stage's texture, SET_TEXTURE_OFFSET / _FORMAT (0x1B00 and 0x1B04,
+ * 64 bytes a stage, four stages), which the same build writes inline too. */
+#define PB_TEX_FIRST        0x1B00u
+#define PB_TEX_END          0x1C00u
+
+/* ...and array draws: SET_VERTEX_DATA_ARRAY_OFFSET / _FORMAT (0x1720, 0x1760,
+ * 16 each) and, inside a begin/end pair, ARRAY_ELEMENT16 (0x1800, two indices a
+ * word), ARRAY_ELEMENT32 (0x1808), DRAW_ARRAYS (0x1810: count-1 in the top
+ * byte, the first vertex below) and INLINE_ARRAY (0x1818, packed vertices).
+ * Halo 2's menu draws its 3D scene that way: ~150 million index words in
+ * 100 s, none of them from a call this file replaces. */
+#define PB_ARRAYS_FIRST     0x1720u
+#define PB_ARRAYS_END       0x17A0u
+#define PB_ELEM16           0x1800u
+#define PB_ELEM32           0x1808u
+#define PB_DRAW_ARRAYS      0x1810u
+#define PB_INLINE_ARRAY     0x1818u
+
+static int pb_array_method(uint32_t method)
+{
+    return (method >= PB_ARRAYS_FIRST && method < PB_ARRAYS_END) ||
+           method == PB_ELEM16 || method == PB_ELEM32 ||
+           method == PB_DRAW_ARRAYS || method == PB_INLINE_ARRAY;
+}
+
+/* ...and the simple render states (depth, blend, colour mask, stencil:
+ * 0x0300-0x0388 and SWATHWIDTH 0x09F8), stored in the render-state array as
+ * the replaced SetRenderState_Simple stores them (hle_d3d8_state.c) -- for an
+ * LTCG title only, which writes them inline at every use. Elsewhere the same
+ * methods also carry the XDK's own transient changes (a colour mask, depth
+ * mask or polygon offset set and put back around an internal operation),
+ * which are hardware state, not the title's: stored in the array the XDK
+ * itself reads, they broke TimeSplitters 2's front end. */
+int hle_d3d8_state_store_simple(uint32_t method, uint32_t value);
+int  hle_d3d8_title_ltcg(void);
+int  hle_d3d8_simple_states_by_walk(void);   /* below */
+/* ...and the title's own clears: SET_ZSTENCIL_CLEAR_VALUE (0x1D8C),
+ * SET_COLOR_CLEAR_VALUE (0x1D90), CLEAR_SURFACE (0x1D94, which clears) and
+ * SET_CLEAR_RECT_HORIZONTAL / _VERTICAL (0x1D98, 0x1D9C). */
+void hle_d3d8_pb_clear(uint32_t surface, uint32_t color, uint32_t zstencil,
+                       uint32_t horizontal, uint32_t vertical);
+#define PB_CLEAR_FIRST      0x1D8Cu
+#define PB_CLEAR_END        0x1DA0u
+#define PB_CLEAR_SURFACE    0x1D94u
+static uint32_t g_clear_reg[5];
+
+/* ...and the render-target surface, SET_SURFACE_COLOR_OFFSET (0x0210) and
+ * SET_SURFACE_ZETA_OFFSET (0x0214), for a depth switch the title made
+ * without a call this file replaces (hle_d3d8_pb_surface). */
+void hle_d3d8_pb_surface(uint32_t color, uint32_t zeta);
+/* ...and a visibility test's methods, SET_ZPASS_PIXEL_COUNT_ENABLE (0x17CC)
+ * and GET_REPORT (0x17D0): Begin / EndVisibilityTest write them, and a title
+ * may write them inline. */
+void hle_d3d8_pb_zpass(uint32_t enable);
+void hle_d3d8_pb_report(uint32_t value);
+#define PB_ZPASS_ENABLE     0x17CCu
+#define PB_GET_REPORT       0x17D0u
+#define PB_SURFACE_COLOR    0x0210u
+#define PB_SURFACE_ZETA     0x0214u
+static uint32_t g_surface_color;
+
+/* RECOMP_PB_SURFACE_TRACE=<first>-<last>: the surface (0x0200-0x021C) and
+ * clear methods the walk passes over in those swaps, in order. For telling
+ * which depth surface a clear reached on the console. */
+unsigned long hle_d3d8_shadow_swaps(void);
+static int pb_surface_trace(void)
+{
+    static int parsed;
+    static unsigned long lo = 1, hi = 0;
+    unsigned long now;
+
+    if (!parsed) {
+        const char *e = getenv("RECOMP_PB_SURFACE_TRACE");
+        parsed = 1;
+        if (e && sscanf(e, "%lu-%lu", &lo, &hi) < 2)
+            hi = lo;
+    }
+    if (hi < lo)
+        return 0;
+    now = hle_d3d8_shadow_swaps();
+    return now >= lo && now <= hi;
+}
+
+/* RECOMP_PB_TRACE=<first>-<last>: every method the walk passes over in
+ * those swaps -- address, method, value, and whether a replaced call wrote
+ * it -- plus each jump, call and return it follows. Verbose: one swap of a
+ * busy title is tens of thousands of lines. For what the title itself put in
+ * the push buffer around a draw that comes out wrong. */
+static int pb_trace(void)
+{
+    static int parsed;
+    static unsigned long lo = 1, hi = 0;
+    unsigned long now;
+
+    if (!parsed) {
+        const char *e = getenv("RECOMP_PB_TRACE");
+        parsed = 1;
+        if (e && sscanf(e, "%lu-%lu", &lo, &hi) < 2)
+            hi = lo;
+    }
+    if (hi < lo)
+        return 0;
+    now = hle_d3d8_shadow_swaps();
+    return now >= lo && now <= hi;
+}
+
+#define PB_SIMPLE_FIRST     0x0300u
+#define PB_SIMPLE_END       0x038Cu
+#define PB_SWATH            0x09F8u
+
+static int pb_inline_method(uint32_t method)
+{
+    return method == PB_BEGIN_END || (method >= PB_VDATA_FIRST && method < PB_VDATA_END) ||
+           (method >= PB_TEX_FIRST && method < PB_TEX_END && (method & 0x3Cu) <= 0x04u);
+}
+
+/* The walk's own copy of the vertex arrays. Not g_push_*: the XDK's own draw
+ * code writes these methods for every title, and the replaced draws decide
+ * by g_push_active how to read their vertices -- which must not change
+ * because a walk went past. */
+static uint32_t g_w_off[16], g_w_fmt[16], g_w_known;
+static uint32_t g_w_prim, *g_w_idx, g_w_nidx, g_w_cidx, *g_w_inl, g_w_ninl, g_w_cinl;
+static int      g_w_group;
+static unsigned long g_w_draws, g_w_failed;
+/* Set while hle_d3d8_push_skip() walks a replaced call's own writes: state is
+ * applied, but its vertices and draws are left to the replacement. */
+static int      g_w_nodraw;
+
+static int w_grow(uint32_t **buf, uint32_t *cap, uint32_t need)
+{
+    if (need <= *cap)
+        return 1;
+    {
+        uint32_t want = need * 2u < 4096u ? 4096u : need * 2u;
+        uint32_t *g = (uint32_t *)realloc(*buf, (size_t)want * 4u);
+        if (!g)
+            return 0;
+        *buf = g;
+        *cap = want;
+    }
+    return 1;
+}
+
+static void w_index(uint32_t i)
+{
+    if (g_w_nidx < (1u << 22) && w_grow(&g_w_idx, &g_w_cidx, g_w_nidx + 1u))
+        g_w_idx[g_w_nidx++] = i;
+}
+
+int  hle_d3d8_draw_registers(uint32_t xpt, uint32_t nverts, const float (*verts)[16][4],
+                             const uint16_t *idx, uint32_t nidx);
+void hle_d3d8_current_registers(float out[16][4]);
+
+/* One attribute as the NV2A reads it into a float4 input register, from its
+ * SET_VERTEX_DATA_ARRAY_FORMAT: type in bits 0-3, component count in 4-7.
+ * Components it does not supply keep (0, 0, 0, 1). */
+static void w_convert(uint32_t fmt, const uint8_t *src, float out[4])
+{
+    uint32_t type = fmt & 0xFu, n = (fmt >> 4) & 0xFu, k;
+    float v[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    switch (type) {
+    case 2:                                          /* F */
+        for (k = 0; k < n && k < 4u; k++)
+            memcpy(&v[k], src + 4u * k, 4u);
+        break;
+    case 0:                                          /* UB_D3D: B, G, R, A */
+        if (n == 4u) {
+            v[0] = src[2] / 255.0f; v[1] = src[1] / 255.0f;
+            v[2] = src[0] / 255.0f; v[3] = src[3] / 255.0f;
+            break;
+        }
+        /* fall through: fewer than four, in order */
+    case 4:                                          /* UB_OGL */
+        for (k = 0; k < n && k < 4u; k++)
+            v[k] = src[k] / 255.0f;
+        break;
+    case 1:                                          /* S1: normalised short */
+        for (k = 0; k < n && k < 4u; k++) {
+            int16_t x;
+            memcpy(&x, src + 2u * k, 2u);
+            v[k] = x < 0 ? x / 32768.0f : x / 32767.0f;
+        }
+        break;
+    case 5:                                          /* S32K: short as is */
+        for (k = 0; k < n && k < 4u; k++) {
+            int16_t x;
+            memcpy(&x, src + 2u * k, 2u);
+            v[k] = (float)x;
+        }
+        break;
+    case 6: {                                        /* CMP: 11:11:10 signed */
+        uint32_t w;
+        memcpy(&w, src, 4u);
+        v[0] = (float)((int32_t)(w << 21) >> 21) / 1023.0f;
+        v[1] = (float)((int32_t)(w << 10) >> 21) / 1023.0f;
+        v[2] = (float)((int32_t)w >> 22) / 511.0f;
+        break;
+    }
+    default:
+        return;
+    }
+    memcpy(out, v, sizeof v);
+}
+
+/* `vertices` vertices from `first` as sixteen input registers, from the walk's
+ * arrays (or the packed inline vertices when `inl`). NULL when an array cannot
+ * be read. */
+static float (*w_gather_regs(uint32_t first, uint32_t vertices, const uint8_t *inl,
+                             uint32_t inl_bytes))[16][4]
+{
+    float (*out)[16][4], cur[16][4];
+    uint32_t i, v, packed = 0, at[16];
+
+    if (!vertices)
+        return NULL;
+    for (i = 0; i < 16u; i++) {
+        at[i] = packed;
+        if ((g_w_known & (1u << i)) && (g_w_fmt[i] & 0xF0u))
+            packed += vsdt_bytes(g_w_fmt[i] & 0xFFu);
+    }
+    if (inl && (!packed || (uint64_t)(first + vertices) * packed > inl_bytes))
+        return NULL;
+    out = malloc((size_t)vertices * sizeof *out);
+    if (!out)
+        return NULL;
+    hle_d3d8_current_registers(cur);
+    for (v = 0; v < vertices; v++)
+        memcpy(out[v], cur, sizeof cur);
+    for (i = 0; i < 16u; i++) {
+        uint32_t fmt = g_w_fmt[i], stride = fmt >> 8, size;
+        uint32_t va = (g_w_off[i] & 0x7FFFFFFFu) | CONTIG_BASE;
+
+        if (!(g_w_known & (1u << i)) || !(fmt & 0xF0u) || !(size = vsdt_bytes(fmt & 0xFFu)))
+            continue;
+        if (inl) {
+            for (v = 0; v < vertices; v++)
+                w_convert(fmt, inl + (size_t)(first + v) * packed + at[i], out[v][i]);
+            continue;
+        }
+        if (!guest_readable(va, (uint64_t)(first + vertices - 1u) * stride + size)) {
+            free(out);
+            return NULL;
+        }
+        for (v = 0; v < vertices; v++)
+            w_convert(fmt, (const uint8_t *)HLE_PTR(va + (first + v) * stride), out[v][i]);
+    }
+    return out;
+}
+
+static void w_group_end(void)
+{
+    uint32_t stride, i, lo = 0xFFFFFFFFu, hi = 0;
+    uint8_t *gathered;
+
+    /* RECOMP_PB_TRACE as well: each pushed draw's range, every attribute's
+     * array (physical offset and NV097 format word) and the first vertex's
+     * position, for a draw whose geometry comes out wrong. */
+    if (pb_trace()) {
+        uint32_t a, l = 0xFFFFFFFFu, h = 0;
+        for (a = 0; a < g_w_nidx; a++) {
+            if (g_w_idx[a] < l) l = g_w_idx[a];
+            if (g_w_idx[a] > h) h = g_w_idx[a];
+        }
+        fprintf(stderr, "[PB swap %lu] draw prim %u: %u indices (%u..%u), %u inline words;",
+                hle_d3d8_shadow_swaps(), g_w_prim, g_w_nidx, l, h, g_w_ninl);
+        for (a = 0; a < 16u; a++)
+            if ((g_w_known & (1u << a)) && (g_w_fmt[a] & 0xF0u))
+                fprintf(stderr, " v%u@0x%08X/0x%X", a, g_w_off[a], g_w_fmt[a]);
+        if ((g_w_known & 1u) && (g_w_fmt[0] & 0xFFu) == 0x32u && g_w_nidx &&
+            guest_readable((g_w_off[0] & 0x7FFFFFFFu) | CONTIG_BASE, 12u)) {
+            const float *f = (const float *)HLE_PTR(((g_w_off[0] & 0x7FFFFFFFu) | CONTIG_BASE) +
+                                                    l * (g_w_fmt[0] >> 8));
+            fprintf(stderr, " | v0[%u] = %g %g %g", l, f[0], f[1], f[2]);
+        }
+        pb_flush();
+        hle_d3d8_device_sync("a draw traced");
+        {
+            const float *c = d3d8_vsh_constants();
+            if (c)
+                fprintf(stderr, " | c154 %g %g %g %g c100 %g %g %g %g c101.w %g c102.w %g",
+                        c[154 * 4], c[154 * 4 + 1], c[154 * 4 + 2], c[154 * 4 + 3],
+                        c[100 * 4], c[100 * 4 + 1], c[100 * 4 + 2], c[100 * 4 + 3],
+                        c[101 * 4 + 3], c[102 * 4 + 3]);
+        }
+        fprintf(stderr, "\n");
+    }
+
+    if (g_w_nidx) {
+        uint16_t *rebased;
+        for (i = 0; i < g_w_nidx; i++) {
+            if (g_w_idx[i] < lo) lo = g_w_idx[i];
+            if (g_w_idx[i] > hi) hi = g_w_idx[i];
+        }
+        if (hi - lo >= 0xFFFFu) {
+            g_w_failed++;
+            return;
+        }
+        {   /* under a vertex program: the registers, as the NV2A reads them */
+            float (*regs)[16][4] = w_gather_regs(lo, hi - lo + 1u, NULL, 0);
+            uint16_t *rb = regs ? (uint16_t *)malloc((size_t)g_w_nidx * sizeof *rb) : NULL;
+            int drawn = 0;
+            if (rb) {
+                for (i = 0; i < g_w_nidx; i++)
+                    rb[i] = (uint16_t)(g_w_idx[i] - lo);
+                drawn = hle_d3d8_draw_registers(g_w_prim, hi - lo + 1u,
+                                                (const float (*)[16][4])regs, rb, g_w_nidx);
+            }
+            free(rb);
+            free(regs);
+            if (drawn) {
+                g_w_draws++;
+                return;
+            }
+        }
+        gathered = push_gather_from(g_w_off, g_w_fmt, g_w_known, lo, hi - lo + 1u, &stride);
+        rebased = (uint16_t *)malloc((size_t)g_w_nidx * sizeof *rebased);
+        if (gathered && rebased) {
+            for (i = 0; i < g_w_nidx; i++)
+                rebased[i] = (uint16_t)(g_w_idx[i] - lo);
+            hle_d3d8_shadow_draw_indexed(g_w_prim, g_w_nidx, rebased, gathered, stride, 0);
+            g_w_draws++;
+        } else {
+            g_w_failed++;
+        }
+        free(gathered);
+        free(rebased);
+    } else if (g_w_ninl) {
+        uint32_t packed = 0;
+        for (i = 0; i < 16u; i++)
+            if ((g_w_known & (1u << i)) && (g_w_fmt[i] & 0xFFu) > 0x02u)
+                packed += vsdt_bytes(g_w_fmt[i] & 0xFFu);
+        if (!packed || (g_w_ninl * 4u) % packed) {
+            g_w_failed++;
+            return;
+        }
+        {
+            float (*regs)[16][4] = w_gather_regs(0, g_w_ninl * 4u / packed,
+                                                 (const uint8_t *)g_w_inl, g_w_ninl * 4u);
+            int drawn = regs && hle_d3d8_draw_registers(g_w_prim, g_w_ninl * 4u / packed,
+                                                        (const float (*)[16][4])regs, NULL, 0);
+            free(regs);
+            if (drawn) {
+                g_w_draws++;
+                return;
+            }
+        }
+        g_gather_inline = (const uint8_t *)g_w_inl;
+        g_gather_inline_bytes = g_w_ninl * 4u;
+        gathered = push_gather_from(g_w_off, g_w_fmt, g_w_known, 0,
+                                    g_w_ninl * 4u / packed, &stride);
+        g_gather_inline = NULL;
+        if (gathered) {
+            hle_d3d8_shadow_draw(g_w_prim, g_w_ninl * 4u / packed, gathered, stride, 0);
+            free(gathered);
+            g_w_draws++;
+        } else {
+            g_w_failed++;
+        }
+    }
+}
+
+static void pb_array_apply(uint32_t m, uint32_t v)
+{
+    if (m >= PB_ARRAYS_FIRST && m < PB_ARRAYS_FIRST + 0x40u) {
+        g_w_off[(m - PB_ARRAYS_FIRST) / 4u] = v;
+        g_w_known |= 1u << ((m - PB_ARRAYS_FIRST) / 4u);
+    } else if (m >= PB_ARRAYS_FIRST + 0x40u && m < PB_ARRAYS_END) {
+        g_w_fmt[(m - PB_ARRAYS_FIRST - 0x40u) / 4u] = v;
+        g_w_known |= 1u << ((m - PB_ARRAYS_FIRST - 0x40u) / 4u);
+    } else if (!g_w_group) {
+        return;                          /* elements outside begin/end: nothing */
+    } else if (m == PB_ELEM16) {
+        w_index(v & 0xFFFFu);
+        w_index(v >> 16);
+    } else if (m == PB_ELEM32) {
+        w_index(v);
+    } else if (m == PB_DRAW_ARRAYS) {
+        uint32_t first = v & 0x00FFFFFFu, n = (v >> 24) + 1u, k;
+        for (k = 0; k < n; k++)
+            w_index(first + k);
+    } else if (m == PB_INLINE_ARRAY) {
+        if (g_w_ninl < (1u << 22) && w_grow(&g_w_inl, &g_w_cinl, g_w_ninl + 1u))
+            g_w_inl[g_w_ninl++] = v;
+    }
+}
+
+static void pb_array_begin_end(uint32_t v)
+{
+    if (v) {
+        g_w_prim = v;
+        g_w_nidx = g_w_ninl = 0;
+        g_w_group = 1;
+    } else if (g_w_group) {
+        w_group_end();
+        g_w_group = 0;
+        g_w_nidx = g_w_ninl = 0;
+        if (g_w_draws && (g_w_draws == 1 || (g_w_draws % 50000u) == 0))
+            fprintf(stderr, "[HLE-D3D8] push buffer array draws: %lu drawn, %lu not "
+                    "(no declaration or layout to read them by)\n", g_w_draws, g_w_failed);
+    }
+}
+
+/* Set while a walk runs on this thread: its draws are the title's own. */
+static RECOMP_TLS int walking;
+
+int hle_d3d8_pb_walking(void)
+{
+    return walking;
+}
+
+/* Simple render states SetRenderState_Simple wrote into the push buffer, for
+ * the walk to store when it reaches them (hle_d3d8_simple_states_by_walk).
+ * Only these: the same methods also carry the XDK's own transient changes,
+ * which must not reach the state array (above). Whatever a walk did not meet
+ * -- a resync, a span it never read -- is stored when the walk ends, which is
+ * still after everything pushed before it. */
+#define SIMPLE_QUEUE 64u
+static struct { uint32_t lo, hi, method, value; } g_simple_q[SIMPLE_QUEUE];
+static uint32_t g_simple_n;
+static unsigned long g_simple_by_walk;
+
+int hle_d3d8_queue_simple_state(uint32_t lo, uint32_t hi, uint32_t method, uint32_t value)
+{
+    if (!hle_d3d8_simple_states_by_walk() || g_simple_n >= SIMPLE_QUEUE)
+        return 0;
+    g_simple_q[g_simple_n].lo = lo;
+    g_simple_q[g_simple_n].hi = hi;
+    g_simple_q[g_simple_n].method = method;
+    g_simple_q[g_simple_n].value = value;
+    g_simple_n++;
+    g_simple_by_walk++;
+    return 1;
+}
+
+/* A simple-state method the walk met at addr: stored if an API call put it
+ * there. A range that wrapped round the buffer has hi below lo. */
+static void walk_simple_state(uint32_t addr, uint32_t method)
+{
+    uint32_t i;
+
+    for (i = 0; i < g_simple_n; i++) {
+        uint32_t lo = g_simple_q[i].lo, hi = g_simple_q[i].hi;
+        int in = lo <= hi ? (addr >= lo && addr < hi) : (addr >= lo || addr < hi);
+
+        if (!in || g_simple_q[i].method != method)
+            continue;
+        (void)hle_d3d8_state_store_simple(method, g_simple_q[i].value);
+        g_simple_n--;
+        memmove(&g_simple_q[i], &g_simple_q[i + 1], (g_simple_n - i) * sizeof g_simple_q[0]);
+        return;
+    }
+}
+
+static void flush_simple_states(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < g_simple_n; i++)
+        (void)hle_d3d8_state_store_simple(g_simple_q[i].method, g_simple_q[i].value);
+    g_simple_n = 0;
+}
+
+/* RECOMP_HLE_D3D8_PB_SKIP_RUNS (default on): hle_d3d8_push_constants_sync. */
+static int skip_runs(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_SKIP_RUNS", 1);
+    return on;
+}
+
+void hle_d3d8_push_constants_sync(void)
+{
+    uint32_t device, put, va, ret = 0, words = 0;
+    int jumps = 0;
+    int inl = hle_d3d8_pb_inline_on();
+    /* Not re-entrant: an immediate-mode draw from the walk goes through
+     * hle_d3d8_shadow_draw, which syncs before drawing. The walk in progress
+     * is already applying everything in order, so the nested call has
+     * nothing to do -- and starting again from g_pb_scan, which only moves
+     * when a walk ends, would replay the same span and recurse until the
+     * stack ran out. Per thread, as the walk is. */
+    if (walking)
+        return;
+
+    if (!pb_on() || !hle_var_D3D_g_pDevice || !hle_d3d8_shadow_device())
+        return;
+    device = HLE_MEM32(hle_var_D3D_g_pDevice);
+    if (!device || !guest_readable(device, 4u))
+        return;
+    put = HLE_MEM32(device);
+    if (!put || !guest_readable(put, 4u))
+        return;
+    if (!g_pb_scan) {
+        g_pb_scan = put;
+        return;
+    }
+    g_pb_walks++;
+    walking = 1;
+    va = g_pb_scan;
+    while (va != put) {
+        uint32_t w, count, method, i;
+
+        if (!guest_readable(va, 4u) || ++words > PB_MAX_WORDS)
+            goto resync;
+        w = HLE_MEM32(va);
+        if ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u) {
+            /* A jump: the buffer wrapping, or a segment change. */
+            uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu) : (w & 0x1FFFFFFCu);
+            if (++jumps > PB_MAX_JUMPS)
+                goto resync;
+            if (pb_trace())
+                fprintf(stderr, "[PB swap %lu] 0x%08X jump -> 0x%08X\n",
+                        hle_d3d8_shadow_swaps(), va, CONTIG_BASE | (target & 0x0FFFFFFFu));
+            va = CONTIG_BASE | (target & 0x0FFFFFFFu);
+            continue;
+        }
+        if ((w & 3u) == 2u) {             /* a call, one level deep */
+            if (ret)
+                goto resync;
+            ret = va + 4u;
+            va = CONTIG_BASE | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
+            if (pb_trace())
+                fprintf(stderr, "[PB swap %lu] call -> 0x%08X\n", hle_d3d8_shadow_swaps(), va);
+            continue;
+        }
+        if (w == 0x00020000u) {           /* return */
+            if (!ret)
+                goto resync;
+            va = ret;
+            ret = 0;
+            continue;
+        }
+        if ((w & 0xA0030003u) != 0u)      /* not a method header */
+            goto resync;
+        count = (w >> 18) & 0x7FFu;
+        method = w & 0x1FFCu;
+        if (inl)
+            hle_d3d8_texture_queue_reach(va);
+        if (pb_trace()) {
+            uint32_t k;
+            for (k = 0; k < count && k < 64u && guest_readable(va + 4u + 4u * k, 4u); k++)
+                fprintf(stderr, "[PB swap %lu] 0x%08X method 0x%04X = 0x%08X%s\n",
+                        hle_d3d8_shadow_swaps(), va, (w & 0x40000000u) ? method : method + 4u * k,
+                        HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
+            if (count > 64u)
+                fprintf(stderr, "[PB swap %lu] 0x%08X ... %u more\n", hle_d3d8_shadow_swaps(),
+                        va, count - 64u);
+        }
+        /* A replaced call's own draw data -- its index words, its inline
+         * vertices -- written as one method over and over (a
+         * non-incrementing header): the replacement draws it, and no
+         * method below matches these, so the run is stepped over whole
+         * rather than word by word. About 75 words a draw in TimeSplitters
+         * 2, a third of the walk's time on the Quest (30 Nov profile).
+         * RECOMP_HLE_D3D8_PB_SKIP_RUNS=0 visits every word as before. */
+        if (inl && g_w_nodraw && (w & 0x40000000u) &&
+            (method == PB_ELEM16 || method == PB_ELEM32 || method == PB_DRAW_ARRAYS ||
+             method == PB_INLINE_ARRAY) && skip_runs()) {
+            if (!guest_readable(va + 4u, 4ull * count))
+                goto resync;
+            va += 4u + 4u * count;
+            words += count;
+            continue;
+        }
+        if (inl && ((method + 4u * count > PB_PROG_FIRST && method < PB_PROG_END) ||
+                    method == PB_PROG_LOAD || method == PB_PROG_START) &&
+            guest_readable(va + 4u, 4ull * count)) {
+            uint32_t k;
+            pb_flush();                  /* a start applies from here on */
+            for (k = 0; k < count; k++)
+                pb_program_method((w & 0x40000000u) ? method : method + 4u * k,
+                                  HLE_MEM32(va + 4u + 4u * k), g_w_nodraw);
+        }
+        /* Visibility tests: SET_ZPASS_PIXEL_COUNT_ENABLE opens and closes the
+         * count, GET_REPORT names the slot it is written to (hle_d3d8.c). */
+        if (inl && method + 4u * count > PB_ZPASS_ENABLE && method <= PB_GET_REPORT &&
+            guest_readable(va + 4u, 4ull * count)) {
+            uint32_t k;
+            for (k = 0; k < count; k++) {
+                uint32_t m = (w & 0x40000000u) ? method : method + 4u * k;
+                if (m == PB_ZPASS_ENABLE) {
+                    pb_flush();
+                    hle_d3d8_pb_zpass(HLE_MEM32(va + 4u + 4u * k));
+                } else if (m == PB_GET_REPORT) {
+                    hle_d3d8_pb_report(HLE_MEM32(va + 4u + 4u * k));
+                }
+            }
+        }
+        if (inl && method + 4u * count > PB_SURFACE_COLOR && method <= PB_SURFACE_ZETA &&
+            guest_readable(va + 4u, 4ull * count)) {
+            uint32_t k;
+            for (k = 0; k < count; k++) {
+                uint32_t m = (w & 0x40000000u) ? method : method + 4u * k;
+                if (m == PB_SURFACE_COLOR)
+                    g_surface_color = HLE_MEM32(va + 4u + 4u * k);
+                else if (m == PB_SURFACE_ZETA && !g_w_nodraw) {
+                    pb_flush();
+                    hle_d3d8_pb_surface(g_surface_color, HLE_MEM32(va + 4u + 4u * k));
+                }
+            }
+        }
+        if (pb_surface_trace() && method + 4u * count > 0x0200u && method < 0x0220u) {
+            uint32_t k;
+            for (k = 0; k < count && guest_readable(va + 4u + 4u * k, 4u); k++)
+                fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
+                        hle_d3d8_shadow_swaps(), (w & 0x40000000u) ? method : method + 4u * k,
+                        HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
+        }
+        if (method == PB_CONST_LOAD || (method + 4u * count > PB_CONST_FIRST &&
+                                        method < PB_CONST_END) ||
+            (inl && (method == PB_BEGIN_END || (method + 4u * count > PB_VDATA_FIRST &&
+                                                method < PB_TEX_END) ||
+                     (method + 4u * count > PB_ARRAYS_FIRST && method < PB_ARRAYS_END) ||
+                     (method >= PB_ELEM16 && method <= PB_INLINE_ARRAY) ||
+                     (method + 4u * count > PB_SIMPLE_FIRST && method < PB_SIMPLE_END) ||
+                     (method + 4u * count > PB_CLEAR_FIRST && method < PB_CLEAR_END) ||
+                     method == PB_SWATH))) {
+            int noninc = (w & 0x40000000u) != 0u;
+
+            if (!guest_readable(va + 4u, 4ull * count))
+                goto resync;
+            for (i = 0; i < count; i++) {
+                uint32_t m = noninc ? method : method + 4u * i;
+                uint32_t v = HLE_MEM32(va + 4u + 4u * i);
+                if (inl && ((m >= PB_SIMPLE_FIRST && m < PB_SIMPLE_END) || m == PB_SWATH)) {
+                    if (!g_w_nodraw && hle_d3d8_title_ltcg())
+                        (void)hle_d3d8_state_store_simple(m, v);
+                    else
+                        walk_simple_state(va + 4u + 4u * i, m);
+                } else if (inl && m >= PB_CLEAR_FIRST && m < PB_CLEAR_END) {
+                    g_clear_reg[(m - PB_CLEAR_FIRST) / 4u] = v;
+                    if (pb_surface_trace())
+                        fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
+                                hle_d3d8_shadow_swaps(), m, v,
+                                g_w_nodraw ? " (replaced call)" : "");
+                    if (m == PB_CLEAR_SURFACE && !g_w_nodraw) {
+                        pb_flush();
+                        hle_d3d8_pb_clear(v, g_clear_reg[1], g_clear_reg[0],
+                                          g_clear_reg[3], g_clear_reg[4]);
+                    }
+                } else if (inl && g_w_nodraw && (pb_inline_method(m) ||
+                                                 m == PB_ELEM16 || m == PB_ELEM32 ||
+                                                 m == PB_DRAW_ARRAYS || m == PB_INLINE_ARRAY)) {
+                    /* a replaced call's own draw: it draws, not the walk */
+                } else if (inl && pb_array_method(m)) {
+                    pb_flush();
+                    pb_array_apply(m, v);
+                } else if (inl && pb_inline_method(m)) {
+                    pb_flush();     /* constants first: they precede it */
+                    if (m == PB_BEGIN_END)
+                        pb_array_begin_end(v);
+                    hle_d3d8_pb_inline_method(m, v);
+                } else {
+                    pb_method(m, v);
+                }
+            }
+        }
+        va += 4u + 4u * count;
+        words += count;
+    }
+    pb_flush();
+    flush_simple_states();
+    hle_d3d8_texture_queue_flush();
+    g_pb_scan = put;
+    walking = 0;
+    return;
+resync:
+    walking = 0;
+    pb_flush();
+    flush_simple_states();
+    hle_d3d8_texture_queue_flush();
+    g_pb_resyncs++;
+    {
+        static int said;
+        if (said++ < 3)
+            fprintf(stderr, "[HLE-D3D8] push buffer constants: walk from 0x%08X lost its "
+                    "way at 0x%08X (word 0x%08X); resynchronised at 0x%08X "
+                    "(%lu constants applied over %lu walks so far)\n", g_pb_scan, va,
+                    guest_readable(va, 4u) ? HLE_MEM32(va) : 0u, put, g_pb_constants,
+                    g_pb_walks);
+    }
+    g_pb_scan = put;
+}
+
+/* Title RAM or the contiguous window. */
+static int guest_readable(uint32_t va, uint64_t bytes)
+{
+    if (va >= 0x00010000u && (uint64_t)va + bytes <= g_xbox_total_ram)
+        return 1;
+    return va >= CONTIG_BASE && (uint64_t)va + bytes <= (uint64_t)CONTIG_BASE + CONTIG_SIZE;
+}
+
+/* From hle_d3d8.c: the stream the selected program's vertices come from. */
+uint32_t hle_d3d8_shadow_base_stream(void);
+
+/* Host pointer to vertex `first` of the draw's own stream -- stream 0, or
+ * the one stream the selected program reads (hle_d3d8_shadow_base_stream) --
+ * for `vertices` vertices, with that stream's stride in *stride; NULL
+ * (counted) if there is no buffer or it would read outside the contiguous
+ * window. */
+static const void *stream0_vertices(uint32_t first, uint32_t vertices, uint32_t *stride)
+{
+    uint32_t base = hle_d3d8_shadow_base_stream();
+    uint32_t vb = base ? g_stream_vb[base] : g_stream0_vb;
+    uint32_t data, va;
+    uint64_t start, bytes;
+
+    *stride = base ? g_stream_stride[base] : g_stream0_stride;
+    if (!vb || !*stride || !guest_readable(vb, 12u)) {
+        g_skip_no_stream++;
+        return NULL;
+    }
+    data = HLE_MEM32(vb + 4u);
+    /* Where the title's own D3DVertexBuffer_Lock2 hands out the vertices. */
+    va = data | CONTIG_BASE;
+    start = (uint64_t)(va - CONTIG_BASE) + (uint64_t)first * *stride;
+    bytes = (uint64_t)vertices * *stride;
+    if (!data || start + bytes > CONTIG_SIZE) {
+        g_skip_range++;
+        return NULL;
+    }
+    return HLE_PTR(CONTIG_BASE + (uint32_t)start);
+}
+
+/* Host pointer to vertex `first` of any stream's buffer, for `vertices`
+ * vertices, with its stride; NULL if there is none or it would read outside
+ * the contiguous window. For the registers a program reads from streams other
+ * than 0, found at the same index as the stream 0 vertex they go with. */
+const void *hle_d3d8_stream_vertices(uint32_t stream, uint32_t first, uint32_t vertices,
+                                     uint32_t *stride)
+{
+    uint32_t vb, data;
+    uint64_t start, bytes;
+
+    if (stream >= 16u)
+        return NULL;
+    vb = g_stream_vb[stream];
+    *stride = g_stream_stride[stream];
+    if (!vb || !*stride || !guest_readable(vb, 12u))
+        return NULL;
+    data = HLE_MEM32(vb + 4u);
+    start = (uint64_t)((data | CONTIG_BASE) - CONTIG_BASE) + (uint64_t)first * *stride;
+    bytes = (uint64_t)vertices * *stride;
+    if (!data || start + bytes > CONTIG_SIZE)
+        return NULL;
+    return HLE_PTR(CONTIG_BASE + (uint32_t)start);
+}
+
+static void report(void)
+{
+    static DWORD last;
+    DWORD now = hle_d3d8_report_tick();
+
+    if (!last) {
+        last = now;
+    } else if (now - last >= 5000) {
+        fprintf(stderr, "[HLE-D3D8] shadow buffers: skipped %lu with no stream 0 buffer, "
+                "%lu out of range; %lu drawn from title-pushed arrays (%lu not)\n",
+                g_skip_no_stream, g_skip_range, g_push_draws, g_push_failed);
+        if (g_pb_walks)
+            fprintf(stderr, "[HLE-D3D8] push buffer constants: %lu applied over %lu walks, "
+                    "%lu resync(s)\n", g_pb_constants, g_pb_walks, g_pb_resyncs);
+        last = now;
+    }
+}
+
+HLE_ORIGINAL(D3DDevice_SetStreamSource);
+HLE_ORIGINAL(CDevice_SetStateVB);
+HLE_ORIGINAL(D3DDevice_DrawVertices);
+HLE_ORIGINAL(D3DDevice_DrawIndexedVertices);
+/* The one generic setter, on XDKs that predate the specialised forms. */
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstant);
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstant1);
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstant4);
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstantNotInline);
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstantNotInlineFast);
+
+static void first_call(int *seen, const char *name, uint32_t arg)
+{
+    if (!*seen) {
+        *seen = 1;
+        fprintf(stderr, "[HLE] %s(0x%X) replaced by name\n", name, arg);
+        fflush(stderr);
+    }
+}
+
+static int original_missing(void (*fn)(void), const char *name)
+{
+    if (fn)
+        return 0;
+    fprintf(stderr, "[HLE] %s: original body missing -- regenerate the lift\n", name);
+    return 1;
+}
+
+/* void D3DDevice_SetStreamSource(UINT StreamNumber,
+ *     D3DVertexBuffer *pStreamData, UINT Stride)                            */
+HLE_EXPORT(D3DDevice_SetStreamSource)
+{
+    static int seen;
+    uint32_t stream = HLE_ARG(0);
+    uint32_t vb = HLE_ARG(1), stride = HLE_ARG(2);
+
+    first_call(&seen, "D3DDevice_SetStreamSource", stream);
+    if (original_missing(hle_original_D3DDevice_SetStreamSource, "D3DDevice_SetStreamSource"))
+        HLE_RETURN(0x80004005u);
+    HLE_CALL_ORIGINAL(D3DDevice_SetStreamSource);
+    hle_d3d8_push_arrays_off();          /* the XDK writes its own arrays again */
+    if (stream == 0u) {
+        g_stream0_vb = vb;
+        g_stream0_stride = stride;
+    }
+    if (stream < 16u) {
+        g_stream_vb[stream] = vb;
+        g_stream_stride[stream] = stride;
+    }
+}
+
+/* void CDevice::SetStateVB(DWORD BaseVertexIndex) -- thiscall, D3D internal,
+ * called by every DrawIndexedVertices. */
+HLE_EXPORT(CDevice_SetStateVB)
+{
+    static int seen;
+    uint32_t base = HLE_ARG(0);
+
+    uint32_t before, after;
+
+    first_call(&seen, "CDevice_SetStateVB", base);
+    if (original_missing(hle_original_CDevice_SetStateVB, "CDevice_SetStateVB"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(CDevice_SetStateVB);
+    after = push_position();
+    g_base_vertex = base;
+    g_base_vertex_seen = 1;
+    /* The XDK's lazy state goes out here, textures among it: into the push
+     * buffer, where the walk binds them in the buffer's order
+     * (hle_d3d8_texture_queue_span), else at once. */
+    if (!(textures_by_walk() && before && after != before &&
+          hle_d3d8_texture_queue_span(before, after)))
+        hle_d3d8_apply_pending_textures();
+    hle_d3d8_apply_pending_constants();
+}
+
+void hle_d3d8_push_skip(void);
+
+RECOMP_TLS int g_hle_original_depth;
+
+/* ------------------------------------------------------------------------
+ * The points where the title learns the GPU has caught up.
+ *
+ * The walk reads a pushed draw's vertices from guest memory when it next
+ * runs, which is at the next replaced call -- and the GPU it stands in for
+ * reports everything consumed at once (the ack thread holds DMA_GET at PUT,
+ * the fence mirror holds the completed time at the submitted one). So a
+ * title that writes vertices, kicks them off, waits for the GPU and writes
+ * the next set into the same memory had the walk read only the last set, for
+ * every draw.
+ *
+ * Each of these XDK functions is where a submission is handed to the GPU or
+ * waited for, so the walk is brought up to date first, as at any replaced
+ * call -- unless it is reached from inside a replaced function's own body,
+ * whose writes that replacement accounts for itself (g_hle_original_depth).
+ * RECOMP_HLE_D3D8_PB_SYNC_WAITS=0 leaves them alone. */
+static unsigned long g_wait_syncs;
+
+static void wait_point(const char *name, int *seen)
+{
+    static int on = -1;
+
+    if (!*seen) {
+        *seen = 1;
+        fprintf(stderr, "[HLE] %s replaced by name: the push-buffer walk catches up "
+                "before the title hears from the GPU\n", name);
+    }
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_SYNC_WAITS", 1);
+    if (on && !g_hle_original_depth && hle_d3d8_pb_inline_on()) {
+        g_wait_syncs++;
+        hle_d3d8_push_constants_sync();
+    }
+}
+
+HLE_ORIGINAL(CDevice_KickOff);
+HLE_ORIGINAL(D3D_KickOffAndWaitForIdle);
+HLE_ORIGINAL(D3D_BlockOnTime);
+HLE_ORIGINAL(D3D_BlockOnResource);
+HLE_ORIGINAL(D3DResource_BlockUntilNotBusy);
+
+/* While the original body runs, a back edge answers the GPU's handshakes
+ * at once (xbox_NV2A_AckBegin, src/kernel/xbox_memory_layout.c): the body
+ * sets a flush bit and spins until the GPU clears it, and the ack thread's
+ * next pass could be a sleep away. */
+void xbox_NV2A_AckBegin(void);
+void xbox_NV2A_AckEnd(void);
+
+HLE_EXPORT(CDevice_KickOff)
+{
+    static int seen;
+    wait_point("CDevice_KickOff", &seen);
+    if (hle_original_CDevice_KickOff) {
+        xbox_NV2A_AckBegin();
+        HLE_CALL_ORIGINAL(CDevice_KickOff);
+        xbox_NV2A_AckEnd();
+    }
+}
+
+HLE_EXPORT(D3D_KickOffAndWaitForIdle)
+{
+    static int seen;
+    wait_point("D3D_KickOffAndWaitForIdle", &seen);
+    if (hle_original_D3D_KickOffAndWaitForIdle) {
+        xbox_NV2A_AckBegin();
+        HLE_CALL_ORIGINAL(D3D_KickOffAndWaitForIdle);
+        xbox_NV2A_AckEnd();
+    }
+}
+
+HLE_EXPORT(D3D_BlockOnTime)
+{
+    static int seen;
+    wait_point("D3D_BlockOnTime", &seen);
+    if (hle_original_D3D_BlockOnTime)
+        HLE_CALL_ORIGINAL(D3D_BlockOnTime);
+}
+
+HLE_EXPORT(D3D_BlockOnResource)
+{
+    static int seen;
+    wait_point("D3D_BlockOnResource", &seen);
+    if (hle_original_D3D_BlockOnResource)
+        HLE_CALL_ORIGINAL(D3D_BlockOnResource);
+}
+
+HLE_EXPORT(D3DResource_BlockUntilNotBusy)
+{
+    static int seen;
+    wait_point("D3DResource_BlockUntilNotBusy", &seen);
+    if (hle_original_D3DResource_BlockUntilNotBusy)
+        HLE_CALL_ORIGINAL(D3DResource_BlockUntilNotBusy);
+}
+
+/* A replaced draw with no stream buffer to read: its stream setup was
+ * inlined (Halo 2 writes SET_VERTEX_DATA_ARRAY_OFFSET itself), so the
+ * replacement has nothing to draw from, but the body has just written the
+ * arrays, the begin/end and its indices into the push buffer. The walk draws
+ * it from there, as it draws the title's inlined draws. 1 when it did. */
+static unsigned long g_walk_drawn_calls;
+
+static int walk_draws_it(void)
+{
+    uint32_t base, vb, stride;
+
+    if (g_push_active || !hle_d3d8_shadow_device() || !hle_d3d8_pb_inline_on())
+        return 0;
+    base = hle_d3d8_shadow_base_stream();
+    vb = base ? g_stream_vb[base] : g_stream0_vb;
+    stride = base ? g_stream_stride[base] : g_stream0_stride;
+    if (vb && stride && guest_readable(vb, 12u) && HLE_MEM32(vb + 4u))
+        return 0;
+    hle_d3d8_push_constants_sync();
+    if (++g_walk_drawn_calls == 1)
+        fprintf(stderr, "[HLE-D3D8] shadow buffers: a replaced draw with no stream "
+                "buffer is drawn from its push-buffer writes\n");
+    return 1;
+}
+
+/* void D3DDevice_DrawVertices(D3DPRIMITIVETYPE PrimitiveType,
+ *     UINT StartVertex, UINT VertexCount)                                   */
+HLE_EXPORT(D3DDevice_DrawVertices)
+{
+    static int seen;
+    uint32_t xpt = HLE_ARG(0);
+    uint32_t start = HLE_ARG(1), count = HLE_ARG(2);
+
+    first_call(&seen, "D3DDevice_DrawVertices", xpt);
+    if (original_missing(hle_original_D3DDevice_DrawVertices, "D3DDevice_DrawVertices"))
+        HLE_RETURN(0u);
+    HLE_CALL_ORIGINAL(D3DDevice_DrawVertices);
+    if (walk_draws_it())
+        return;
+    hle_d3d8_push_skip();   /* its own draw methods: drawn here, not by the walk */
+    if (hle_d3d8_shadow_device() && count && g_push_active) {
+        uint32_t stride;
+        uint8_t *gathered = push_gather(start, count, &stride);
+        if (gathered) {
+            hle_d3d8_shadow_draw(xpt, count, gathered, stride, 0);
+            free(gathered);
+            g_push_draws++;
+        } else {
+            g_push_failed++;
+        }
+        report();
+    } else if (hle_d3d8_shadow_device() && count) {
+        uint32_t stride;
+        const void *verts = stream0_vertices(start, count, &stride);
+        if (verts) {
+            hle_d3d8_shadow_set_first_vertex(start);
+            hle_d3d8_shadow_draw(xpt, count, verts, stride, 1);
+        }
+        report();
+    }
+}
+
+/* Faces a title adds to one of its held guns (xbox_vr_add_gun_faces): each
+ * is drawn after the gun-tagged triangle-list draw whose index list it is
+ * keyed by, through the same buffer at the same base vertex (every entry
+ * whose key matches, so one draw can carry several). Set at start-up,
+ * before the title draws. */
+#define GUN_FACES_MAX 64
+static struct {
+    uint32_t key_fnv, key_count;
+    const uint16_t *faces;
+    uint32_t count, lo, hi;
+    int said;
+} g_gun_faces[GUN_FACES_MAX];
+static unsigned g_gun_faces_n;
+
+void xbox_vr_add_gun_faces(uint32_t key_fnv, uint32_t key_count, const uint16_t *faces,
+                           uint32_t count)
+{
+    uint32_t i, lo = 0xFFFFu, hi = 0;
+
+    if (!faces || !key_count || count < 3u || count % 3u || g_gun_faces_n >= GUN_FACES_MAX)
+        return;
+    for (i = 0; i < count; i++) {
+        if (faces[i] < lo) lo = faces[i];
+        if (faces[i] > hi) hi = faces[i];
+    }
+    g_gun_faces[g_gun_faces_n].key_fnv = key_fnv;
+    g_gun_faces[g_gun_faces_n].key_count = key_count;
+    g_gun_faces[g_gun_faces_n].faces = faces;
+    g_gun_faces[g_gun_faces_n].count = count;
+    g_gun_faces[g_gun_faces_n].lo = lo;
+    g_gun_faces[g_gun_faces_n].hi = hi;
+    g_gun_faces_n++;
+}
+
+/* After a draw of `count` indices at `idx`: the faces keyed by it, if it is
+ * a gun's triangle list. Only a gun-tagged draw with a registered count is
+ * hashed. `pushed`: the draw was gathered from pushed arrays (no base
+ * vertex), as its own draw was. */
+static void gun_faces_after(uint32_t xpt, uint32_t count, const uint16_t *idx, int pushed)
+{
+    uint32_t h = 0, i, k;
+    int tag, hashed = 0;
+
+    if (!g_gun_faces_n || xpt != 5u)            /* Xbox D3DPT_TRIANGLELIST */
+        return;
+    tag = xbox_vr_draw_tag();
+    if (tag < XBOX_VR_TAG_GUN_RIGHT || tag > XBOX_VR_TAG_GUN_LEFT_PART)
+        return;
+    for (k = 0; k < g_gun_faces_n; k++) {
+        const uint16_t *f = g_gun_faces[k].faces;
+        uint32_t n = g_gun_faces[k].count, lo = g_gun_faces[k].lo;
+        uint32_t vertices = g_gun_faces[k].hi + 1u, stride;
+
+        if (g_gun_faces[k].key_count != count)
+            continue;
+        if (!hashed) {                          /* FNV-1a over the index bytes */
+            const uint8_t *b = (const uint8_t *)idx;
+            h = 0x811C9DC5u;
+            for (i = 0; i < count * 2u; i++)
+                h = (h ^ b[i]) * 0x01000193u;
+            hashed = 1;
+        }
+        if (g_gun_faces[k].key_fnv != h)
+            continue;
+        if (!g_gun_faces[k].said) {
+            g_gun_faces[k].said = 1;
+            fprintf(stderr, "[VR] gun faces: %u triangles drawn with a gun's draw "
+                    "(key %08X, %u indices)\n", n / 3u, h, count);
+        }
+        if (pushed) {
+            uint16_t *rebased = malloc((size_t)n * sizeof *rebased);
+            uint8_t *gathered = rebased ? push_gather(lo, vertices - lo, &stride) : NULL;
+
+            if (gathered) {
+                for (i = 0; i < n; i++)
+                    rebased[i] = (uint16_t)(f[i] - lo);
+                hle_d3d8_shadow_draw_indexed(xpt, n, rebased, gathered, stride, 0);
+            }
+            free(gathered);
+            free(rebased);
+        } else {
+            const void *verts = stream0_vertices(g_base_vertex, vertices, &stride);
+            if (verts) {
+                hle_d3d8_shadow_set_first_vertex(g_base_vertex);
+                hle_d3d8_shadow_draw_indexed(xpt, n, f, verts, stride, 1);
+            }
+        }
+    }
+}
+
+/* void D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE PrimitiveType,
+ *     UINT VertexCount, const WORD *pIndexData)                             */
+HLE_EXPORT(D3DDevice_DrawIndexedVertices)
+{
+    static int seen;
+    uint32_t xpt = HLE_ARG(0);
+    uint32_t count = HLE_ARG(1), index_va = HLE_ARG(2);
+
+    first_call(&seen, "D3DDevice_DrawIndexedVertices", xpt);
+    if (original_missing(hle_original_D3DDevice_DrawIndexedVertices,
+                         "D3DDevice_DrawIndexedVertices"))
+        HLE_RETURN(0u);
+    HLE_CALL_ORIGINAL(D3DDevice_DrawIndexedVertices);
+    if (walk_draws_it())
+        return;
+    hle_d3d8_push_skip();   /* its own draw methods: drawn here, not by the walk */
+    if (hle_d3d8_shadow_device() && count && index_va &&
+        guest_readable(index_va, (uint64_t)count * 2u)) {
+        const uint16_t *idx = (const uint16_t *)HLE_PTR(index_va);
+        uint32_t i, vertices = 0, vstride;
+        const void *verts;
+
+        for (i = 0; i < count; i++)
+            if ((uint32_t)idx[i] + 1u > vertices)
+                vertices = (uint32_t)idx[i] + 1u;
+        if (g_push_active) {
+            /* The pushed arrays carry no base vertex: the XDK applies one by
+             * rewriting its own offsets, which it has not done. Only the
+             * range the indices use is gathered, rebased to zero. */
+            uint32_t lo = 0xFFFFu, stride;
+            uint16_t *rebased = malloc((size_t)count * sizeof *rebased);
+            uint8_t *gathered = NULL;
+
+            for (i = 0; i < count; i++)
+                if (idx[i] < lo)
+                    lo = idx[i];
+            if (rebased)
+                gathered = push_gather(lo, vertices - lo, &stride);
+            if (gathered) {
+                for (i = 0; i < count; i++)
+                    rebased[i] = (uint16_t)(idx[i] - lo);
+                hle_d3d8_shadow_draw_indexed(xpt, count, rebased, gathered, stride, 0);
+                g_push_draws++;
+                gun_faces_after(xpt, count, idx, 1);
+            } else {
+                g_push_failed++;
+            }
+            free(gathered);
+            free(rebased);
+            report();
+            return;
+        }
+        if (!g_base_vertex_seen) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, "[HLE-D3D8] shadow buffers: CDevice_SetStateVB never "
+                        "ran; indexed buffer draws use base vertex 0\n");
+        }
+        verts = stream0_vertices(g_base_vertex, vertices, &vstride);
+        if (verts) {
+            hle_d3d8_shadow_set_first_vertex(g_base_vertex);
+            hle_d3d8_shadow_draw_indexed(xpt, count, idx, verts, vstride, 1);
+            gun_faces_after(xpt, count, idx, 0);
+        }
+        report();
+    }
+}
+
+static void forward_constants(uint32_t reg, uint32_t data, uint32_t count)
+{
+    if (!hle_d3d8_shadow_device() || !data || !count || reg >= MAX_CONSTANT_REGISTERS)
+        return;
+    if (count > MAX_CONSTANT_REGISTERS - reg)
+        count = MAX_CONSTANT_REGISTERS - reg;
+    if (!guest_readable(data, (uint64_t)count * 16u))
+        return;
+    if (pb_trace()) {
+        const float *f = (const float *)HLE_PTR(data);
+        fprintf(stderr, "[PB swap %lu] API constants c%u..c%u = %g %g %g %g ...\n",
+                hle_d3d8_shadow_swaps(), reg, reg + count - 1u, f[0], f[1], f[2], f[3]);
+    }
+    host_vsh_set_constant((int)reg, (const float *)HLE_PTR(data), (int)count);
+}
+
+/* Constants an API setter recorded without writing them into the push buffer.
+ *
+ * Some XDK builds keep a constant set through the API in the device and write
+ * it to the push buffer only when the XDK next draws, as SetTexture does.
+ * Until then the title's own pushed draws run with what the registers held.
+ * Turok: Evolution (4627) sets the next character's transform (c96..c99)
+ * through the API while a tree trunk it pushed itself, with its own pushed
+ * transform, is still to be drawn; applied at once, the trunk was drawn with
+ * Turok's transform and stood out of his back in the opening cutscene.
+ *
+ * So a setter that writes its constants into the push buffer leaves them to
+ * the walk, which applies them in the buffer's order (api_constants). One
+ * whose body leaves the push buffer where it was (nothing written: the build
+ * keeps it for later) has its values held here and applied at the next draw
+ * an API call makes or at CDevice_SetStateVB -- the points
+ * hle_d3d8_apply_pending_textures marks too.
+ * RECOMP_HLE_D3D8_LAZY_CONSTANTS=0 applies every one at once, as before. */
+static float    g_pending_c[MAX_CONSTANT_REGISTERS][4];
+static uint8_t  g_pending_c_mark[MAX_CONSTANT_REGISTERS];
+static int      g_pending_c_any;
+static unsigned long g_constants_deferred, g_constants_immediate, g_constants_by_walk;
+
+static uint32_t push_position(void)
+{
+    uint32_t device = hle_var_D3D_g_pDevice ? HLE_MEM32(hle_var_D3D_g_pDevice) : 0u;
+
+    return device && guest_readable(device, 4u) ? HLE_MEM32(device) : 0u;
+}
+
+/* Where the XDK's next push-buffer write goes, 0 when unknown: a setter that
+ * moves it wrote its state into the buffer, for the walk to apply in order. */
+uint32_t hle_d3d8_push_position(void)
+{
+    return push_position();
+}
+
+/* Simple render states (SetRenderState_Simple: alpha test, blend enable and
+ * the other states with one NV2A method each) stored into the title's state
+ * array by the walk, in the push buffer's order, rather than at call time.
+ * The call writes its method into the buffer; stored at once, it overtook a
+ * draw the title had reserved space for earlier in the buffer and filled in
+ * afterwards. Turok: Evolution turns alpha test and blending off for its next
+ * object while the last grass clump it pushed itself is still queued: drawn
+ * with them off, the clump's transparent texels came out as black slabs
+ * beside the path. RECOMP_HLE_D3D8_RS_BY_WALK=0 stores at call time. */
+int hle_d3d8_simple_states_by_walk(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_RS_BY_WALK", 1);
+    return on && pb_on() && hle_d3d8_pb_inline_on();
+}
+
+static int lazy_constants_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_HLE_D3D8_LAZY_CONSTANTS", 1);
+    return on;
+}
+
+/* After a setter's own body: at once, or held, by whether the body wrote. */
+static void api_constants(uint32_t reg, uint32_t data, uint32_t count, uint32_t push_before)
+{
+    uint32_t i;
+
+    if (!lazy_constants_on() || !push_before) {
+        g_constants_immediate++;
+        forward_constants(reg, data, count);
+        return;
+    }
+    if (push_position() != push_before) {
+        /* The body wrote them into the push buffer, where the walk applies
+         * them in the buffer's order, which is the GPU's. Applied here, at
+         * call time, they overtook what the title had already reserved
+         * space for earlier in the buffer and filled in after this call:
+         * Turok: Evolution's tree trunk took the next character's transform
+         * and stood out of Turok's back in the opening cutscene. */
+        if (pb_on()) {
+            g_constants_by_walk++;
+            if (pb_trace())
+                fprintf(stderr, "[PB swap %lu] API constants c%u..c%u written to the push "
+                        "buffer at 0x%08X: applied by the walk\n", hle_d3d8_shadow_swaps(),
+                        reg, reg + count - 1u, push_before);
+            return;
+        }
+        g_constants_immediate++;
+        forward_constants(reg, data, count);
+        return;
+    }
+    if (!hle_d3d8_shadow_device() || !data || !count || reg >= MAX_CONSTANT_REGISTERS)
+        return;
+    if (count > MAX_CONSTANT_REGISTERS - reg)
+        count = MAX_CONSTANT_REGISTERS - reg;
+    if (!guest_readable(data, (uint64_t)count * 16u))
+        return;
+    if (pb_trace()) {
+        const float *f = (const float *)HLE_PTR(data);
+        fprintf(stderr, "[PB swap %lu] API constants c%u..c%u held for the next API draw = "
+                "%g %g %g %g ...\n", hle_d3d8_shadow_swaps(), reg, reg + count - 1u,
+                f[0], f[1], f[2], f[3]);
+    }
+    memcpy(g_pending_c[reg], HLE_PTR(data), (size_t)count * 16u);
+    for (i = 0; i < count; i++)
+        g_pending_c_mark[reg + i] = 1;
+    g_pending_c_any = 1;
+    if (g_constants_deferred++ == 0)
+        fprintf(stderr, "[HLE-D3D8] this XDK holds API vertex shader constants until it "
+                "next draws; so does the host (RECOMP_HLE_D3D8_LAZY_CONSTANTS=0 to apply "
+                "them at once)\n");
+}
+
+void hle_d3d8_apply_pending_constants(void)
+{
+    uint32_t r, first;
+
+    if (!g_pending_c_any)
+        return;
+    for (r = 0; r < MAX_CONSTANT_REGISTERS; r++) {
+        if (!g_pending_c_mark[r])
+            continue;
+        for (first = r; r < MAX_CONSTANT_REGISTERS && g_pending_c_mark[r]; r++)
+            g_pending_c_mark[r] = 0;
+        host_vsh_set_constant((int)first, g_pending_c[first], (int)(r - first));
+    }
+    g_pending_c_any = 0;
+}
+
+/* void __fastcall D3DDevice_SetVertexShaderConstant1(int Register,
+ *     const void *pConstantData) -- one register.                           */
+HLE_EXPORT(D3DDevice_SetVertexShaderConstant1)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg = g_ecx;
+    uint32_t data = g_edx;
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstant1", reg);
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstant1,
+                         "D3DDevice_SetVertexShaderConstant1"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstant1);
+    api_constants(reg, data, 1u, before);
+}
+
+/* void __fastcall D3DDevice_SetVertexShaderConstant1Fast(int Register,
+ *     const void *pConstantData) -- one register, without the checks.
+ *
+ * Some builds have only this form of the single-register setter, beside
+ * NotInlineFast: XGRA, Doom 3 and Breakdown name no other, and Outrun 2 has
+ * both. Unreplaced, every constant a title set this way stayed zero on the
+ * host, and a program that transforms its position by one drew nothing --
+ * XGRA's movie quad reached the host every frame and came out black. */
+HLE_ORIGINAL(D3DDevice_SetVertexShaderConstant1Fast);
+HLE_EXPORT(D3DDevice_SetVertexShaderConstant1Fast)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg = g_ecx;
+    uint32_t data = g_edx;
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstant1Fast", reg);
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstant1Fast,
+                         "D3DDevice_SetVertexShaderConstant1Fast"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstant1Fast);
+    api_constants(reg, data, 1u, before);
+}
+
+/* void __fastcall D3DDevice_SetVertexShaderConstant4(int Register,
+ *     const void *pConstantData) -- four registers.                         */
+HLE_EXPORT(D3DDevice_SetVertexShaderConstant4)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg = g_ecx;
+    uint32_t data = g_edx;
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstant4", reg);
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstant4,
+                         "D3DDevice_SetVertexShaderConstant4"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstant4);
+    api_constants(reg, data, 4u, before);
+}
+
+/* void __fastcall D3DDevice_SetVertexShaderConstantNotInline(int Register,
+ *     const void *pConstantData, DWORD ConstantCount) -- ConstantCount counts
+ * floats (Cxbx-Reloaded divides it by 4). A count that is not a multiple of
+ * four drops the last, partial register here; the XDK passes whole ones.
+ *
+ * Burnout 2's NotInline calls NotInlineFast (through its thunk), so the inner
+ * call does not forward and this one does, once. */
+HLE_EXPORT(D3DDevice_SetVertexShaderConstantNotInline)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg = g_ecx;
+    uint32_t data = g_edx, floats = HLE_ARG(0);
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstantNotInline", reg);
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstantNotInline,
+                         "D3DDevice_SetVertexShaderConstantNotInline"))
+        HLE_RETURN(0u);
+    before = push_position();
+    g_in_notinline++;
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstantNotInline);
+    g_in_notinline--;
+    api_constants(reg, data, floats / 4u, before);
+}
+
+/* The same, the XDK's faster variant.                                        */
+HLE_EXPORT(D3DDevice_SetVertexShaderConstantNotInlineFast)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg = g_ecx;
+    uint32_t data = g_edx, floats = HLE_ARG(0);
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstantNotInlineFast", reg);
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstantNotInlineFast,
+                         "D3DDevice_SetVertexShaderConstantNotInlineFast"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstantNotInlineFast);
+    if (!g_in_notinline)
+        api_constants(reg, data, floats / 4u, before);
+}
+
+/* void __stdcall D3DDevice_SetVertexShaderConstant(INT Register,
+ *     const void *pConstantData, DWORD ConstantCount)
+ *
+ * The one generic setter, on an XDK that predates the specialised forms.
+ * Max Payne is XDK 3925: its D3D8 exports this and none of Constant1,
+ * Constant4, NotInline or NotInlineFast, so a title there sets every vertex
+ * shader constant through a function nothing replaced, and the host saw none
+ * of them.
+ *
+ * ConstantCount counts registers here, not floats -- it is the plain D3D8
+ * signature. NotInline's float count is the odd one out, not this.
+ *
+ * Register is -96-based and biased here, which the specialised forms are not.
+ * 3925 starts `mov edx,[ebp+8]; add edx,0x60`, applying the bias itself, while
+ * 4721's Constant4 writes its ecx straight into the push buffer and indexes
+ * its shadow array with it unchanged. host_vsh_set_constant wants the same
+ * 0-based index the specialised forms hand it, so the bias has to be added
+ * here or every constant lands 96 registers low -- silently, because the
+ * range check below would still pass for most of them.
+ *
+ * The arguments are logged for the first few calls: this has not yet been
+ * seen to run (Max Payne reaches no vertex shader in the frames it renders),
+ * so the log is the evidence that the reading above is right.
+ */
+#define XBOX_VSH_CONSTANT_BIAS 96u
+
+HLE_EXPORT(D3DDevice_SetVertexShaderConstant)
+{
+    static int seen;
+    uint32_t before;
+    uint32_t reg   = HLE_ARG(0) + XBOX_VSH_CONSTANT_BIAS;
+    uint32_t data  = HLE_ARG(1);
+    uint32_t count = HLE_ARG(2);
+
+    first_call(&seen, "D3DDevice_SetVertexShaderConstant", reg);
+    {
+        static int notes;
+        if (notes < 4) {
+            notes++;
+            fprintf(stderr, "[HLE-D3D8] SetVertexShaderConstant(reg=%d, data=0x%08X,"
+                    " count=%u) -> host register %u; ecx=0x%08X edx=0x%08X\n",
+                    (int)HLE_ARG(0), data, count, reg, g_ecx, g_edx);
+            fflush(stderr);
+        }
+    }
+    if (original_missing(hle_original_D3DDevice_SetVertexShaderConstant,
+                         "D3DDevice_SetVertexShaderConstant"))
+        HLE_RETURN(0u);
+    before = push_position();
+    HLE_CALL_ORIGINAL(D3DDevice_SetVertexShaderConstant);
+    api_constants(reg, data, count, before);
+}
+
+/* Walk what a replaced call's own body just wrote, without drawing it. For
+ * the replacements that draw themselves (Begin, End, SetVertexData*,
+ * DrawVertices, DrawIndexedVertices, ...): the walk must not draw their
+ * vertices a second time, but the state the body writes on the way -- the
+ * vertex array offsets and formats the XDK's SetStateVB flushes, constants,
+ * simple render states -- is what the next inlined draw reads. Skipping the
+ * span outright, as this did, lost that state: Halo 2 inlines its stream
+ * setup, and every array draw after a replaced draw read stale arrays.
+ * RECOMP_HLE_D3D8_PB_SKIP_WALK=0 skips the span as before. */
+void hle_d3d8_push_skip(void)
+{
+    uint32_t device, put;
+    static int walk = -1;
+
+    if (!g_pb_scan || !hle_var_D3D_g_pDevice)
+        return;
+    if (walk < 0)
+        walk = xbox_EnvSwitch("RECOMP_HLE_D3D8_PB_SKIP_WALK", 1);
+    if (walk && !g_w_nodraw) {
+        g_w_nodraw = 1;
+        hle_d3d8_push_constants_sync();
+        g_w_nodraw = 0;
+        return;
+    }
+    device = HLE_MEM32(hle_var_D3D_g_pDevice);
+    if (!device || !guest_readable(device, 4u))
+        return;
+    put = HLE_MEM32(device);
+    if (put && guest_readable(put, 4u))
+        g_pb_scan = put;
+}

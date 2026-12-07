@@ -1,0 +1,442 @@
+/*
+ * input_host.c -- the host controller behind the replaced XAPI input.
+ *
+ * Adapted from doaxbv-re (https://github.com/NoRain211/doaxbv-re,
+ * recomp-runtime/input_host_win32.c), GPL-3.0: XInput pad 0 and the keyboard,
+ * mapped to the Xbox gamepad. Added here: RECOMP_FAKE_INPUT, the scripted
+ * presses src/usb/usb_gamepad.c already understood, so an unattended run can
+ * still get past "Press START"; and RECOMP_INPUT_SEQ, a one-shot timed
+ * sequence that walks a menu path the same way every run.
+ *
+ * Which host device drives which of the four ports, and which key or pad
+ * control drives each Xbox input, is src/input/input_bindings.c reading the
+ * config file the input UI writes (`py -3 -m tools.input_ui`). With no config
+ * file the defaults are what this file used to hard-code: XInput pad 0 plus
+ * the keyboard on port 1 -- arrows = D-pad, Enter = START, Backspace = BACK,
+ * Z = A, X = B, A = X, S = Y, Q = White, W = Black, E/R = triggers -- and
+ * XInput pad N on port N.
+ *
+ * RECOMP_FAKE_INPUT and RECOMP_INPUT_SEQ still press buttons directly, on
+ * port 1 only: they are a substitute for a person at the keyboard, so they
+ * are deliberately unaffected by what that person bound. RECOMP_INPUT_SEQ2,
+ * _SEQ3 and _SEQ4 do the same for ports 2 to 4, and stand in for the pad
+ * that is not there as well.
+ */
+#include "input_host.h"
+#include "input_bindings.h"
+#include "vr/vr_engine.h"
+
+/* <windows.h> on Windows, the POSIX shim (GetTickCount64) elsewhere. */
+#include "platform/xbox_winnt.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    XBOX_DPAD_UP = 0x0001u,
+    XBOX_DPAD_DOWN = 0x0002u,
+    XBOX_DPAD_LEFT = 0x0004u,
+    XBOX_DPAD_RIGHT = 0x0008u,
+    XBOX_START = 0x0010u,
+    XBOX_BACK = 0x0020u,
+    XBOX_LTHUMB = 0x0040u,
+    XBOX_RTHUMB = 0x0080u,
+};
+
+/* RECOMP_FAKE_INPUT=start,a  presses each listed button in turn, one per
+ * cycle; RECOMP_FAKE_INPUT_MS (default 500) is how long each press and each
+ * gap lasts. Pressed and released rather than held: menus act on the edge. */
+/* kind: 0 a button, 1 an analog button, 2 a stick pushed fully one way.
+ * The sticks are here because a script that can only press buttons can reach
+ * a menu but not a place in a level, and "walk to where it looks wrong" is
+ * how a rendering bug gets reproduced without a person at the pad. The names
+ * match the controls in the binding config (src/input/input_bindings.c). */
+enum { FAKE_BUTTON, FAKE_ANALOG, FAKE_STICK };
+enum { STICK_LX, STICK_LY, STICK_RX, STICK_RY };
+
+static const struct { const char *name; int kind; unsigned value; int sign; } FAKE[] = {
+    { "start", FAKE_BUTTON, XBOX_START, 0 },      { "back",  FAKE_BUTTON, XBOX_BACK, 0 },
+    { "up",    FAKE_BUTTON, XBOX_DPAD_UP, 0 },    { "down",  FAKE_BUTTON, XBOX_DPAD_DOWN, 0 },
+    { "left",  FAKE_BUTTON, XBOX_DPAD_LEFT, 0 },  { "right", FAKE_BUTTON, XBOX_DPAD_RIGHT, 0 },
+    /* The binding config's names for the same buttons. Without them a script
+     * written with those names stopped at the first one ("unknown button
+     * 'dpad_up'") and every later step was silently dropped. */
+    { "dpad_up",   FAKE_BUTTON, XBOX_DPAD_UP, 0 },   { "dpad_down",  FAKE_BUTTON, XBOX_DPAD_DOWN, 0 },
+    { "dpad_left", FAKE_BUTTON, XBOX_DPAD_LEFT, 0 }, { "dpad_right", FAKE_BUTTON, XBOX_DPAD_RIGHT, 0 },
+    { "a",     FAKE_ANALOG, HOST_ANALOG_A, 0 },   { "b",     FAKE_ANALOG, HOST_ANALOG_B, 0 },
+    { "x",     FAKE_ANALOG, HOST_ANALOG_X, 0 },   { "y",     FAKE_ANALOG, HOST_ANALOG_Y, 0 },
+    { "white", FAKE_ANALOG, HOST_ANALOG_WHITE, 0 }, { "black", FAKE_ANALOG, HOST_ANALOG_BLACK, 0 },
+    { "lt",    FAKE_ANALOG, HOST_ANALOG_LTRIG, 0 }, { "rt",    FAKE_ANALOG, HOST_ANALOG_RTRIG, 0 },
+    { "lthumb", FAKE_BUTTON, XBOX_LTHUMB, 0 },    { "rthumb", FAKE_BUTTON, XBOX_RTHUMB, 0 },
+    { "lstick_up",    FAKE_STICK, STICK_LY,  1 }, { "lstick_down",  FAKE_STICK, STICK_LY, -1 },
+    { "lstick_left",  FAKE_STICK, STICK_LX, -1 }, { "lstick_right", FAKE_STICK, STICK_LX,  1 },
+    { "rstick_up",    FAKE_STICK, STICK_RY,  1 }, { "rstick_down",  FAKE_STICK, STICK_RY, -1 },
+    { "rstick_left",  FAKE_STICK, STICK_RX, -1 }, { "rstick_right", FAKE_STICK, STICK_RX,  1 },
+};
+
+/* Name -> FAKE index, or -1. `n` is the name's length inside a longer spec. */
+static int fake_lookup(const char *p, size_t n)
+{
+    int i;
+    for (i = 0; i < (int)(sizeof FAKE / sizeof FAKE[0]); i++)
+        if (strlen(FAKE[i].name) == n && strncmp(p, FAKE[i].name, n) == 0)
+            return i;
+    return -1;
+}
+
+static void fake_apply(RecompInputGamepad *g, int i)
+{
+    int16_t push = (int16_t)(FAKE[i].sign > 0 ? 32767 : -32767);
+
+    switch (FAKE[i].kind) {
+    case FAKE_ANALOG:
+        g->analog_buttons[FAKE[i].value] = 0xFFu;
+        break;
+    case FAKE_STICK:
+        switch (FAKE[i].value) {
+        case STICK_LX: g->thumb_lx = push; break;
+        case STICK_LY: g->thumb_ly = push; break;
+        case STICK_RX: g->thumb_rx = push; break;
+        default:       g->thumb_ry = push; break;
+        }
+        break;
+    default:
+        g->buttons |= (uint16_t)FAKE[i].value;
+        break;
+    }
+}
+
+/* RECOMP_INPUT_SEQ=1500:start,4000:a,6000:down+a:400 -- a one-shot script.
+ *
+ * Each step is <ms>:<control>[+<control>...][:<hold ms>]. A control is a
+ * button, an analog button, or a stick direction held all the way over
+ * (lstick_up, rstick_left, ...), so a script can walk and turn, not only
+ * press. The clock starts the
+ * first time the title reads the pad, so a slow boot does not eat the script;
+ * hold defaults to 200 ms, long enough for a title polling at 60 Hz to see the
+ * press and the release. Steps may overlap, which is how a chord is held.
+ *
+ * This exists because RECOMP_FAKE_INPUT cycles forever: it is right for
+ * "get past Press START" and wrong for a menu, where it keeps pressing things
+ * at whatever screen it reached. A menu path is a fixed sequence, and there is
+ * no save state to restore a native process to -- lifted code is mid-flight
+ * on real threads with host GPU objects behind it -- so replaying the presses
+ * is how a run gets back to the same screen. The sequence is the save state.
+ * Nothing is pressed after the last step ends.
+ *
+ * SEQ_MAX was 128, and a longer script was cut short in silence: a six-minute
+ * MK Shaolin Monks play test stopped pressing at three minutes and looked like
+ * the game had stopped answering the pad. A script cut short now says so.
+ *
+ * RECOMP_INPUT_SEQ2, _SEQ3 and _SEQ4 are the same for controllers 2 to 4, on
+ * the one clock, and a port with a script counts as a pad plugged in
+ * (recomp_input_host_scripted_mask): split screen, and more than one player
+ * a console over System Link, are otherwise out of an unattended run's reach
+ * however many pads are on the desk. */
+#define SEQ_MAX 1024
+#define SEQ_PORTS 4
+static struct seq_step { unsigned long at, hold; int keys[4]; int nkeys; } s_seq[SEQ_PORTS][SEQ_MAX];
+static int s_seq_count[SEQ_PORTS] = { -1, -1, -1, -1 };
+static unsigned long long s_seq_t0;
+static const char *const k_seq_env[SEQ_PORTS] = {
+    "RECOMP_INPUT_SEQ", "RECOMP_INPUT_SEQ2", "RECOMP_INPUT_SEQ3", "RECOMP_INPUT_SEQ4"
+};
+
+static void seq_parse(unsigned port, const char *env)
+{
+    const char *p = env;
+    const char *name = k_seq_env[port];
+
+    while (*p && s_seq_count[port] < SEQ_MAX) {
+        struct seq_step *s = &s_seq[port][s_seq_count[port]];
+        char *end;
+        const char *step_end = strchr(p, ',');
+        size_t len = step_end ? (size_t)(step_end - p) : strlen(p);
+        const char *q;
+
+        memset(s, 0, sizeof *s);
+        s->hold = 200;
+        s->at = strtoul(p, &end, 10);
+        if (end == p || *end != ':') {
+            fprintf(stderr, "  [PAD] %s: bad step at '%.*s' (want <ms>:<button>)\n",
+                    name, (int)len, p);
+            return;
+        }
+        q = end + 1;
+        while (q < p + len) {
+            size_t n = 0;
+            int k;
+            while (q + n < p + len && q[n] != '+' && q[n] != ':')
+                n++;
+            k = fake_lookup(q, n);
+            if (k < 0) {
+                fprintf(stderr, "  [PAD] %s: unknown button '%.*s'; this step and every "
+                                "later one is dropped\n", name, (int)n, q);
+                return;
+            }
+            if (s->nkeys < 4)
+                s->keys[s->nkeys++] = k;
+            q += n;
+            if (q < p + len && *q == ':') {
+                s->hold = strtoul(q + 1, NULL, 10);
+                if (!s->hold)
+                    s->hold = 200;
+                break;
+            }
+            if (q < p + len && *q == '+')
+                q++;
+        }
+        s_seq_count[port]++;
+        if (!step_end) {
+            p += len;
+            break;
+        }
+        p = step_end + 1;
+    }
+    if (*p && s_seq_count[port] >= SEQ_MAX)
+        fprintf(stderr, "  [PAD] %s: more than %d steps; the rest are ignored"
+                " (from '%.24s')\n", name, SEQ_MAX, p);
+}
+
+/* Whether an input script is driving this port (RECOMP_INPUT_SEQ, or
+ * RECOMP_INPUT_SEQ2..4 for ports 1..3), parsing it the first time. */
+static int seq_active(unsigned port)
+{
+    if (port >= SEQ_PORTS)
+        return 0;
+    if (s_seq_count[port] < 0) {
+        const char *env = getenv(k_seq_env[port]);
+        s_seq_count[port] = 0;
+        if (env && *env) {
+            seq_parse(port, env);
+            fprintf(stderr, "  [PAD] input script, controller %u: %d steps from %s\n",
+                    port + 1u, s_seq_count[port], env);
+            fflush(stderr);
+        }
+    }
+    return s_seq_count[port] > 0;
+}
+
+unsigned recomp_input_host_scripted_mask(void)
+{
+    unsigned port, mask = 0u;
+
+    for (port = 0u; port < SEQ_PORTS; port++)
+        if (seq_active(port))
+            mask |= 1u << port;
+    return mask;
+}
+
+/* A script is for a run that goes the same way every time, and a pad left
+ * connected on the desk does not: a resting stick's drift walked
+ * TimeSplitters 2's name-entry cursor off END, so the script's A typed
+ * letters instead of finishing and the run never left the menus. While a
+ * script runs it is the only input on port 0, unless
+ * RECOMP_INPUT_SEQ_PAD=1 asks for the pad as well. A script on another port
+ * is always that port's only input. */
+static int seq_owns_pad(unsigned port)
+{
+    static int with_pad = -1;
+
+    if (!seq_active(port))
+        return 0;
+    if (port != 0u)
+        return 1;
+    if (with_pad < 0) {
+        const char *v = getenv("RECOMP_INPUT_SEQ_PAD");
+
+        with_pad = v && *v && strcmp(v, "0") != 0;
+        if (!with_pad)
+            fprintf(stderr, "  [PAD] the input script replaces the pad on port 0 "
+                    "(RECOMP_INPUT_SEQ_PAD=1 to have both)\n");
+    }
+    return !with_pad;
+}
+
+static void seq_input(unsigned port, RecompInputGamepad *g)
+{
+    unsigned long long t;
+    int i, k;
+
+    /* One clock for every port's script, from the first pad read of any. */
+    if (!s_seq_t0 && recomp_input_host_scripted_mask())
+        s_seq_t0 = GetTickCount64();
+    if (!seq_active(port))
+        return;
+    t = GetTickCount64() - s_seq_t0;
+    for (i = 0; i < s_seq_count[port]; i++) {
+        const struct seq_step *s = &s_seq[port][i];
+        if (t < s->at || t >= (unsigned long long)s->at + s->hold)
+            continue;
+        for (k = 0; k < s->nkeys; k++)
+            fake_apply(g, s->keys[k]);
+    }
+}
+
+static void fake_input(RecompInputGamepad *g)
+{
+    static int checked;
+    static char spec[64];
+    static unsigned long period;
+    const char *p;
+    unsigned long long now;
+    int count = 1, want, index = 0, i;
+
+    if (!checked) {
+        const char *env = getenv("RECOMP_FAKE_INPUT");
+        const char *ms = getenv("RECOMP_FAKE_INPUT_MS");
+        checked = 1;
+        if (env) {
+            strncpy(spec, env, sizeof spec - 1);
+            fprintf(stderr, "  [PAD] synthetic input: %s\n", spec);
+            fflush(stderr);
+        }
+        period = ms ? strtoul(ms, NULL, 0) : 0;
+        if (!period)
+            period = 500;
+    }
+    if (!spec[0])
+        return;
+    now = GetTickCount64();
+    if ((now / period) % 2 == 0)
+        return;                                 /* the gap half of the cycle */
+    for (p = spec; *p; p++)
+        if (*p == ',')
+            count++;
+    want = (int)((now / (period * 2)) % (unsigned long long)count);
+    p = spec;
+    while (index < want && (p = strchr(p, ',')) != NULL) {
+        p++;
+        index++;
+    }
+    if (!p)
+        return;
+    {
+        const char *e = strchr(p, ',');
+        i = fake_lookup(p, e ? (size_t)(e - p) : strlen(p));
+        if (i >= 0)
+            fake_apply(g, i);
+    }
+}
+
+/* RECOMP_INPUT_RECORD=<file> -- the other half of RECOMP_INPUT_SEQ: what a
+ * person presses on controller 1, written as a script that replays it.
+ *
+ * A menu path or a walk to a place in a level is quicker to play once than to
+ * write by trial, and a script played by hand is one that is known to work.
+ * The clock starts at the title's first pad read, as the replay's does, so the
+ * same file played back presses at the same moments. Each press is written
+ * when it is released, as <ms>:<control>:<hold ms>, comma-separated on one
+ * line, so the file is the value RECOMP_INPUT_SEQ wants as it stands. Sticks
+ * are recorded as pushed fully one way past half travel, which is all the
+ * script can replay; a press shorter than 120 ms is kept at 120 ms so a title
+ * polling at 30 Hz still sees it on replay. Recording ignores a script that is
+ * also running, so a recorded run can start from a scripted menu path. */
+#define RECORD_MIN_HOLD 120u
+static FILE *s_rec;
+static int s_rec_checked;
+static unsigned long long s_rec_t0, s_rec_down[sizeof FAKE / sizeof FAKE[0]];
+static unsigned char s_rec_on[sizeof FAKE / sizeof FAKE[0]];
+static unsigned long s_rec_steps;
+
+static int record_pressed(const RecompInputGamepad *g, int i)
+{
+    int v;
+
+    switch (FAKE[i].kind) {
+    case FAKE_ANALOG:
+        return g->analog_buttons[FAKE[i].value] > 32u;
+    case FAKE_STICK:
+        switch (FAKE[i].value) {
+        case STICK_LX: v = g->thumb_lx; break;
+        case STICK_LY: v = g->thumb_ly; break;
+        case STICK_RX: v = g->thumb_rx; break;
+        default:       v = g->thumb_ry; break;
+        }
+        return FAKE[i].sign > 0 ? v > 16384 : v < -16384;
+    default:
+        return (g->buttons & FAKE[i].value) != 0;
+    }
+}
+
+static void record_input(const RecompInputGamepad *g)
+{
+    unsigned long long t;
+    int i;
+
+    if (!s_rec_checked) {
+        const char *path = getenv("RECOMP_INPUT_RECORD");
+        s_rec_checked = 1;
+        if (path && *path) {
+            s_rec = fopen(path, "w");
+            fprintf(stderr, "  [PAD] recording controller 1 to %s%s\n", path,
+                    s_rec ? "" : " -- could not open it");
+            fflush(stderr);
+        }
+    }
+    if (!s_rec)
+        return;
+    if (!s_rec_t0)
+        s_rec_t0 = GetTickCount64();
+    t = GetTickCount64() - s_rec_t0;
+    for (i = 0; i < (int)(sizeof FAKE / sizeof FAKE[0]); i++) {
+        int on;
+
+        if (strncmp(FAKE[i].name, "dpad_", 5) == 0)
+            continue;                       /* aliases of up/down/left/right */
+        on = record_pressed(g, i);
+        if (on && !s_rec_on[i]) {
+            s_rec_down[i] = t;
+        } else if (!on && s_rec_on[i]) {
+            unsigned long long hold = t - s_rec_down[i];
+            if (hold < RECORD_MIN_HOLD)
+                hold = RECORD_MIN_HOLD;
+            fprintf(s_rec, "%s%llu:%s:%llu", s_rec_steps++ ? "," : "",
+                    s_rec_down[i], FAKE[i].name, hold);
+            fflush(s_rec);
+        }
+        s_rec_on[i] = (unsigned char)on;
+    }
+}
+
+/* One port, through its bindings. The bound sample arrives as the layout
+ * src/input already speaks (XBOX_GAMEPAD); the two structures are the same
+ * eight analog bytes and four axes in the same order, so this is a copy. */
+bool recomp_input_host_sample_port(unsigned port, RecompInputGamepad *gamepad)
+{
+    XBOX_GAMEPAD pad;
+    int i;
+
+    if (gamepad == NULL)
+        return false;
+    memset(gamepad, 0, sizeof *gamepad);
+    if (!seq_owns_pad(port) && recomp_bindings_sample(port, &pad)) {
+        gamepad->buttons = (uint16_t)pad.wButtons;
+        for (i = 0; i < RECOMP_INPUT_ANALOG_BUTTON_COUNT; i++)
+            gamepad->analog_buttons[i] = pad.bAnalogButtons[i];
+        gamepad->thumb_lx = (int16_t)pad.sThumbLX;
+        gamepad->thumb_ly = (int16_t)pad.sThumbLY;
+        gamepad->thumb_rx = (int16_t)pad.sThumbRX;
+        gamepad->thumb_ry = (int16_t)pad.sThumbRY;
+    }
+    if (port == 0) {
+        int16_t sticks[4] = { gamepad->thumb_lx, gamepad->thumb_ly,
+                              gamepad->thumb_rx, gamepad->thumb_ry };
+        /* A headset's controllers are controller 1 while VR runs (src/vr). */
+        xbox_vr_pad_merge(&gamepad->buttons, gamepad->analog_buttons, sticks);
+        gamepad->thumb_lx = sticks[0];
+        gamepad->thumb_ly = sticks[1];
+        gamepad->thumb_rx = sticks[2];
+        gamepad->thumb_ry = sticks[3];
+        record_input(gamepad);      /* the person, before any script adds to it */
+        fake_input(gamepad);
+    }
+    seq_input(port, gamepad);
+    return true;
+}
+
+bool recomp_input_host_sample(RecompInputGamepad *gamepad)
+{
+    return recomp_input_host_sample_port(0u, gamepad);
+}

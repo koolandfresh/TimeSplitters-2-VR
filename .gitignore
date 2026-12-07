@@ -1,0 +1,36 @@
+# The game: bring your own copy (see README.md). Never commit it.
+# No trailing slash, so a symlink to the game elsewhere is ignored too.
+/game
+
+# Lifted from the game, so it is game code: generated on your machine only.
+src/recomp/
+
+# Pipeline stage outputs and the build.
+.pipeline/
+build/
+
+*.log
+*.d3dcap
+__pycache__/
+
+# Local-only mod work: characters and assets that are not ours to publish
+# (docs/modding.md, "Keeping a character private").
+private/
+
+# macOS Finder files, at any depth ("./.DS_Store" matched nothing).
+.DS_Store
+
+# Never commit game images or built packages (bring your own disc).
+*.iso
+*.xiso
+*.xbe
+*.apk
+*.aab
+
+# Android / Gradle / Quest build outputs and signing keys.
+.gradle/
+local.properties
+android/**/build/
+*.keystore
+*.jks
+.cxx/

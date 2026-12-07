@@ -1,0 +1,626 @@
+/**
+ * D3D8 Render State -> host state objects
+ *
+ * Converts D3D8 render state values into rhi.h state objects:
+ *   - Blend state (alpha blending, color write mask)
+ *   - Depth-stencil state (z-test, z-write, stencil)
+ *   - Rasterizer state (cull mode, fill mode)
+ *   - Sampler state (texture filtering, addressing)
+ *
+ * State objects are cached and recreated only when dirty.
+ */
+
+#include "d3d8_internal.h"
+#include "d3d8_display.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ================================================================
+ * Cached state objects
+ * ================================================================ */
+
+static RhiBlendState  *g_blend_state = NULL;
+static RhiDepthState  *g_ds_state = NULL;
+static RhiRasterState *g_raster_state = NULL;
+static RhiSampler     *g_sampler_states[4] = { NULL, NULL, NULL, NULL };
+
+/* Last known render state identity for dirty detection */
+static DWORD g_last_blend_hash = 0;
+static DWORD g_last_raster_hash = 0;
+static RhiDepthDesc g_last_ds_desc;
+
+/* ================================================================
+ * D3D8 -> host enum translation (rhi.h keeps the D3D11 numbering)
+ * ================================================================ */
+
+static uint32_t d3d8_to_rhi_blend(DWORD d3d8blend)
+{
+    switch (d3d8blend) {
+    case D3DBLEND_ZERO:         return RHI_BLEND_ZERO;
+    case D3DBLEND_ONE:          return RHI_BLEND_ONE;
+    case D3DBLEND_SRCCOLOR:     return RHI_BLEND_SRC_COLOR;
+    case D3DBLEND_INVSRCCOLOR:  return RHI_BLEND_INV_SRC_COLOR;
+    case D3DBLEND_SRCALPHA:     return RHI_BLEND_SRC_ALPHA;
+    case D3DBLEND_INVSRCALPHA:  return RHI_BLEND_INV_SRC_ALPHA;
+    case D3DBLEND_DESTALPHA:    return RHI_BLEND_DEST_ALPHA;
+    case D3DBLEND_INVDESTALPHA: return RHI_BLEND_INV_DEST_ALPHA;
+    case D3DBLEND_DESTCOLOR:    return RHI_BLEND_DEST_COLOR;
+    case D3DBLEND_INVDESTCOLOR: return RHI_BLEND_INV_DEST_COLOR;
+    case D3DBLEND_SRCALPHASAT:  return RHI_BLEND_SRC_ALPHA_SAT;
+    default:                    return RHI_BLEND_ONE;
+    }
+}
+
+/* D3D11 forbids color factors in the alpha channel. Use their alpha components. */
+static uint32_t blend_alpha_factor(uint32_t blend)
+{
+    switch (blend) {
+    case RHI_BLEND_SRC_COLOR:      return RHI_BLEND_SRC_ALPHA;
+    case RHI_BLEND_INV_SRC_COLOR:  return RHI_BLEND_INV_SRC_ALPHA;
+    case RHI_BLEND_DEST_COLOR:     return RHI_BLEND_DEST_ALPHA;
+    case RHI_BLEND_INV_DEST_COLOR: return RHI_BLEND_INV_DEST_ALPHA;
+    default:                       return blend;
+    }
+}
+
+static uint32_t d3d8_to_rhi_cmp(DWORD d3d8cmp)
+{
+    switch (d3d8cmp) {
+    case D3DCMP_NEVER:        return RHI_CMP_NEVER;
+    case D3DCMP_LESS:         return RHI_CMP_LESS;
+    case D3DCMP_EQUAL:        return RHI_CMP_EQUAL;
+    case D3DCMP_LESSEQUAL:    return RHI_CMP_LESS_EQUAL;
+    case D3DCMP_GREATER:      return RHI_CMP_GREATER;
+    case D3DCMP_NOTEQUAL:     return RHI_CMP_NOT_EQUAL;
+    case D3DCMP_GREATEREQUAL: return RHI_CMP_GREATER_EQUAL;
+    case D3DCMP_ALWAYS:       return RHI_CMP_ALWAYS;
+    default:                  return RHI_CMP_LESS_EQUAL;
+    }
+}
+
+static uint32_t d3d8_to_rhi_stencilop(DWORD op)
+{
+    switch (op) {
+    case 1: return RHI_STENCIL_KEEP;
+    case 2: return RHI_STENCIL_ZERO;
+    case 3: return RHI_STENCIL_REPLACE;
+    case 4: return RHI_STENCIL_INCR_SAT;
+    case 5: return RHI_STENCIL_DECR_SAT;
+    case 6: return RHI_STENCIL_INVERT;
+    case 7: return RHI_STENCIL_INCR;
+    case 8: return RHI_STENCIL_DECR;
+    default: return RHI_STENCIL_KEEP;
+    }
+}
+
+static uint32_t d3d8_to_rhi_blendop(DWORD op)
+{
+    switch (op) {
+    case 1: return RHI_BLEND_OP_ADD;
+    case 2: return RHI_BLEND_OP_SUBTRACT;
+    case 3: return RHI_BLEND_OP_REV_SUBTRACT;
+    case 4: return RHI_BLEND_OP_MIN;
+    case 5: return RHI_BLEND_OP_MAX;
+    default: return RHI_BLEND_OP_ADD;
+    }
+}
+
+/* Simple hash of relevant render state values for dirty detection */
+static DWORD hash_blend_states(const DWORD *rs)
+{
+    return rs[D3DRS_ALPHABLENDENABLE] ^
+           (rs[D3DRS_SRCBLEND] << 4) ^
+           (rs[D3DRS_DESTBLEND] << 8) ^
+           (rs[D3DRS_BLENDOP] << 12) ^
+           (rs[D3DRS_COLORWRITEENABLE] << 16);
+}
+
+static DWORD hash_raster_states(const DWORD *rs, BOOL scissor)
+{
+    return rs[D3DRS_CULLMODE] ^
+           (rs[D3DRS_FILLMODE] << 4) ^
+           (scissor ? 0x100u : 0u);
+}
+
+/* ================================================================
+ * State object creation
+ * ================================================================ */
+
+static void update_blend_state(const DWORD *rs)
+{
+    DWORD hash = hash_blend_states(rs);
+    RhiBlendDesc bd;
+
+    if (hash == g_last_blend_hash && g_blend_state) return;
+    g_last_blend_hash = hash;
+
+    rhi_blend_state_destroy(g_blend_state);
+    g_blend_state = NULL;
+
+    memset(&bd, 0, sizeof(bd));
+    bd.enable = rs[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
+    bd.src = d3d8_to_rhi_blend(rs[D3DRS_SRCBLEND]);
+    bd.dst = d3d8_to_rhi_blend(rs[D3DRS_DESTBLEND]);
+    bd.op = d3d8_to_rhi_blendop(rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : 1);
+    bd.src_alpha = blend_alpha_factor(bd.src);
+    bd.dst_alpha = blend_alpha_factor(bd.dst);
+    bd.op_alpha = bd.op;
+    bd.write_mask = rs[D3DRS_COLORWRITEENABLE] & 0x0F;
+
+    g_blend_state = rhi_blend_state_create(&bd);
+    if (!g_blend_state)
+        fprintf(stderr, "D3D8: CreateBlendState failed\n");
+}
+
+static void update_depth_stencil_state(const DWORD *rs)
+{
+    RhiDepthDesc dsd;
+
+    memset(&dsd, 0, sizeof(dsd));
+    dsd.depth_enable = rs[D3DRS_ZENABLE] ? 1 : 0;
+    dsd.depth_write = rs[D3DRS_ZWRITEENABLE] ? 1 : 0;
+    dsd.depth_func = d3d8_to_rhi_cmp(rs[D3DRS_ZFUNC]);
+
+    dsd.stencil_enable = rs[D3DRS_STENCILENABLE] ? 1 : 0;
+    dsd.stencil_read_mask = (uint8_t)(rs[D3DRS_STENCILMASK] & 0xFF);
+    dsd.stencil_write_mask = (uint8_t)(rs[D3DRS_STENCILWRITEMASK] & 0xFF);
+
+    dsd.front.func = d3d8_to_rhi_cmp(rs[D3DRS_STENCILFUNC]);
+    dsd.front.fail = d3d8_to_rhi_stencilop(rs[D3DRS_STENCILFAIL]);
+    dsd.front.depth_fail = d3d8_to_rhi_stencilop(rs[D3DRS_STENCILZFAIL]);
+    dsd.front.pass = d3d8_to_rhi_stencilop(rs[D3DRS_STENCILPASS]);
+    dsd.back = dsd.front;
+
+    /* Zeroed padding makes the complete descriptor comparable; the reference
+     * is bound separately. */
+    if (g_ds_state && memcmp(&dsd, &g_last_ds_desc, sizeof(dsd)) == 0) return;
+    rhi_depth_state_destroy(g_ds_state);
+    g_ds_state = NULL;
+
+    g_ds_state = rhi_depth_state_create(&dsd);
+    if (!g_ds_state)
+        fprintf(stderr, "D3D8: CreateDepthStencilState failed\n");
+    else
+        memcpy(&g_last_ds_desc, &dsd, sizeof(dsd));
+}
+
+/* Whether depth is clamped rather than clipped (RECOMP_D3D8_DEPTH_CLAMP,
+ * on unless 0).
+ *
+ * An Xbox vertex program writes screen-space depth, in the depth buffer's
+ * own units (0 to 0xFFFFFF for D24S8). The host divides by that scale and,
+ * clipping, discards anything outside 0..1. Battlefield 2: Modern Combat's
+ * multiplayer menus put every panel and every line of text at z = -0.1, a
+ * tenth of a depth unit in front of the near plane. The console shows them,
+ * so it does not discard depth that close to the range (the NV2A has a
+ * z-clamp mode; which one the XDK sets is not checked here). The host
+ * clipped every one and the menus were black. Clamping keeps them, at
+ * depth 0. */
+static int depth_clamp(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_D3D8_DEPTH_CLAMP");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static void raster_desc(const DWORD *rs, BOOL scissor, RhiRasterDesc *out)
+{
+    RhiRasterDesc rd;
+
+    memset(&rd, 0, sizeof(rd));
+
+    switch (rs[D3DRS_FILLMODE]) {
+    case D3DFILL_POINT:     rd.fill = RHI_FILL_WIREFRAME; break;  /* D3D11 has no point fill */
+    case D3DFILL_WIREFRAME: rd.fill = RHI_FILL_WIREFRAME; break;
+    default:                rd.fill = RHI_FILL_SOLID; break;
+    }
+
+    /* The one winding inversion, and it belongs to D3D8's semantics, not to
+     * any API: D3D8 CW culls what the host convention calls the front face.
+     * A backend that flips Y pays for that in its own front-face setting,
+     * never here (docs/technical/vulkan-backend.md, section 4.4). */
+    switch (rs[D3DRS_CULLMODE]) {
+    case D3DCULL_NONE: rd.cull = RHI_CULL_NONE; break;
+    case D3DCULL_CW:   rd.cull = RHI_CULL_FRONT; break;  /* D3D8 CW = cull front in D3D11 convention */
+    case D3DCULL_CCW:  rd.cull = RHI_CULL_BACK; break;
+    default:           rd.cull = RHI_CULL_BACK; break;
+    }
+
+    rd.front_ccw = 0;
+    rd.depth_clip = depth_clamp() ? 0 : 1;
+    rd.scissor = scissor ? 1 : 0;
+    rd.multisample = 0;
+    rd.antialiased_lines = 0;
+    *out = rd;
+}
+
+static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
+{
+    DWORD hash = hash_raster_states(rs, scissor);
+    RhiRasterDesc rd;
+
+    if (hash == g_last_raster_hash && g_raster_state) return;
+    g_last_raster_hash = hash;
+
+    rhi_raster_state_destroy(g_raster_state);
+    g_raster_state = NULL;
+
+    raster_desc(rs, scissor, &rd);
+    g_raster_state = rhi_raster_state_create(&rd);
+    if (!g_raster_state)
+        fprintf(stderr, "D3D8: CreateRasterizerState failed\n");
+}
+
+/* ================================================================
+ * Sampler state
+ * ================================================================ */
+
+static uint32_t d3d8_to_rhi_address(DWORD mode)
+{
+    switch (mode) {
+    case D3DTADDRESS_WRAP:       return RHI_ADDRESS_WRAP;
+    case D3DTADDRESS_MIRROR:     return RHI_ADDRESS_MIRROR;
+    case D3DTADDRESS_CLAMP:      return RHI_ADDRESS_CLAMP;
+    case D3DTADDRESS_BORDER:     return RHI_ADDRESS_BORDER;
+    case D3DTADDRESS_MIRRORONCE: return RHI_ADDRESS_MIRROR_ONCE;
+    default:                     return RHI_ADDRESS_WRAP;
+    }
+}
+
+static uint32_t d3d8_to_rhi_filter(DWORD mag, DWORD min, DWORD mip)
+{
+    /* Simplified filter mapping */
+    BOOL mag_linear = (mag == D3DTEXF_LINEAR || mag == D3DTEXF_ANISOTROPIC);
+    BOOL min_linear = (min == D3DTEXF_LINEAR || min == D3DTEXF_ANISOTROPIC);
+    BOOL mip_linear = (mip == D3DTEXF_LINEAR);
+
+    if (mag == D3DTEXF_ANISOTROPIC || min == D3DTEXF_ANISOTROPIC)
+        return RHI_FILTER_ANISOTROPIC;
+
+    if (min_linear && mag_linear && mip_linear)
+        return RHI_FILTER_LINEAR;
+    if (min_linear && mag_linear)
+        return RHI_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    if (min_linear)
+        return RHI_FILTER_MIN_LINEAR_MAG_MIP_POINT;
+    if (mag_linear)
+        return RHI_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
+
+    return RHI_FILTER_POINT;
+}
+
+/* Sampler objects, kept by descriptor. Every draw applies all four stages,
+ * and a title's stages mostly keep their filter and addressing from one
+ * draw to the next, so a stage whose descriptor has not changed keeps its
+ * object and is not re-bound; a descriptor seen before gets its object
+ * back. Creating a sampler takes the device lock, and this used to be four
+ * creates and four releases per draw. The cache owns the objects. A bound
+ * stage only points at one, so an entry replaced while a stage holds it
+ * makes that stage forget what it holds and bind afresh on its next draw:
+ * no backend may keep drawing with a sampler that has been destroyed. */
+#define SAMPLER_CACHE_SIZE 32
+
+typedef struct SamplerCacheEntry {
+    RhiSamplerDesc desc;
+    RhiSampler    *state;
+} SamplerCacheEntry;
+
+static SamplerCacheEntry g_sampler_cache[SAMPLER_CACHE_SIZE];
+static int               g_sampler_cache_count;
+static int               g_sampler_cache_next;       /* replacement cursor */
+static RhiSamplerDesc    g_sampler_bound_desc[4];    /* what each stage holds */
+
+static RhiSampler *sampler_cache_get(const RhiSamplerDesc *sd)
+{
+    SamplerCacheEntry *e;
+    int i;
+
+    for (i = 0; i < g_sampler_cache_count; i++)
+        if (memcmp(&g_sampler_cache[i].desc, sd, sizeof(*sd)) == 0)
+            return g_sampler_cache[i].state;
+
+    if (g_sampler_cache_count < SAMPLER_CACHE_SIZE) {
+        e = &g_sampler_cache[g_sampler_cache_count++];
+    } else {
+        e = &g_sampler_cache[g_sampler_cache_next];
+        g_sampler_cache_next = (g_sampler_cache_next + 1) % SAMPLER_CACHE_SIZE;
+        if (e->state) {
+            for (i = 0; i < 4; i++)
+                if (g_sampler_states[i] == e->state)
+                    g_sampler_states[i] = NULL;
+            rhi_sampler_destroy(e->state);
+            e->state = NULL;
+        }
+    }
+    e->state = rhi_sampler_create(sd);
+    if (!e->state)
+        fprintf(stderr, "D3D8: CreateSamplerState failed\n");
+    memcpy(&e->desc, sd, sizeof(*sd));
+    return e->state;
+}
+
+static void sampler_cache_shutdown(void)
+{
+    int i;
+    for (i = 0; i < g_sampler_cache_count; i++) {
+        rhi_sampler_destroy(g_sampler_cache[i].state);
+        g_sampler_cache[i].state = NULL;
+    }
+    g_sampler_cache_count = 0;
+    g_sampler_cache_next = 0;
+    memset(g_sampler_bound_desc, 0, sizeof(g_sampler_bound_desc));
+}
+
+void d3d8_states_apply_sampler(DWORD stage)
+{
+    const DWORD *tss;
+    RhiSamplerDesc sd;
+    RhiSampler *state;
+
+    if (stage >= 4) return;
+    tss = d3d8_GetTSS(stage);
+    if (!tss) return;
+
+    memset(&sd, 0, sizeof(sd));
+    sd.filter = d3d8_to_rhi_filter(
+        tss[D3DTSS_MAGFILTER],
+        tss[D3DTSS_MINFILTER],
+        tss[D3DTSS_MIPFILTER]);
+    sd.address_u = d3d8_to_rhi_address(tss[D3DTSS_ADDRESSU] ? tss[D3DTSS_ADDRESSU] : D3DTADDRESS_WRAP);
+    sd.address_v = d3d8_to_rhi_address(tss[D3DTSS_ADDRESSV] ? tss[D3DTSS_ADDRESSV] : D3DTADDRESS_WRAP);
+    sd.address_w = RHI_ADDRESS_WRAP;
+    sd.max_anisotropy = tss[D3DTSS_MAXANISOTROPY] ? tss[D3DTSS_MAXANISOTROPY] : 1;
+
+    /* What a BORDER stage reads outside 0..1: the title's D3DTSS_BORDERCOLOR
+     * (a D3DCOLOR, ARGB). Left at zero it was transparent black whatever the
+     * title asked for. Turok: Evolution projects its shadow map, or a white
+     * 4x4 stand-in, onto every object through stage 3 with a white border, so
+     * that what lies outside the light's frustum is unshadowed: its weapon
+     * and its foliage, which lie outside it, drew solid black. */
+    {
+        DWORD c = tss[D3DTSS_BORDERCOLOR];
+
+        sd.border[0] = (float)((c >> 16) & 0xFF) / 255.0f;
+        sd.border[1] = (float)((c >>  8) & 0xFF) / 255.0f;
+        sd.border[2] = (float)( c        & 0xFF) / 255.0f;
+        sd.border[3] = (float)((c >> 24) & 0xFF) / 255.0f;
+    }
+
+    /* Forced anisotropy, and only where the title already minifies
+     * linearly. A stage filtering by nearest texel is almost always the
+     * 2D layer -- fonts, HUD art, anything authored to land on exact
+     * pixels -- and smoothing that blurs it for no gain. Textures on a
+     * floor or a wall seen at a glancing angle are what this is for, and
+     * they are the ones asking for a linear filter. */
+    {
+        UINT forced = d3d8_display_policy()->anisotropy;
+
+        if (forced > 1 &&
+            (sd.filter == RHI_FILTER_LINEAR ||
+             sd.filter == RHI_FILTER_MIN_MAG_LINEAR_MIP_POINT ||
+             sd.filter == RHI_FILTER_MIN_LINEAR_MAG_MIP_POINT ||
+             sd.filter == RHI_FILTER_ANISOTROPIC)) {
+            sd.filter = RHI_FILTER_ANISOTROPIC;
+            if (sd.max_anisotropy < forced)
+                sd.max_anisotropy = forced;
+        }
+    }
+    sd.compare = RHI_CMP_NEVER;
+    sd.max_lod = 3.402823466e+38f;          /* D3D11_FLOAT32_MAX */
+
+    /* Unchanged since it was bound: nothing to do. */
+    if (g_sampler_states[stage] &&
+        memcmp(&sd, &g_sampler_bound_desc[stage], sizeof(sd)) == 0)
+        return;
+
+    state = sampler_cache_get(&sd);
+    if (!state) return;
+
+    g_sampler_states[stage] = state;
+    memcpy(&g_sampler_bound_desc[stage], &sd, sizeof(sd));
+    rhi_set_samplers(stage, 1, &g_sampler_states[stage]);
+}
+
+/* ================================================================
+ * Apply all states before draw call
+ * ================================================================ */
+
+static void hud_layer_states_shutdown(void);
+
+HRESULT d3d8_states_init(void)
+{
+    /* States are created on first apply */
+    return S_OK;
+}
+
+void d3d8_states_shutdown(void)
+{
+    int i;
+    rhi_blend_state_destroy(g_blend_state);   g_blend_state = NULL;
+    rhi_depth_state_destroy(g_ds_state);      g_ds_state = NULL;
+    rhi_raster_state_destroy(g_raster_state); g_raster_state = NULL;
+    for (i = 0; i < 4; i++)
+        g_sampler_states[i] = NULL;
+    sampler_cache_shutdown();
+    hud_layer_states_shutdown();
+    g_last_blend_hash = 0;
+    g_last_raster_hash = 0;
+}
+
+void d3d8_states_apply_depth(void)
+{
+    const DWORD *rs = d3d8_GetRenderStates();
+
+    if (!rs || !rhi_device_ready()) return;
+    update_depth_stencil_state(rs);
+    if (g_ds_state)
+        rhi_set_depth_state(g_ds_state, rs[D3DRS_STENCILREF]);
+}
+
+static RhiRect g_last_scissor;
+static BOOL g_last_scissor_on;
+
+void d3d8_states_apply(void)
+{
+    const DWORD *rs = d3d8_GetRenderStates();
+    float blend_factor[4] = { 1, 1, 1, 1 };
+    RhiRect scissor;
+    BOOL scissor_on;
+
+    if (!rs || !rhi_device_ready()) return;
+
+    scissor_on = d3d8_GetScissor(&scissor);
+    d3d8_NoteDepthWrite(rs);
+    update_blend_state(rs);
+    update_depth_stencil_state(rs);
+    update_rasterizer_state(rs, scissor_on);
+
+    if (g_blend_state)
+        rhi_set_blend_state(g_blend_state, blend_factor, 0xFFFFFFFF);
+    if (g_ds_state)
+        rhi_set_depth_state(g_ds_state, rs[D3DRS_STENCILREF]);
+    if (g_raster_state)
+        rhi_set_raster_state(g_raster_state);
+    /* The rectangle only matters while the rasterizer state has scissoring
+     * on, and is re-sent only when it changes. */
+    if (scissor_on && (!g_last_scissor_on || memcmp(&scissor, &g_last_scissor, sizeof scissor) != 0)) {
+        rhi_set_scissor(&scissor);
+        g_last_scissor = scissor;
+    }
+    g_last_scissor_on = scissor_on;
+
+    /* Apply samplers for all 4 texture stages */
+    {
+        DWORD s;
+        for (s = 0; s < 4; s++)
+            d3d8_states_apply_sampler(s);
+    }
+}
+
+/* ================================================================
+ * The HUD's own layer (d3d8_device.c, "the HUD's own layer")
+ *
+ * The layer's image starts clear (no colour, no cover) and the runtime
+ * lays it over the eyes as premultiplied colour: what it shows is its
+ * colour, plus what is behind times one less its alpha. A HUD draw keeps
+ * its colour blend there, and its alpha says how much of the scene it now
+ * covers:
+ *   blended over (source alpha or one, onto one less source alpha, the
+ *   usual): alpha one onto one less source alpha, the cover it adds;
+ *   added (onto one): no cover, the light is added to the scene;
+ *   anything else (a multiply, which has nothing under it here): no cover;
+ *   not blended: its own alpha, as written.
+ * Alpha is written wherever colour is: a title that masks it off is
+ * writing to its own screen, where alpha is not shown.
+ * A fade over the whole screen after the HUD (fade 1) darkens the HUD's
+ * colour by its alpha and leaves the cover: black, as the console's fade
+ * covered the HUD with the rest; a coloured one only darkens it.
+ * ================================================================ */
+
+enum { HUD_BLENDS = 8, HUD_RASTERS = 4 };
+static struct { DWORD hash; int fade; RhiBlendState *s; } g_hud_blend[HUD_BLENDS];
+static struct { DWORD hash; RhiRasterState *s; } g_hud_raster[HUD_RASTERS];
+static int g_hud_blend_next, g_hud_raster_next;
+
+static void hud_layer_states_shutdown(void)
+{
+    int i;
+    for (i = 0; i < HUD_BLENDS; i++) {
+        rhi_blend_state_destroy(g_hud_blend[i].s);
+        g_hud_blend[i].s = NULL;
+    }
+    for (i = 0; i < HUD_RASTERS; i++) {
+        rhi_raster_state_destroy(g_hud_raster[i].s);
+        g_hud_raster[i].s = NULL;
+    }
+}
+
+RhiBlendState *d3d8_states_hud_layer_blend(int fade)
+{
+    const DWORD *rs = d3d8_GetRenderStates();
+    RhiBlendDesc bd;
+    DWORD hash;
+    int i;
+
+    if (!rs)
+        return NULL;
+    hash = hash_blend_states(rs);
+    for (i = 0; i < HUD_BLENDS; i++)
+        if (g_hud_blend[i].s && g_hud_blend[i].hash == hash && g_hud_blend[i].fade == fade)
+            return g_hud_blend[i].s;
+    memset(&bd, 0, sizeof(bd));
+    bd.enable = rs[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
+    bd.src = d3d8_to_rhi_blend(rs[D3DRS_SRCBLEND]);
+    bd.dst = d3d8_to_rhi_blend(rs[D3DRS_DESTBLEND]);
+    bd.op = d3d8_to_rhi_blendop(rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : 1);
+    bd.src_alpha = blend_alpha_factor(bd.src);
+    bd.dst_alpha = blend_alpha_factor(bd.dst);
+    bd.op_alpha = bd.op;
+    bd.write_mask = rs[D3DRS_COLORWRITEENABLE] & 0x0F;
+    if (fade) {
+        bd.enable = 1;
+        bd.src = RHI_BLEND_ZERO;
+        bd.dst = RHI_BLEND_INV_SRC_ALPHA;
+        bd.op = RHI_BLEND_OP_ADD;
+        bd.src_alpha = RHI_BLEND_ZERO;
+        bd.dst_alpha = RHI_BLEND_ONE;
+        bd.op_alpha = RHI_BLEND_OP_ADD;
+        bd.write_mask = RHI_WRITE_ALL;
+    } else if (bd.enable) {
+        int over = (bd.src == RHI_BLEND_SRC_ALPHA || bd.src == RHI_BLEND_ONE) &&
+                   bd.dst == RHI_BLEND_INV_SRC_ALPHA && bd.op == RHI_BLEND_OP_ADD;
+        bd.src_alpha = over ? RHI_BLEND_ONE : RHI_BLEND_ZERO;
+        bd.dst_alpha = over ? RHI_BLEND_INV_SRC_ALPHA : RHI_BLEND_ONE;
+        bd.op_alpha = RHI_BLEND_OP_ADD;
+    }
+    if (bd.write_mask & (RHI_WRITE_R | RHI_WRITE_G | RHI_WRITE_B))
+        bd.write_mask |= RHI_WRITE_A;
+    i = g_hud_blend_next++ % HUD_BLENDS;
+    rhi_blend_state_destroy(g_hud_blend[i].s);
+    g_hud_blend[i].s = rhi_blend_state_create(&bd);
+    g_hud_blend[i].hash = hash;
+    g_hud_blend[i].fade = fade;
+    return g_hud_blend[i].s;
+}
+
+/* The title's rasteriser with its scissor on: the layer's draws keep to
+ * their own part of the image (the rectangle, d3d8_states_hud_layer_set). */
+RhiRasterState *d3d8_states_hud_layer_raster(void)
+{
+    const DWORD *rs = d3d8_GetRenderStates();
+    RhiRasterDesc rd;
+    DWORD hash;
+    int i;
+
+    if (!rs)
+        return NULL;
+    hash = hash_raster_states(rs, TRUE);
+    for (i = 0; i < HUD_RASTERS; i++)
+        if (g_hud_raster[i].s && g_hud_raster[i].hash == hash)
+            return g_hud_raster[i].s;
+    raster_desc(rs, TRUE, &rd);
+    i = g_hud_raster_next++ % HUD_RASTERS;
+    rhi_raster_state_destroy(g_hud_raster[i].s);
+    g_hud_raster[i].s = rhi_raster_state_create(&rd);
+    g_hud_raster[i].hash = hash;
+    return g_hud_raster[i].s;
+}
+
+/* The title's blend, rasteriser and scissor back, as d3d8_states_apply
+ * last sent them, after a draw on the layer. */
+void d3d8_states_hud_layer_done(void)
+{
+    float blend_factor[4] = { 1, 1, 1, 1 };
+
+    if (g_blend_state)
+        rhi_set_blend_state(g_blend_state, blend_factor, 0xFFFFFFFF);
+    if (g_raster_state)
+        rhi_set_raster_state(g_raster_state);
+    if (g_last_scissor_on)
+        rhi_set_scissor(&g_last_scissor);
+}

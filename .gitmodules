@@ -1,0 +1,26 @@
+[submodule "xboxrecomp/third_party/XbSymbolDatabase"]
+	path = xboxrecomp/third_party/XbSymbolDatabase
+	url = https://github.com/Cxbx-Reloaded/XbSymbolDatabase.git
+	ignore = untracked
+[submodule "xboxrecomp/third_party/Vulkan-Headers"]
+	path = xboxrecomp/third_party/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+	ignore = untracked
+[submodule "xboxrecomp/third_party/volk"]
+	path = xboxrecomp/third_party/volk
+	url = https://github.com/zeux/volk.git
+	ignore = untracked
+[submodule "xboxrecomp/third_party/VulkanMemoryAllocator"]
+	path = xboxrecomp/third_party/VulkanMemoryAllocator
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+	ignore = untracked
+[submodule "xboxrecomp/third_party/SDL"]
+	path = xboxrecomp/third_party/SDL
+	url = https://github.com/libsdl-org/SDL.git
+	ignore = untracked
+[submodule "xboxrecomp/third_party/miniupnp"]
+	path = xboxrecomp/third_party/miniupnp
+	url = https://github.com/miniupnp/miniupnp.git
+[submodule "xboxrecomp/third_party/libsamplerate"]
+	path = xboxrecomp/third_party/libsamplerate
+	url = https://github.com/libsndfile/libsamplerate.git
