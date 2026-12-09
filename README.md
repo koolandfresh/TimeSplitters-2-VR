@@ -1,13 +1,35 @@
 # TimeSplitters 2 VR
 
-TimeSplitters 2 in virtual reality on the Meta Quest 3 and Quest 2: every
-level in stereo, the gun in your hand, two guns in two hands, the HUD on
-your guns and your wrist, and a VR menu for comfort, graphics and the
-game's own rules. A fan project, built on
+This is a full VR version of Timesplitters 2 for the Meta Quest! 
+
+I first bought TS2 on release, pretty much 25 years ago and I've always wanted a VR version. 
+None existed, so here we are with mine that took many nights of testing and optimising. 
+I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
+
+This is a fan project, built on
 [split2-recomp](https://github.com/phobos665/split2-recomp), a static
 recompilation of the Xbox game.
 
-**Bring your own game.** This repository and its builds contain no game
+## Features
+
+- Stereo 3D in-game on Quest 3 and Quest 2
+- Motion control for guns, including dual wielding and gun melee
+- Head tracking and room-scale movement
+- Support for 120hz at full speed with many customisation options
+- Online multiplayer via IP (system link)
+- Dynamic resolution
+- 3D binaural audio
+- Manual punching
+- Randomizer for story mode
+- Map Maker randomizer to create new fully featured maps in seconds with a shedload of options including missions
+- Full save backup and restore options for saves and custom maps
+- Haptics
+- Cheats (can be applied at any time)
+- A new lighting system for VR
+- and much more
+
+
+**REQUIRES A COPY OF THE TIMESPLITTERS 2 XBOX ISO (USA only at the moment).** This repository and its builds contain no game
 code or data. The app asks for your own copy of TimeSplitters 2 on the
 headset and builds the game there from it.
 
@@ -16,13 +38,11 @@ what is next in [the roadmap](docs/vr/ROADMAP.md).
 
 ## What you need
 
-- A Meta Quest 3 or Quest 2 (a Quest 3S takes the Quest 3's settings, a
-  Quest Pro the Quest 2's), with developer mode on, so the app can be
-  installed from outside the store.
+- A Meta Quest (Testing primarily done on Quest 3)
 - TimeSplitters 2, the **USA** Xbox release: a disc image (`.iso`) or a
   folder with the disc's files. The PAL release is not supported yet, and
   the app says so if it is given one.
-- A PC to install the app with (SideQuest, or `adb`).
+- A PC to install the app with (SideQuest, or `adb`). or sidequest on your Quest, if you download to that.
 
 ## Install and play
 
