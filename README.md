@@ -33,9 +33,6 @@ recompilation of the Xbox game.
 code or data. The app asks for your own copy of TimeSplitters 2 on the
 headset and builds the game there from it.
 
-**Status: preview.** What it does is in [the changelog](docs/vr/CHANGELOG.md),
-what is next in [the roadmap](docs/vr/ROADMAP.md).
-
 ## What you need
 
 - A Meta Quest (Testing primarily done on Quest 3)
