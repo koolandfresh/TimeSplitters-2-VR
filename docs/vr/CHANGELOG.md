@@ -3,7 +3,7 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
-## 0.1.0 (first public preview, not yet released)
+## 1.0.0
 
 The first public build. TimeSplitters 2 (the USA Xbox release, from your
 own disc) in stereo on the Meta Quest 3 and Quest 2, built on the headset
