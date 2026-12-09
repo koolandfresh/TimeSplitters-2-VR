@@ -33,6 +33,10 @@ recompilation of the Xbox game.
 code or data. The app asks for your own copy of TimeSplitters 2 on the
 headset and builds the game there from it.
 
+## AI Disclaimer
+
+Claude was used for development - if it hadn't been utilised then this project would not exist.
+
 ## What you need
 
 - A Meta Quest (Testing primarily done on Quest 3)
