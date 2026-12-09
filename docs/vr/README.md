@@ -409,5 +409,4 @@ nothing and never starts or stops the game. `-Now` records at once,
 
 ## Status
 
-What each build changed is in [CHANGELOG.md](CHANGELOG.md), and what is
-planned in [ROADMAP.md](ROADMAP.md).
+What each build changed is in [CHANGELOG.md](CHANGELOG.md).

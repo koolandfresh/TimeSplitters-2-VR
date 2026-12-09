@@ -64,5 +64,3 @@ virtual screen)
 **Not yet**
 - The PAL release: a PAL disc is told it is not supported yet.
 - System Link with a headset is built but not yet tried (experimental).
-
-See [ROADMAP.md](ROADMAP.md) for what comes next.

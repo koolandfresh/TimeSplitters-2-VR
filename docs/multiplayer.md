@@ -119,7 +119,7 @@ nothing is hosted, until the host's lobby opens.
   the front end keeps a table of its screens' functions in `.data` (round
   `0x002BCAF0`), and this was the one entry discovery had not found. With it two USA copies on one PC play (see "Measured"); two
   PCs, and the internet, have only been played with PAL.
-- The Quest (the VR port, `docs/vr/ROADMAP.md`). The card and the sessions
+- The Quest (the VR port, `docs/vr/README.md`). The card and the sessions
   are in the Android build, and the APK asks for the INTERNET permission.
   The VR menu has a NETWORK page for it (host or join, the host's address
   a number at a time; `docs/vr/README.md`), and a variable in
