@@ -335,6 +335,11 @@ int   xbox_vr_lights_half(void);
  * too: the governor's last step (vr_openxr.c governor_frame), after the
  * shadows, the ambient occlusion and the pools have gone. No row of its own. */
 int   xbox_vr_glows_half(void);
+/* How much of the view the lights' glows cover, in eyes' pictures, followed
+ * over the last second or so of light passes (d3d8_lights.c). The governor
+ * draws the glows at half the size only where they cover enough for that to
+ * pay (vr_core_shed_next). Any thread. */
+void  xbox_vr_set_glow_cover(float eyes);
 /* A title says another level has been loaded (TimeSplitters 2: when its
  * level number changes, recomp_manual.c). The governor (vr_openxr.c
  * governor_frame) puts back every light it left out and starts over, since
@@ -561,6 +566,12 @@ void xbox_vr_row_help(const char *label, const char *text);
  * xbox_vr_row_help; for a value, a choice or a switch (not a button or a
  * line). For rows that would change the rules of a game others are in. */
 void xbox_vr_row_lock(const char *label, const int *locked, const char *text);
+/* The same for the rows of that label on one page (as for the _at forms;
+ * rows already added), not on every page: where two pages each have a row
+ * of one label, each with its own text or lock. A row's own text is shown
+ * in place of its label's. */
+void xbox_vr_row_help_at(int page, const char *label, const char *text);
+void xbox_vr_row_lock_at(int page, const char *label, const int *locked, const char *text);
 /* Rows of the title's already added to `page` (as for the _at forms) that
  * are shown only with the menu's ADVANCED SETTINGS on: those under
  * `heading` (NULL: any) called `label` (NULL: all of them). A finer setting
@@ -617,6 +628,19 @@ int  xbox_vr_draw_tag(void);
  * hands' anchors set a draw goes with the nearer one -- a title that draws
  * a gun's first piece before that gun's model-view. */
 void xbox_vr_set_draw_hand_exact(int on);
+/* While on, the screen-space sprites drawn under a gun's tag belong at that
+ * gun's muzzle (a charge's glow): each goes onto the hand with its middle
+ * at the muzzle the title reported (xbox_vr_set_scope_muzzle), whether or
+ * not it tests depth and at whatever depth it was drawn. Off (the default),
+ * only a sprite depth-tested at the world's depths goes with the gun, from
+ * where it is. */
+void xbox_vr_set_gun_sprites_at_muzzle(int on);
+/* While on, the screen-space sprites the title draws are the world's (its
+ * particles, which it has put in the world itself, a gun's own at the gun
+ * in the hand): none is taken for a muzzle flash at the title's own gun and
+ * moved with the gun, however near that muzzle it is. Off (the default), a
+ * batch all near the title's muzzle goes with the gun. */
+void xbox_vr_set_world_sprites(int on);
 /* Faces a title adds to one of its held guns, where its own camera never
  * looked and the model was left open (TimeSplitters 2: the undersides of
  * nine guns' grips). While draws are tagged as a gun, an

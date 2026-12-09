@@ -3782,6 +3782,30 @@ static int vr_eyes_for_draw(void)
                 kind = VR_EYES_GUN_HUD_LEFT + (p - XBOX_D3D8_2D_GUN_LEFT);
             } else if (p >= XBOX_D3D8_2D_CENTRE && p <= XBOX_D3D8_2D_EDGE)
                 kind = VR_EYES_HUD;
+            /* A sprite the title says belongs at the muzzle of the gun it
+             * is drawn for (xbox_vr_set_gun_sprites_at_muzzle: a charge's
+             * glow): onto the hand at the muzzle, whatever its depth, and
+             * whether or not it was drawn as a light's glow. Only a
+             * depth-tested one at the world's depths is taken for the gun's
+             * below; TimeSplitters 2's Lasergun glow was not, and followed
+             * the head where the game's own gun would be. */
+            else if (vr_core_gun_sprites_at_muzzle() &&
+                     (p == XBOX_D3D8_2D_AUTO || p == XBOX_D3D8_2D_GLOW) && g_vr_2d_known &&
+                     !g_vr_2d_full && !draw_reads_full_screen_copy() &&
+                     (xbox_vr_draw_tag() == XBOX_VR_TAG_GUN_LEFT ||
+                      xbox_vr_draw_tag() == XBOX_VR_TAG_GUN_RIGHT)) {
+                static unsigned long said;
+                kind = xbox_vr_draw_tag() == XBOX_VR_TAG_GUN_LEFT ? VR_EYES_GUN_2D_LEFT
+                                                                  : VR_EYES_GUN_2D_RIGHT;
+                vr_core_set_sprite_mid(g_vr_2d_mid[0], g_vr_2d_mid[1]);
+                if (said++ < 6 || said % 600 == 0)
+                    fprintf(stderr, "[VR] a gun's sprite for its muzzle (%lu): %u vertices, z %.4f..%.4f "
+                            "(%u at the world's depths), depth test %s, %s, middle %.3f %.3f\n", said,
+                            g_vr_2d_n, (double)g_vr_2d_zlo, (double)g_vr_2d_zhi, g_vr_2d_n_world,
+                            rs && rs[D3DRS_ZENABLE] && rs[D3DRS_ZFUNC] != D3DCMP_ALWAYS ? "on" : "off",
+                            p == XBOX_D3D8_2D_GLOW ? "drawn as a light's glow" : "placed nowhere",
+                            (double)g_vr_2d_mid[0], (double)g_vr_2d_mid[1]);
+            }
             else if (p == XBOX_D3D8_2D_GLOW) {
                 float gx, gy, gd, gs, gw = (float)d3d8_GetGuestWidth(), gh = (float)d3d8_GetGuestHeight();
                 static unsigned long drawn, found, handed_other;
@@ -4022,6 +4046,15 @@ static int vr_eyes_for_draw(void)
             vr_eye_cb_put(&want);
             return piece;
         }
+    }
+    if (kind >= 0) {
+        /* The draw's own slice of depth (its program's c58/c59): the
+         * world's goes with the projection the sprites are put back
+         * through, and a sprite drawn in another (a title's gun's) is put
+         * back from its own (vr_core_set_draw_depth). */
+        float za = 1.0f, zb = 0.0f;
+        int own = d3d8_shaders_draw_is_program() && d3d8_vsh_bound_depth_map(&za, &zb);
+        vr_core_set_draw_depth(za, zb, own);
     }
     if (kind >= 0 &&
         vr_core_eye_clip(kind == VR_EYES_HUD || VR_EYES_ON_HAND(kind) ? NULL : proj, kind,

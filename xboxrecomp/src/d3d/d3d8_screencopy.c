@@ -302,10 +302,13 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
     d3d8_lights_flush("a screen copy");   /* lights late: the copy has them, as before */
 
     dst_image = tex->image;
-    memset(&rtvd, 0, sizeof rtvd);
-    rtvd.format = tex->host_format;
-    rtvd.dim = RHI_VIEW_DIM_2D;
-    rtv = rhi_view_create(dst_image, RHI_VIEW_RENDER_TARGET, &rtvd);
+    if (!tex->copy_rtv) {
+        memset(&rtvd, 0, sizeof rtvd);
+        rtvd.format = tex->host_format;
+        rtvd.dim = RHI_VIEW_DIM_2D;
+        tex->copy_rtv = rhi_view_create(dst_image, RHI_VIEW_RENDER_TARGET, &rtvd);
+    }
+    rtv = tex->copy_rtv;                /* kept with the texture (tex_Release) */
     if (!rtv) {
         static int said;
         if (!said++)
@@ -339,7 +342,6 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
         if (w <= 0 || h <= 0 || ax >= (LONG)tex->width || ay >= (LONG)tex->height) {
             rhi_output_restore(&saved);
             rhi_pass_tag(tag);
-            rhi_view_destroy(rtv);
             return S_OK;                /* nothing of it lands in the texture */
         }
         if (ax < 0) { w += ax; ax = 0; }
@@ -390,7 +392,6 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
     }
     rhi_output_restore(&saved);
     rhi_pass_tag(tag);
-    rhi_view_destroy(rtv);
     g.copies++;
     tex->copies_unread++;
     /* A draw sampling this is re-presenting the frame, and has to cover

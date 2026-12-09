@@ -866,8 +866,10 @@ def walk_check(lay, graphs, items):
     """Whether the map can be walked out of from anywhere one can get to:
     the tiles' walking graphs (drops one way) joined at every doorway that
     meets another, walked from the first tile's reached group, forwards and
-    backwards. Returns the places one can get to and not come back from
-    (each a tile and a pad or doorway) and the items one cannot reach."""
+    backwards. Returns the places one cannot come back from (each a tile and
+    a pad or doorway), whether or not the graph gets there: a player goes
+    over edges where no link leads, so a place the graph never reaches is
+    not one nobody gets into. And the items one cannot reach."""
     out = {}
     for ti, (t, x, z, l, r) in enumerate(lay.tiles):
         for v, ws in graphs[t][0].items():
@@ -895,7 +897,10 @@ def walk_check(lay, graphs, items):
                     stack.append(w)
         return seen
     fwd, home = walk(out, roots[0]), walk(back, roots[0])
-    traps = [v for v in fwd if v not in home]
+    places = set(out)
+    for ws in out.values():
+        places.update(ws)
+    traps = [v for v in places if v not in home]
     lost = []
     for ti, its in items.items():
         t = lay.tiles[ti][0]

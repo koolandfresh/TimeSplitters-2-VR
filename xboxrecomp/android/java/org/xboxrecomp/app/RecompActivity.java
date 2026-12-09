@@ -22,6 +22,10 @@ import org.libsdl.app.SDLActivity;
  *
  * Back opens the in-game menu (GameMenu). Back from a controller is left to
  * the game, whose pad has its own Back button.
+ *
+ * It runs in its own process (":game", AndroidManifest.xml.in), apart from
+ * the setup and build screens, so nothing they hold in memory is here: what
+ * it needs from them comes in the intent.
  */
 public class RecompActivity extends SDLActivity implements GameMenu.Host {
     // src/host/android_main.c

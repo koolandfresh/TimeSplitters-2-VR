@@ -187,6 +187,7 @@ static struct VrCoreState {
     VrPose  cam;                    /* the camera of the frame being drawn, tracking space */
     int     draw_tag;
     int     tag_exact;                  /* xbox_vr_set_draw_hand_exact: the tag's hand, always */
+    int     gun_sprite_snap;            /* xbox_vr_set_gun_sprites_at_muzzle */
     double  anchor[2][3];
     int     anchor_set[2];              /* by the title: the auto anchor stays out */
     int     anchor_fresh[2];            /* ... during this frame (both: two guns out) */
@@ -348,7 +349,9 @@ static struct VrCoreState {
     double  sprite_z;                   /* the next 2D sprite's depth (its clip z / w) */
     double  sprite_box[6];              /* vr_core_set_sprite_box: x0 y0 x1 y1 z0 z1 */
     int     sprite_box_set;
-    unsigned long muzzle_hits, muzzle_spread;   /* muzzle_sprite_hand's, for the log */
+    unsigned long muzzle_hits, muzzle_spread, muzzle_hand_left;   /* muzzle_sprite_hand's, for the log */
+    int     world_sprites;              /* xbox_vr_set_world_sprites */
+    unsigned long world_sprites_kept;   /* batches drawn while it is on, for the log */
     double  pulse_until[B_COUNT];
 
     /* turning */
@@ -395,6 +398,11 @@ static struct VrCoreState {
     int     single_pass, multiview_ok, gun_detect;
     unsigned gen;                       /* bumped whenever an eye's matrices would change */
     float   ref_proj[16];               /* the world's projection, for the HUD's plane */
+    float   ref_za, ref_zb;             /* the slice of depth its draw had (vr_core_set_draw_depth) */
+    int     ref_z_set;                  /* 0: the identity */
+    float   draw_za, draw_zb;           /* vr_core_set_draw_depth: the next draw's */
+    int     draw_z_own, draw_z_fresh;
+    unsigned long band_sprites;         /* sprites put back from a slice of their own, for the log */
     float   gun_zw[2][8];               /* each hand's gun projection's z and w rows (the laser's depth) */
     int     gun_zw_set[2];
     int     laser_depth;                /* vr_laser_depth: 0 none, 1 the world's, 2 world and gun */
@@ -404,6 +412,12 @@ static struct VrCoreState {
     double  world_near;                 /* the most common near plane, last frame */
     double  nears[8], last_nears[8];
     int     near_count[8], n_nears, last_count[8], last_n, last_total;
+    /* The x and y scales of the projections through the world's near plane
+     * (note_scale): this frame's, counted, and last frame's commonest (0
+     * until there is one). Sprites go back through the world's alone. */
+    float   scales[8][2], world_scale[2];
+    int     scale_count[8], n_scales;
+    unsigned long ref_refused;          /* draws at the world's near plane not taken (logged) */
     int     anchored[2];                /* the hand's gun anchor was taken this frame */
     int     gun_draws[2], gun_by_near, hud_draws, sprite_draws, eye_frames;
 } S;
@@ -1636,6 +1650,7 @@ static struct {
     int nokeep;                         /* a value not kept in vr_menu.conf (the title keeps it) */
     const int *lock;                    /* out of use while *lock (xbox_vr_row_lock) ... */
     const char *lock_text;              /* ... and what it shows then */
+    const char *help;                   /* what it does, its own (xbox_vr_row_help_at); NULL: by label */
     int stepper;                        /* a slider with a step button at each end (xbox_vr_page_number_at) */
     int adv;                            /* shown only with ADVANCED SETTINGS (xbox_vr_page_advanced) */
     const float *when;                  /* shown only while *when is when_eq (xbox_vr_page_shown_when) */
@@ -2126,7 +2141,25 @@ void vr_core_set_shed(int bits)
  * themselves. Last, the glows are not left out but drawn at half the size
  * (a quarter of the pixels): Siberia's floodlights cost up to 7.7 ms of the
  * GPU a title frame in their glows alone, with the rest already out. 0:
- * nothing left that would change the frame. */
+ * nothing left that would change the frame.
+ *
+ * The glows only where they cover enough of the view to be worth it
+ * (xbox_vr_set_glow_cover), or in a level the title says is heavy. At half
+ * the size they take two passes of their own and a read of the whole
+ * picture to put back, whatever they cover: in the ice arena and the
+ * MapMaker's maps, whose glows covered from nothing to a fifth of an eye's
+ * picture, the lights went from 0.2-0.5 ms of the GPU a title frame to
+ * 1.9-3.0, and with the GPU never having room after that they stayed so for
+ * the rest of the level. Siberia's floodlights cover one to two and a half
+ * eyes' pictures. */
+#define VR_GLOWS_HALF_COVER 1.0f        /* eyes' pictures covered, on average */
+static volatile float g_glow_cover;
+
+void xbox_vr_set_glow_cover(float eyes)
+{
+    g_glow_cover = eyes;
+}
+
 int vr_core_shed_next(int shed)
 {
     int own = S.own_lights && S.glows_on, pools = own && S.light_pools && !(shed & VR_SHED_POOLS);
@@ -2137,7 +2170,7 @@ int vr_core_shed_next(int shed)
         return VR_SHED_AO;
     if (pools)
         return VR_SHED_POOLS;
-    if (own && !(shed & VR_SHED_GLOWS))
+    if (own && !(shed & VR_SHED_GLOWS) && (g_glow_cover >= VR_GLOWS_HALF_COVER || vr_core_level_heavy()))
         return VR_SHED_GLOWS;
     return 0;
 }
@@ -2725,6 +2758,32 @@ void xbox_vr_page_advanced(int page, const char *heading, const char *label)
     int at = 0, t;
     while ((t = title_rows_next(page, heading, label, &at)) >= 0)
         g_title_opt[t].adv = 1;
+}
+
+/* Help and a lock for one page's rows of a label, not every page's: two
+ * pages may each have a row of one label, and the by-label forms gave both
+ * rows whichever text or lock came last. */
+void xbox_vr_row_help_at(int page, const char *label, const char *text)
+{
+    int at = 0, t;
+
+    if (!label)
+        return;
+    while ((t = title_rows_next(page, NULL, label, &at)) >= 0)
+        g_title_opt[t].help = text;
+}
+
+void xbox_vr_row_lock_at(int page, const char *label, const int *locked, const char *text)
+{
+    int at = 0, t;
+
+    if (!label || !locked)
+        return;
+    while ((t = title_rows_next(page, NULL, label, &at)) >= 0)
+        if (!g_title_opt[t].kind) {
+            g_title_opt[t].lock = locked;
+            g_title_opt[t].lock_text = text;
+        }
 }
 
 void xbox_vr_page_shown_when(int page, const char *heading, const float *value, float equals)
@@ -3766,8 +3825,7 @@ static const char *item_help(int item)
                                "middle. Takes effect when the menu next opens.";
     case I_MENU_DIST:   return "How far ahead of you the panel opens. Its text stays the same size: Size "
                                "makes it bigger or smaller. Takes effect when the menu next opens.";
-    case I_MENU_SIZE:   return "How big the panel is, for its distance. At 100% its text is as big as the old "
-                               "square menu's.";
+    case I_MENU_SIZE:   return "How big the panel and its text look, whatever its distance.";
     case I_GUN_SCALE:   return "The gun's size in your hand.";
     case I_GUN_FWD:     return "Moves the gun forward or back in your hand.";
     case I_GUN_UP:      return "Moves the gun up or down in your hand.";
@@ -3860,7 +3918,7 @@ static const char *item_help(int item)
                                "and how the frames are paced.";
     case I_BUTTON_TEST: return "Shows what each Touch control presses in the game as you press it. Hold any "
                                "control to leave.";
-    case I_RESET_BINDS: return "Forgets the controls remapped in the menu by earlier builds: each goes back to "
+    case I_RESET_BINDS: return "Forgets any controls remapped in the VR menu's own settings: each goes back to "
                                "the settings file's, or the game's.";
     case I_SAVE_PICK:   return "The game's saves on this headset. The stick steps through them.";
     case I_SAVE_INFO:   return "When this save was last written.";
@@ -3911,7 +3969,8 @@ static void menu_about(int item, int page, VrMenuView *out)
     item_text(item, label, sizeof label, value, sizeof value);
     snprintf(out->about_title, sizeof out->about_title, "%s", label);
     if (item >= I_TITLE && item < I_TITLE + g_title_opts)
-        help = title_row_help(g_title_opt[item - I_TITLE].label);
+        help = g_title_opt[item - I_TITLE].help ? g_title_opt[item - I_TITLE].help
+                                                : title_row_help(g_title_opt[item - I_TITLE].label);
     else
         help = item_help(item);
     snprintf(out->about, sizeof out->about, "%s", help ? help : "");
@@ -3925,11 +3984,17 @@ static void item_ctl(int item, VrMenuView *out, int i)
     double lo = 0.0, hi = 1.0, v = 0.0;
     int k;
 
+/* The option set (`at`) is worked out before the options are copied, with
+ * a counter of the macro's own: TEXTURE FILTER and SNAP TURN pass an `at`
+ * made from `k`, which the copying loop used to leave at the count, so
+ * their controls always showed the last option (16x) or the first (Off)
+ * whatever was set, while the value beside them was right. */
 #define OPTS(names, count, at) do { \
+        int at_ = (at), o_; \
         out->nopt[i] = (count) < VR_MENU_OPTS ? (count) : VR_MENU_OPTS; \
-        for (k = 0; k < out->nopt[i]; k++) \
-            snprintf(out->opt[i][k], sizeof out->opt[i][k], "%s", (names)[k]); \
-        out->cur[i] = (at); out->ctl[i] = VR_CTL_CHOICE; } while (0)
+        for (o_ = 0; o_ < out->nopt[i]; o_++) \
+            snprintf(out->opt[i][o_], sizeof out->opt[i][o_], "%s", (names)[o_]); \
+        out->cur[i] = at_; out->ctl[i] = VR_CTL_CHOICE; } while (0)
 #define SLIDE(x, a, b) do { v = (x); lo = (a); hi = (b); out->ctl[i] = VR_CTL_SLIDER; } while (0)
 #define SWITCH(x) do { out->on[i] = !!(x); out->ctl[i] = VR_CTL_TOGGLE; } while (0)
     out->ctl[i] = VR_CTL_TEXT;
@@ -5780,6 +5845,100 @@ int vr_core_pointer(float *u, float *v)
     return 1;
 }
 
+/* ── the VR menu's button beside the virtual screen ──
+ *
+ * Both sticks clicked opens the VR menu, and nothing on the screen says so.
+ * While the title's frames are on the virtual screen, a button to its right
+ * says it and opens it: pointed at with either hand it lights (a tick on
+ * that hand as it does), and that hand's trigger opens the menu; the
+ * trigger goes nowhere else while it points there. Not shown while the menu
+ * is open. Sized by the screen's distance, not its width, so it reads the
+ * same at every SCREEN SIZE; a little way off the screen's right edge,
+ * level with its middle, and turned about its upright to face where the
+ * screen was put from. */
+#define SB_WIDE   0.18                  /* its width, of the screen's distance */
+#define SB_TALL   (216.0 / 512.0)       /* its height, of its width: its image's (vr_openxr.c) */
+#define SB_GAP    0.06                  /* off the screen's edge, of the screen's distance */
+#define SB_SLACK  1.15                  /* a pointer this far past its edges still finds it */
+
+static int g_sb_lit = -1;               /* the hand pointing at it, or -1 */
+
+static int screen_button_at(VrPose *at, double *w, double *h)
+{
+    VrPose sp;
+    double d = S.screen_dist, cx;
+
+    if (S.mode == XBOX_VR_MODE_STEREO || S.menu_open || !S.have_body || d <= 0.0)
+        return 0;
+    sp = vr_core_screen_pose();
+    *w = SB_WIDE * d;
+    *h = *w * SB_TALL;
+    cx = d * tan(S.screen_deg * 0.5 * M_PI / 180.0) + SB_GAP * d + *w * 0.5;
+    at->q = q_norm(q_mul(sp.q, q_from_yaw(atan2(-cx, d))));
+    at->p = pose_apply(sp, v3(cx, 0.0, -d));
+    return 1;
+}
+
+/* A hand's aim on the button, as pointer_hit finds the screen. */
+static int screen_button_hit(int hand, const VrPose *at, double w, double h)
+{
+    VrPose inv;
+    VrV3 o, d, fw;
+    double t;
+
+    if (!S.v.valid || !S.v.hand_valid[hand])
+        return 0;
+    inv = pose_inv(*at);
+    fw = q_rotate(S.v.aim[hand].q, v3(0, 0, -1));
+    o = pose_apply(inv, S.v.aim[hand].p);
+    d = v3_sub(pose_apply(inv, v3_add(S.v.aim[hand].p, fw)), o);
+    if (o.z <= 0.0 || d.z > -1e-6)
+        return 0;
+    t = -o.z / d.z;
+    return fabs(o.x + t * d.x) <= w * 0.5 * SB_SLACK && fabs(o.y + t * d.y) <= h * 0.5 * SB_SLACK;
+}
+
+/* Once a frame on the virtual screen: 1 if it opened the menu. The trigger
+ * of the hand pointing at it is taken out of `c`. */
+static int screen_button_update(VrControls *c)
+{
+    VrPose at;
+    double w, h;
+    int gun = S.left_handed ? 0 : 1, lit = -1, k;
+
+    if (screen_button_at(&at, &w, &h))
+        for (k = 0; k < 2 && lit < 0; k++)
+            if (screen_button_hit(k ? gun ^ 1 : gun, &at, w, h))
+                lit = k ? gun ^ 1 : gun;
+    if (lit >= 0 && lit != g_sb_lit)
+        haptic(lit, 0.25f, 0.02f, 0.0f);
+    g_sb_lit = lit;
+    if (lit < 0)
+        return 0;
+    if (c->trigger[lit] > 0.6f && S.prev.trigger[lit] <= 0.6f) {
+        fprintf(stderr, "[VR] the VR menu opened by its button beside the screen (the %s hand)\n",
+                lit ? "right" : "left");
+        haptic(lit, 0.5f, 0.05f, 0.0f);
+        g_sb_lit = -1;
+        menu_set_open(1);
+        return 1;
+    }
+    c->trigger[lit] = 0.0f;
+    return 0;
+}
+
+int vr_core_screen_button(VrScreenButton *out)
+{
+    double w, h;
+
+    if (!screen_button_at(&out->pose, &w, &h))
+        return 0;
+    out->w = (float)w;
+    out->h = (float)h;
+    out->lit = g_sb_lit >= 0;
+    return 1;
+}
+
 /* MEASURE SETTINGS (the DEVELOPER page): in play, once the menu closes, each
  * setting the renderer changes as it runs is tried in turn -- from what the
  * player has set, one at a time -- for a few seconds, and the GPU's and the
@@ -5956,8 +6115,13 @@ void vr_core_set_controls(const VrControls *in, double now_s)
 
     if (S.mode != XBOX_VR_MODE_STEREO) {
         /* The virtual screen: the Touch controllers are the pad, and the
-         * gun hand the menu pointer where the title shows a highlight. */
-        int pointing = pointer_update(&c, gun, now_s);
+         * gun hand the menu pointer where the title shows a highlight. The
+         * VR menu's button beside it first: opened by it, nothing else this
+         * frame, as with both sticks. */
+        int pointing;
+        if (screen_button_update(&c))
+            return;
+        pointing = pointer_update(&c, gun, now_s);
         S.sticks[0] = axis(c.stick_x[0]);
         S.sticks[1] = axis(c.stick_y[0]);
         S.sticks[2] = axis(c.stick_x[1]);
@@ -6451,6 +6615,35 @@ static void note_near(double z)
     S.near_count[k]++;
 }
 
+/* A projection through the world's near plane, by its x and y scales:
+ * counted this frame, and whether it is the world's -- last frame's
+ * commonest, or this frame's so far (a scope zooming changes the world's
+ * own from one frame to the next). */
+static int note_scale(float sx, float sy)
+{
+    int k, most = 0, j;
+
+    for (k = 0; k < S.n_scales; k++)
+        if (fabsf(S.scales[k][0] - sx) <= sx * 0.01f && fabsf(S.scales[k][1] - sy) <= sy * 0.01f)
+            break;
+    if (k == S.n_scales) {
+        if (S.n_scales == 8)
+            return 1;                   /* not counted: taken, as before */
+        S.scales[k][0] = sx;
+        S.scales[k][1] = sy;
+        S.scale_count[k] = 0;
+        S.n_scales++;
+    }
+    S.scale_count[k]++;
+    if (S.world_scale[1] <= 0.0f ||
+        (fabsf(S.world_scale[0] - sx) <= sx * 0.01f && fabsf(S.world_scale[1] - sy) <= sy * 0.01f))
+        return 1;
+    for (j = 0; j < S.n_scales; j++)
+        if (S.scale_count[j] > most)
+            most = S.scale_count[j];
+    return S.scale_count[k] >= most;
+}
+
 static int few_last_frame(double z)
 {
     int k;
@@ -6720,11 +6913,31 @@ static int sprite_unproject(const VrM4 *Pi, double x, double y, double z, double
  * off put the box's middle (in screen and in z/w, which crowds the
  * distance towards the eye) beside the muzzle, and the whole fire went
  * with the gun, following the hand (up close to burning debris, the flames
- * moved with the view and hung by the rifle's scope). */
+ * moved with the view and hung by the rifle's scope).
+ *
+ * A batch all at one depth (its nearest and farthest depths within 10 cm
+ * of each other) is a flash, however wide: within a metre. The plasma
+ * guns' flashes reach 0.51-0.61 m from the muzzle, all at one depth, and
+ * at half a metre they were left in the world, hanging where the game's
+ * own gun is, off to the side of the view. A fire is spread in depth (the
+ * debris: 0.71 to 0.98 in z / w, metres apart).
+ *
+ * A sprite nearer the muzzle of the gun in the hand (the title's muzzle
+ * through the gun's matrix) than the title's own muzzle is left in the
+ * world: the title has started it at the gun in the hand already, and the
+ * two muzzles can be within a quarter of a metre of each other when the
+ * hand is held out where the title's gun is drawn.
+ *
+ * Sprites the title draws as the world's (xbox_vr_set_world_sprites) are
+ * not tested at all. A test of where a sprite is cannot tell a particle the
+ * title started at the gun in the hand once it has drifted off: the plasma
+ * autorifle's steam rises from the barrel in the hand, and the puffs that
+ * drifted nearer the title's muzzle than the hand's were moved with the
+ * gun as well, as far again, and drawn nearer the eye than the barrel. */
 static int muzzle_sprite_hand(void)
 {
     VrM4 P, Pi;
-    double p[3];
+    double p[3], deep = 0.0;
     int gun = S.left_handed ? 0 : 1, h;
 
     if (!S.muzzle_set || S.mode != XBOX_VR_MODE_STEREO)
@@ -6734,8 +6947,21 @@ static int muzzle_sprite_hand(void)
         return -1;
     if (!sprite_unproject(&Pi, S.sprite_mid[0], S.sprite_mid[1], S.sprite_z, p))
         return -1;
+    if (S.sprite_box_set) {
+        /* How deep the batch is: its middle at its nearest and its
+         * farthest depth (one that will not unproject is as deep as can
+         * be). */
+        double a[3], b[3];
+        if (sprite_unproject(&Pi, S.sprite_mid[0], S.sprite_mid[1], S.sprite_box[4], a) &&
+            sprite_unproject(&Pi, S.sprite_mid[0], S.sprite_mid[1], S.sprite_box[5], b))
+            deep = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) +
+                        (a[2] - b[2]) * (a[2] - b[2]));
+        else
+            deep = 1e30;
+    }
     for (h = 0; h < 2; h++) {
         double m[3], dx, dy, dz, far = 0.0, upm = S.upm > 0.0 ? S.upm : 1.0;
+        double reach = deep < 0.1 * upm ? 1.0 : 0.5;     /* metres: a flash, or a batch in depth */
         int k;
         if (h != gun && !S.two_guns_prev)
             continue;
@@ -6745,6 +6971,26 @@ static int muzzle_sprite_hand(void)
         dx = p[0] - m[0]; dy = p[1] - m[1]; dz = p[2] - m[2];
         if (dx * dx + dy * dy + dz * dz >= 0.25 * 0.25 * S.upm * S.upm)
             continue;
+        if (S.v.hand_valid[h]) {
+            /* Nearer the muzzle of the gun in the hand than the title's
+             * own: a sprite the title started at the gun in the hand
+             * already (TimeSplitters 2's guns' charge and steam, through
+             * xbox_vr_gun_point), which is in the world where it belongs.
+             * Moved with the gun as well, it would go as far again. */
+            VrM4 g = gun_matrix(h);
+            double a[3], e2 = 0.0, m2 = dx * dx + dy * dy + dz * dz;
+            for (k = 0; k < 3; k++) {
+                a[k] = g.m[k][0] * m[0] + g.m[k][1] * m[1] + g.m[k][2] * m[2] + g.m[k][3];
+                e2 += (p[k] - a[k]) * (p[k] - a[k]);
+            }
+            if (e2 < m2) {
+                if (S.muzzle_hand_left++ < 6 || S.muzzle_hand_left % 500 == 0)
+                    fprintf(stderr, "[VR] sprites at the muzzle of the gun in the %s hand left in the "
+                            "world: they are %.2f m from it, %.2f m from the title's (%lu)\n",
+                            h ? "right" : "left", sqrt(e2) / upm, sqrt(m2) / upm, S.muzzle_hand_left);
+                continue;
+            }
+        }
         /* The farthest corner of the batch's box from the muzzle, in the
          * title's units (a corner that will not unproject is as far as can
          * be). Logged in metres either way, so a headset's log says how
@@ -6761,21 +7007,22 @@ static int muzzle_sprite_hand(void)
             if (d > far)
                 far = d;
         }
-        if (far >= 0.5 * S.upm) {
+        if (far >= reach * S.upm) {
             /* Its middle at the muzzle, its batch spread far past it: a
              * batch of the world's (the first 6, then one in 500). */
             if (S.muzzle_spread++ < 6 || S.muzzle_spread % 500 == 0)
                 fprintf(stderr, "[VR] sprites whose middle is at the gun's muzzle left in the world: "
-                        "their batch reaches %.2f m from it (%lu; box x %.2f..%.2f y %.2f..%.2f "
-                        "z %.4f..%.4f)\n", far / upm, S.muzzle_spread, S.sprite_box[0],
-                        S.sprite_box[2], S.sprite_box[1], S.sprite_box[3], S.sprite_box[4],
-                        S.sprite_box[5]);
+                        "their batch reaches %.2f m from it, %.2f m deep (%lu; box x %.2f..%.2f "
+                        "y %.2f..%.2f z %.4f..%.4f)\n", far / upm, deep / upm, S.muzzle_spread,
+                        S.sprite_box[0], S.sprite_box[2], S.sprite_box[1], S.sprite_box[3],
+                        S.sprite_box[4], S.sprite_box[5]);
             continue;
         }
         if (S.muzzle_hits++ < 6 || S.muzzle_hits % 500 == 0) {
             if (S.sprite_box_set)
                 fprintf(stderr, "[VR] sprites at the gun's muzzle go with the %s gun, all of them "
-                        "within %.2f m of it (%lu)\n", h ? "right" : "left", far / upm, S.muzzle_hits);
+                        "within %.2f m of it, %.2f m deep (%lu)\n", h ? "right" : "left", far / upm,
+                        deep / upm, S.muzzle_hits);
             else
                 fprintf(stderr, "[VR] sprites at the gun's muzzle go with the %s gun, by their "
                         "middle alone: no box given (%lu)\n", h ? "right" : "left", S.muzzle_hits);
@@ -6783,6 +7030,74 @@ static int muzzle_sprite_hand(void)
         return h;
     }
     return -1;
+}
+
+/* A gun's sprite that the title says belongs at that gun's muzzle
+ * (xbox_vr_set_gun_sprites_at_muzzle): the eyes' matrices that put its
+ * middle there, whatever depth it was drawn at, and take it onto the hand
+ * as the gun goes. Its corners keep the size they have on the title's
+ * screen, at the muzzle's distance from the title's camera.
+ *
+ * Its own depth is not used (Z: every vertex at the muzzle's depth on the
+ * screen). The sprite a gun is drawn with need not be depth-tested at the
+ * world's depths; one that was not was not taken for the gun's at all,
+ * and was left on the HUD's plane or flat on the view, following the head
+ * at the place on the screen where the title's own gun would have it. In
+ * the headset, the Lasergun's glow hung there, apart from the gun in the
+ * hand and from the world, whichever way either moved.
+ *
+ * Then its middle is moved onto the muzzle (C), so that a sprite placed
+ * a little off it on the screen (or one drawn while the muzzle known here
+ * is a weapon behind) still starts at the gun in the hand. */
+static int eye_k_gun_sprite(int hand, float out[48])
+{
+    static unsigned long said;
+    VrM4 P, Pi, Pe, D, G, K, C, Z;
+    double m[3], c[3], clip[4], zm, off;
+    float pe[16];
+    int gun = S.left_handed ? 0 : 1, e, r;
+
+    if (!S.have_ref || !S.muzzle_set || S.mode != XBOX_VR_MODE_STEREO || !S.v.hand_valid[hand])
+        return 0;
+    m4_from_rows(&P, S.ref_proj);
+    if (!m4_inverse(&P, &Pi))
+        return 0;
+    m[0] = hand == gun ? S.muzzle[0] : -S.muzzle[0];
+    m[1] = S.muzzle[1];
+    m[2] = S.muzzle[2];
+    for (r = 0; r < 4; r++)
+        clip[r] = P.m[r][0] * m[0] + P.m[r][1] * m[1] + P.m[r][2] * m[2] + P.m[r][3];
+    if (fabs(clip[3]) < 1e-9)
+        return 0;
+    zm = clip[2] / clip[3];
+    if (!sprite_unproject(&Pi, S.sprite_mid[0], S.sprite_mid[1], zm, c))
+        return 0;
+    off = sqrt((m[0] - c[0]) * (m[0] - c[0]) + (m[1] - c[1]) * (m[1] - c[1]) + (m[2] - c[2]) * (m[2] - c[2]));
+    if (said++ < 6 || said % 600 == 0)
+        fprintf(stderr, "[VR] a gun's sprite put at its muzzle (%s hand): its middle was %.2f m off it "
+                "on the title's screen, at the muzzle's depth (%lu)\n", hand ? "right" : "left",
+                off / (S.upm > 0.0 ? S.upm : 1.0), said);
+    Z = m4_ident();
+    Z.m[2][2] = 0.0;                    /* z' = the muzzle's z, times w */
+    Z.m[2][3] = zm;
+    C = m4_translate(m[0] - c[0], m[1] - c[1], m[2] - c[2]);
+    for (e = 0; e < 3; e++) {
+        if (e == 2) {
+            memset(out + 32, 0, 16 * sizeof(float));     /* the gun itself: nothing in the scope's view */
+            continue;
+        }
+        eye_projection(e, S.ref_proj, pe);  /* first: it says which way z points */
+        m4_from_rows(&Pe, pe);
+        D = eye_delta(e);
+        G = gun_matrix(hand);
+        D = m4_mul(&D, &G);
+        K = m4_mul(&Pe, &D);
+        K = m4_mul(&K, &C);
+        K = m4_mul(&K, &Pi);
+        K = m4_mul(&K, &Z);
+        m4_to_rows(&K, out + e * 16);
+    }
+    return 1;
 }
 
 /* The world's projection's depth rows (z and w, as column-vector rows) and
@@ -7581,10 +7896,65 @@ static int eye_k_ray(float out[48], double s, double depth)
     return 1;
 }
 
+void vr_core_set_draw_depth(float a, float b, int own)
+{
+    S.draw_za = a;
+    S.draw_zb = b;
+    S.draw_z_own = own;
+    S.draw_z_fresh = 1;
+}
+
+/* A sprite the title projected itself and drew in a slice of depth of its
+ * own, put back in the world (VR_EYES_WORLD_2D): out, made for a position
+ * whose depth is in the reference projection's slice (eye_k_3d with
+ * S.ref_proj), is made for one in the sprite's (a, b) instead, and gives
+ * the eyes a depth in the sprite's slice again. A title that keeps its
+ * first-person gun in front of the world by drawing it in a slice of the
+ * depth buffer before the world's draws some sprites there too
+ * (TimeSplitters 2's overheat steam, 0.0053-0.0092, the world 0.0092-1):
+ * taken as the world's, every such depth is the world's nearest, and the
+ * steam rising from the barrel was drawn 15 cm from the eyes along its
+ * line of sight, whatever its distance, in both eyes. Now it is where the
+ * title put it, and still in front of the world as the title meant it to
+ * be, tested against the gun in the same slice. A sprite in the
+ * reference's own slice, or with none of its own, is left as it was. */
+static int sprite_own_depth(int ok, float out[48], int own, float a, float b)
+{
+    float ra_ = S.ref_z_set ? S.ref_za : 1.0f, rb_ = S.ref_z_set ? S.ref_zb : 0.0f;
+    double ra, rb, la, lb;
+    int e, r;
+
+    if (!ok || !own || fabsf(a) < 1e-9f || fabsf(ra_) < 1e-9f || (a == ra_ && b == rb_))
+        return ok;
+    ra = (double)ra_ / a;               /* its z / w into the reference's */
+    rb = rb_ - b * ra;
+    la = (double)a / ra_;               /* and the eye's back into its own */
+    lb = b - rb_ * la;
+    for (e = 0; e < 3; e++) {
+        float *k = out + e * 16;
+        for (r = 0; r < 4; r++) {
+            k[r * 4 + 3] = (float)(k[r * 4 + 3] + k[r * 4 + 2] * rb);
+            k[r * 4 + 2] = (float)(k[r * 4 + 2] * ra);
+        }
+        for (r = 0; r < 4; r++)
+            k[8 + r] = (float)(la * k[8 + r] + lb * k[12 + r]);
+    }
+    if (S.band_sprites++ < 3 || S.band_sprites % 5000 == 0)
+        fprintf(stderr, "[VR] sprites drawn in a slice of depth of their own (z %.6g x + %.6g; the "
+                "world's %.6g x + %.6g) put back in the world at their own distance, drawn in their "
+                "slice (%lu)\n", (double)a, (double)b, (double)ra_, (double)rb_, S.band_sprites);
+    return ok;
+}
+
 int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, float out[48])
 {
     int hand = -1;
+    /* This draw's own slice of depth, when the caller said it (the device's
+     * draws do; lights and haze hand over the title's bare projection). */
+    int z_fresh = S.draw_z_fresh, z_own = z_fresh && S.draw_z_own;
+    float za = z_fresh ? S.draw_za : 1.0f, zb = z_fresh ? S.draw_zb : 0.0f;
 
+    S.draw_z_fresh = 0;
     memset(out + 32, 0, 16 * sizeof(float));    /* the scope sees only what fills it below */
     if (!eyes_on())
         return 0;
@@ -7648,12 +8018,22 @@ int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, flo
     }
     if (kind == VR_EYES_GUN_2D_LEFT || kind == VR_EYES_GUN_2D_RIGHT) {
         int h = kind == VR_EYES_GUN_2D_LEFT ? XBOX_VR_HAND_LEFT : XBOX_VR_HAND_RIGHT;
+        if (S.gun_sprite_snap && eye_k_gun_sprite(h, out)) {
+            S.sprite_draws++;
+            return 1;
+        }
         if (!S.have_ref)
             return 0;
         S.sprite_draws++;
         return eye_k_3d(S.ref_proj, h, out);
     }
-    if (kind == VR_EYES_WORLD_2D && S.have_ref) {
+    if (kind == VR_EYES_WORLD_2D && S.have_ref && S.world_sprites) {
+        /* The title says these are the world's (its particles): in the
+         * world, wherever they are (the first 3, then one in 5000). */
+        if (S.world_sprites_kept++ < 3 || S.world_sprites_kept % 5000 == 0)
+            fprintf(stderr, "[VR] sprites the title draws as the world's (its particles) left in the "
+                    "world, never moved with a gun (%lu)\n", S.world_sprites_kept);
+    } else if (kind == VR_EYES_WORLD_2D && S.have_ref) {
         /* A sprite at the title's own gun's muzzle (a muzzle flash the game
          * drew among its other sprites, not while drawing the gun): with
          * the gun onto the hand, as a flash drawn with the gun goes. Left
@@ -7662,7 +8042,7 @@ int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, flo
         int h = muzzle_sprite_hand();
         if (h >= 0) {
             S.sprite_draws++;
-            return eye_k_3d(S.ref_proj, h, out);
+            return sprite_own_depth(eye_k_3d(S.ref_proj, h, out), out, z_own, za, zb);
         }
     }
     if (kind == VR_EYES_WORLD_2D) {
@@ -7674,7 +8054,7 @@ int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, flo
         if (!S.have_ref)
             return 0;
         S.sprite_draws++;
-        return eye_k_3d(S.ref_proj, -1, out);
+        return sprite_own_depth(eye_k_3d(S.ref_proj, -1, out), out, z_own, za, zb);
     }
     if (!proj_rows)
         return 0;
@@ -7735,9 +8115,31 @@ int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, flo
              * through the world's near plane (last frame's commonest). A sky
              * or backdrop drawn through a farther one maps depth to a
              * distance as many times greater -- TimeSplitters 2's lamp flames
-             * came back in the right directions but far off, so enormous. */
-            memcpy(S.ref_proj, proj_rows, sizeof S.ref_proj);
-            S.have_ref = 1;
+             * came back in the right directions but far off, so enormous.
+             *
+             * And only one as wide as the world's (note_scale). In Aztec
+             * Ruins, Ice Station and the arenas the sprites went back through
+             * projections whose near planes were within 1% of the world's
+             * (0.1494, 0.1500 against 0.1486), and a far brazier's flames
+             * showed as a speck moving a fifth as fast as the world: what a
+             * projection as narrow as the game's own camera before VR widened
+             * it (0.21 of the width) would give. Not yet seen in a log: how
+             * wide those projections are; the line below says. */
+            float sx = fabsf(proj_rows[0]), sy = fabsf(proj_rows[5]);
+
+            if (sx > 0.0f && sy > 0.0f && !note_scale(sx, sy)) {
+                if (S.ref_refused++ < 6 || S.ref_refused % 3000 == 0)
+                    fprintf(stderr, "[VR] a 3D draw through the world's near plane and another "
+                            "projection (x %.4f y %.4f near %.4f; the world's x %.4f y %.4f): sprites "
+                            "are not put back in the world through it (%lu)\n", (double)sx, (double)sy,
+                            z, (double)S.world_scale[0], (double)S.world_scale[1], S.ref_refused);
+            } else {
+                memcpy(S.ref_proj, proj_rows, sizeof S.ref_proj);
+                S.have_ref = 1;
+                S.ref_za = za;          /* its slice of depth, the identity unless said */
+                S.ref_zb = zb;
+                S.ref_z_set = 1;
+            }
         }
     }
     if (hand >= 0 && S.draw_tag != XBOX_VR_TAG_GUN_LEFT_PART &&
@@ -7812,18 +8214,32 @@ void vr_core_eye_frame(void)
     S.last_n = S.n_nears;
     for (k = 0, S.last_total = 0; k < S.n_nears; k++)
         S.last_total += S.near_count[k];
+    /* The world's width (note_scale): the commonest through its near plane. */
+    for (k = 0, best = -1; k < S.n_scales; k++)
+        if (best < 0 || S.scale_count[k] > S.scale_count[best])
+            best = k;
+    if (best >= 0) {
+        S.world_scale[0] = S.scales[best][0];
+        S.world_scale[1] = S.scales[best][1];
+    }
     if (S.n_nears && ++S.eye_frames % 600 == 1)
         fprintf(stderr, "[VR] single pass: the world's near plane %.4f; gun draws %d left, "
                 "%d right (%d by near plane); %d HUD draws; %d sprites put back in the world "
-                "(through a projection with near plane %.4f); near planes seen:",
+                "(through a projection with near plane %.4f, x %.4f y %.4f); near planes seen:",
                 S.world_near, S.gun_draws[0], S.gun_draws[1], S.gun_by_near, S.hud_draws,
-                S.sprite_draws, proj_near(S.ref_proj));
+                S.sprite_draws, proj_near(S.ref_proj), fabs((double)S.ref_proj[0]),
+                fabs((double)S.ref_proj[5]));
     if (S.n_nears && S.eye_frames % 600 == 1) {
         for (k = 0; k < S.n_nears; k++)
             fprintf(stderr, " %.4f x%d", S.nears[k], S.near_count[k]);
+        fprintf(stderr, "; through it, widths");
+        for (k = 0; k < S.n_scales; k++)
+            fprintf(stderr, " x %.4f y %.4f x%d", (double)S.scales[k][0], (double)S.scales[k][1],
+                    S.scale_count[k]);
         fputc('\n', stderr);
     }
     S.n_nears = 0;
+    S.n_scales = 0;
     S.anchored[0] = S.anchored[1] = 0;
     S.two_guns_prev = S.anchor_fresh[0] && S.anchor_fresh[1];
     S.anchor_fresh_any = S.anchor_fresh[0] || S.anchor_fresh[1];
@@ -8170,6 +8586,27 @@ void xbox_vr_set_draw_hand_exact(int on)
 {
     on = on ? 1 : 0;
     VR_DEVICE_RUN(set_draw_hand_exact_run, on);
+}
+
+/* Set around a gun's sprite that belongs at its muzzle: in turn with the
+ * draws, as the tag is. */
+static void set_gun_sprites_at_muzzle_run(const void *p) { S.gun_sprite_snap = *(const int *)p; }
+
+void xbox_vr_set_gun_sprites_at_muzzle(int on)
+{
+    on = on ? 1 : 0;
+    VR_DEVICE_RUN(set_gun_sprites_at_muzzle_run, on);
+}
+
+int vr_core_gun_sprites_at_muzzle(void) { return S.gun_sprite_snap; }
+
+/* Set around a title's particles: in turn with the draws, as the tag is. */
+static void set_world_sprites_run(const void *p) { S.world_sprites = *(const int *)p; }
+
+void xbox_vr_set_world_sprites(int on)
+{
+    on = on ? 1 : 0;
+    VR_DEVICE_RUN(set_world_sprites_run, on);
 }
 
 int xbox_vr_draw_tag(void) { return xbox_D3D8DeviceSide() ? S.draw_tag : T.draw_tag; }

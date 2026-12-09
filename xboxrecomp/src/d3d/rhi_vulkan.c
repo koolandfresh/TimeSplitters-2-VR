@@ -1795,7 +1795,7 @@ static int begin_rendering(void)
          * map's flag, the samples' info). */
         static VkRenderingFragmentDensityMapAttachmentInfoEXT fi;
         V.scope_fdm = 0;
-        if (V.view_mask && (!V.scope_msaa || g_fdm_msaa) &&
+        if (V.view_mask && (!V.scope_msaa || g_fdm_msaa) && !(c ? c->image : d->image)->desc.whole &&
             fdm_ready(w, h, c ? c->width : d->width, c ? c->height : d->height,
                       c ? c->layers : d->layers)) {
             memset(&fi, 0, sizeof fi);

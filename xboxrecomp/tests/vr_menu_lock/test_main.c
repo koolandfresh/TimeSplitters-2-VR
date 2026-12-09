@@ -24,6 +24,10 @@
  * a second after the menu opens, and only a firm push to the side changes a
  * value -- not a light one, a diagonal one, or one with the stick clicked in.
  *
+ * And a choice's control highlights the option that is set, as its value
+ * and the right-hand column say, all the way round (TEXTURE FILTER and SNAP
+ * TURN once always showed 16x and Off).
+ *
  * The user folder is a fresh one (RECOMP_USER_DIR), so nothing kept from
  * the player's own runs is read or written.
  */
@@ -151,6 +155,30 @@ static int go_to(const char *label)
     return g_v.sel == at;
 }
 
+/* The highlighted choice row `label`, stepped right `steps` times: at each
+ * step its control's option is its value and the right-hand column's. */
+static void check_choice_follows(const char *label, int steps)
+{
+    int r, s;
+
+    for (s = 0; s <= steps; s++) {
+        r = row_of(label);
+        if (r < 0) {
+            CHECK(0, "no %s row", label);
+            return;
+        }
+        CHECK(g_v.ctl[r] == VR_CTL_CHOICE && g_v.cur[r] >= 0 && g_v.cur[r] < g_v.nopt[r] &&
+              !strcmp(g_v.opt[r][g_v.cur[r]], g_v.value[r]),
+              "%s shows %s, set %s (step %d)", label,
+              g_v.cur[r] >= 0 && g_v.cur[r] < g_v.nopt[r] ? g_v.opt[r][g_v.cur[r]] : "nothing",
+              g_v.value[r], s);
+        CHECK(!strcmp(g_v.about_now, g_v.value[r]), "%s: the column says %s, the row %s",
+              label, g_v.about_now, g_v.value[r]);
+        if (s < steps)
+            press(K_RIGHT);
+    }
+}
+
 static int go_to_page(const char *title)
 {
     int k;
@@ -196,6 +224,11 @@ int main(int argc, char **argv)
     CHECK(!strcmp(value_of("Page Lock"), "Off"), "PAGE LOCK starts %s", value_of("Page Lock"));
     CHECK(lock >= 0 && !g_v.tint[lock], "PAGE LOCK is coloured while unlocked");
 
+    /* A choice's control shows the option that is set, as the value and the
+     * right-hand column do, all the way round its options. */
+    CHECK(go_to("Texture filter"), "no TEXTURE FILTER row");
+    check_choice_follows("Texture filter", 5);       /* round to Off again */
+
     /* Unlocked: HEAT HAZE and SPACEWARP change. */
     CHECK(!strcmp(value_of("Heat haze"), "VR"), "HEAT HAZE starts %s, not VR", value_of("Heat haze"));
     CHECK(go_to("Heat haze"), "no HEAT HAZE row");
@@ -234,6 +267,7 @@ int main(int argc, char **argv)
     CHECK(!strcmp(value_of("Page Lock"), "Off"), "GENERAL is locked too (%s)", value_of("Page Lock"));
     snprintf(was, sizeof was, "%s", value_of("Snap turn"));
     CHECK(go_to("Snap turn"), "no SNAP TURN row");
+    check_choice_follows("Snap turn", 4);           /* round to where it was */
     press(K_RIGHT);
     CHECK(strcmp(value_of("Snap turn"), was) != 0, "SNAP TURN did not change on an unlocked page");
     press(K_LEFT);
@@ -294,6 +328,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "vr_menu_lock: %d check(s) failed\n", g_bad);
         return 1;
     }
-    printf("vr_menu_lock: ok (lock, its colour, held changes, defaults, kept, no accidental changes)\n");
+    printf("vr_menu_lock: ok (lock, its colour, held changes, defaults, kept, no accidental changes, "
+           "choices show what is set)\n");
     return 0;
 }

@@ -1411,6 +1411,32 @@ static void ts2_ui_leave(void)
         g_ts2_depth--;
 }
 
+/* The pause menu's button prompts take their A, B, X and Y from the top row
+ * of the buttons atlas (textures/misc/xbbuttons.xbt, 128x64: B, A, X, Y at
+ * 32x32 each, START, BACK and two arrows below them), and those four are
+ * stored upside down in the game's data: decoded, the A and the Y read
+ * inverted and each shine is at the bottom, while START, BACK and the arrows
+ * are the right way up. The game draws them as stored (rows 0 to 31, top to
+ * bottom), so on the console too they show upside down. Button icons inside
+ * text come from four other textures (xbstdbutton1-4), which are upright.
+ * The one call that draws a face button from the atlas is given its rows
+ * bottom to top instead, the way the game itself makes its down arrow out of
+ * the up arrow. Each release names that call's return address
+ * (k_ts2_pad_atlas_site, 0 where it has not been found). The sprite call's
+ * arguments after the return address: x0, y0, x1, y1, then u0, v0, u1, v1 in
+ * texels times 16, then the colour; the caller pops them, so they are
+ * changed in place. */
+extern const uint32_t k_ts2_pad_atlas_site;
+
+static void ts2_pad_buttons_upright(void)
+{
+    if (k_ts2_pad_atlas_site && TS2_MEM32(g_esp) == k_ts2_pad_atlas_site &&
+        TS2_MEM32(g_esp + 0x18) == 0 && TS2_MEM32(g_esp + 0x20) == 0x1F0) {
+        TS2_MEM32(g_esp + 0x18) = 0x1F0;
+        TS2_MEM32(g_esp + 0x20) = 0;
+    }
+}
+
 /* ── TimeSplitters 2: extra playable characters, declared by mods ── */
 
 /*
@@ -3455,16 +3481,20 @@ static void ts2_play_init(void)
         if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {
             xbox_vr_play_choice(k_ts2_play[i].heading, k_ts2_play[i].label, &g_ts2_play_at[i],
                                 k_ts2_play[i].names, k_ts2_play[i].count);
+            /* Help and the lock for this page's row alone: the MAPMAKER page
+             * has an AMMO of its own (ITEMS), which is about the map's
+             * pickups, says so, and is not locked by a network game. */
             if (!TS2_PLAY_SEEN(i)) {            /* in a System Link game: as the game is */
-                xbox_vr_row_lock(k_ts2_play[i].label, &g_ts2_net_game, k_ts2_net_locked);
-                xbox_vr_row_help(k_ts2_play[i].label, k_ts2_net_why);
+                xbox_vr_row_lock_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label, &g_ts2_net_game,
+                                    k_ts2_net_locked);
+                xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label, k_ts2_net_why);
             }
             if (i == TS2_PLAY_LENS)
-                xbox_vr_row_help(k_ts2_play[i].label,
-                                 "Rain drops and snow that land on the screen, as on a camera's lens. "
-                                 "Off: left out while you play, where there is no lens in front of "
-                                 "your eyes. The rain and snow falling in the world stay, and so does "
-                                 "the game on the big screen.");
+                xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label,
+                                    "Rain drops and snow that land on the screen, as on a camera's lens. "
+                                    "Off: left out while you play, where there is no lens in front of "
+                                    "your eyes. The rain and snow falling in the world stay, and so does "
+                                    "the game on the big screen.");
         }
     }
     if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {
@@ -4477,6 +4507,20 @@ typedef struct {
     uint32_t ncustom;               /* how many */
 } Ts2Rando;
 extern const Ts2Rando k_ts2_rando;
+/* SUPPLIES and MUSIC (the Randomizer page): the Story levels' music rows
+ * (13 track ids a level-table index, read when the level opens its music:
+ * 1 the main track, 2 a second or boss one, 4-6 cutscene or special tracks
+ * or copies of the main one), the ammo amount table a gun's or an ammo
+ * pickup's record names by row (+0x10: 70 rows of the rounds for Easy,
+ * Normal and Hard, a pair each for the item's two kinds of ammo; -1 the
+ * gun's own), and the armour pickups' share of the most armour (a float an
+ * armour's idx, +8: even half, odd full). 0: not found in this release. */
+typedef struct {
+    uint32_t music_rows;
+    uint32_t amounts;
+    uint32_t armour;
+} Ts2RandoSupplies;
+extern const Ts2RandoSupplies k_ts2_rando_supplies;
 
 /* ── ROOM ECHO: an echo for each level (xbox_DSoundSetRoom) ────────────
  *
@@ -4595,7 +4639,28 @@ static void ts2_rooms_frame(void)
 static const char *const k_rando_on[2] = { "Off", "On" };
 static const char *const k_rando_mix[2] = { "Off", "Shuffle" };
 static const char *const k_rando_numbers[3] = { "Fewer", "Normal", "More" };
-static const char *const k_rando_tough[2] = { "Same", "Mixed" };
+/* TOUGHNESS: Weaker and Tougher after the first two, so a choice kept in
+ * vr_menu.conf before they were added means what it did. */
+static const char *const k_rando_tough[4] = { "Same", "Mixed", "Weaker", "Tougher" };
+static const char *const k_rando_twist_counts[3] = { "Off", "One", "Two" };
+static const char *const k_rando_music_names[2] = { "Own", "Shuffle" };
+static const char *const k_rando_presets[4] = { "Custom", "Mild", "Wild", "Chaos" };
+/* LEVEL TWIST: one of the game's own cheats that Story allows (the cheat
+ * table's mode masks: all but Skating, allowed nowhere, and Silly Hats,
+ * Arcade only), or every ordinary enemy one character (ALL ENEMIES ARE's
+ * kinds, 1-6 in k_cheat_enemy_chr). */
+typedef struct {
+    const char *name;
+    int cheat;                  /* the cheat's entry (1-12), or 0 */
+    int enemies;                /* ALL ENEMIES ARE's kind, or 0 */
+} Ts2RandoTwist;
+static const Ts2RandoTwist k_rando_twists[16] = {
+    { "Big Heads", 1, 0 }, { "Small Heads", 2, 0 }, { "Big Hands", 3, 0 },
+    { "Infinite Ammo", 4, 0 }, { "Paintball", 5, 0 }, { "Fat Characters", 6, 0 },
+    { "All Cloaked", 8, 0 }, { "Slow-mo Deaths", 9, 0 }, { "Cardboard", 10, 0 },
+    { "Rotating Heads", 11, 0 }, { "Monkeys", 0, 1 }, { "Ducks", 0, 2 }, { "Robofish", 0, 3 },
+    { "Gingerbread", 0, 4 }, { "Impersonators", 0, 5 }, { "Handymen", 0, 6 }
+};
 /* The weapon sets to choose from: the level's own, one at random, then the
  * Arcade's nine named sets in the game's order. */
 static const char *const k_rando_sets[17] = {
@@ -4612,10 +4677,23 @@ static float g_rando_seed_type;
 static float g_rando_on, g_rando_seed = 1.0f, g_rando_weapons = 1.0f, g_rando_spots = 1.0f,
              g_rando_enemies = 1.0f, g_rando_guns = 1.0f, g_rando_numbers = 1.0f,
              g_rando_tough = 1.0f, g_rando_set = 1.0f;   /* the weapon set: Random */
+static float g_rando_twist, g_rando_supplies = 1.0f, g_rando_music, g_rando_preset;
+static char g_rando_said[128] = "None yet";     /* THIS LEVEL */
+static char g_rando_twist_said[64];     /* the twists of the level now loaded, by name */
+/* The twists in force: the cheat bits held on (ts2_cheats_frame) and
+ * ALL ENEMIES ARE's kind, for the level now loaded. */
+static uint32_t g_rando_twist_bits;
+static int g_rando_twist_chr;
 static int g_rando_env = -1;            /* RECOMP_TS2_RANDO: the seed, 0 none */
 static uint32_t g_rando_rng;
 static uint32_t g_rando_spawners, g_rando_nspawners, g_rando_level, g_rando_live_seed;
 static int g_rando_live;                /* applied to the level now loaded */
+/* MUSIC: the row changed (0 none) and what it held; the donor's name for
+ * THIS LEVEL. SUPPLIES: the armour shares as the game has them. */
+static uint32_t g_rando_music_row, g_rando_music_was[13];
+static const char *g_rando_music_from;
+static float g_rando_armour_was[8];
+static int g_rando_armour_kept;
 
 static void ts2_rando_menu(void)
 {
@@ -4626,15 +4704,84 @@ static void ts2_rando_menu(void)
         return;                         /* not found in this release */
     xbox_vr_title_page("Randomizer", "Story: shuffled as each level starts");
     xbox_vr_page_choice("", "RANDOMIZER", &g_rando_on, k_rando_on, 2);
+    xbox_vr_page_choice("", "PRESET", &g_rando_preset, k_rando_presets, 4);
     xbox_vr_page_choice("", "SEED TYPE", &g_rando_seed_type, k_rando_seed_types, 2);
     xbox_vr_page_option("", "SEED", &g_rando_seed, 1.0f, 999.0f, 1.0f);
+    xbox_vr_page_text(0, "", "THIS LEVEL", g_rando_said);
     xbox_vr_page_choice("WHAT CHANGES", "WEAPON SET", &g_rando_set, k_rando_sets, 17);
     xbox_vr_page_choice("WHAT CHANGES", "WEAPONS", &g_rando_weapons, k_rando_mix, 2);
     xbox_vr_page_choice("WHAT CHANGES", "PICKUP SPOTS", &g_rando_spots, k_rando_mix, 2);
+    xbox_vr_page_choice("WHAT CHANGES", "SUPPLIES", &g_rando_supplies, k_rando_numbers, 3);
     xbox_vr_page_choice("WHAT CHANGES", "ENEMIES", &g_rando_enemies, k_rando_cast, 3);
     xbox_vr_page_choice("WHAT CHANGES", "ENEMY GUNS", &g_rando_guns, k_rando_mix, 2);
     xbox_vr_page_choice("WHAT CHANGES", "ENEMY NUMBERS", &g_rando_numbers, k_rando_numbers, 3);
-    xbox_vr_page_choice("WHAT CHANGES", "TOUGHNESS", &g_rando_tough, k_rando_tough, 2);
+    xbox_vr_page_choice("WHAT CHANGES", "TOUGHNESS", &g_rando_tough, k_rando_tough, 4);
+    xbox_vr_page_choice("WHAT CHANGES", "LEVEL TWIST", &g_rando_twist, k_rando_twist_counts, 3);
+    xbox_vr_page_choice("WHAT CHANGES", "MUSIC", &g_rando_music, k_rando_music_names, 2);
+    {
+        /* What each row does, in the menu's right-hand column. */
+        static const char *const k_help[][2] = {
+            { "RANDOMIZER", "Changes each Story level as it starts, in the ways set below: a new run "
+                            "through the same levels. Bosses, characters the story needs, keys, mission "
+                            "items, the Uplink, tools and mines stay as they are. A change shows from the "
+                            "next level start or restart. Arcade and Challenge are left as the game made "
+                            "them." },
+            { "SEED TYPE", "Fixed: the changes come from the SEED below, so the same seed gives the same "
+                           "levels every time, and a retry is the same as the try before. Random: a new "
+                           "seed at every level start, a restart too." },
+            { "SEED", "The number the changes are drawn from when SEED TYPE is Fixed. The same number "
+                      "gives the same changes: tell a friend yours to play the same run." },
+            { "WEAPON SET", "Which guns each level has. Own: its own. Random: one of the Arcade's nine "
+                            "sets, or a custom set of yours with guns in it, picked by the seed. Each "
+                            "time: the same, but picked afresh at every level start, whatever the seed. "
+                            "Or one set by name (an empty custom set picks at random). Each gun becomes "
+                            "one of the set's that does the same job." },
+            { "WEAPONS", "Shuffle: the guns lying about in the level trade places with each other, each "
+                         "with its ammo. Off: each is where the game put it." },
+            { "PICKUP SPOTS", "Shuffle: guns, ammo, health and armour lying about trade spots, so they "
+                              "turn up in new places. Those at the start stay. Off: as the game placed "
+                              "them." },
+            { "ENEMIES", "Who the ordinary armed enemies are. Shuffle: each is one of the level's own. "
+                         "Any level: four enemies from other Story levels join them, with their own "
+                         "voices. Off: as the game has them. Bosses and characters the story needs "
+                         "stay as they are." },
+            { "ENEMY GUNS", "Shuffle: each armed enemy carries another of the level's guns, one that "
+                            "enemies use. Off: the gun the game gave it." },
+            { "ENEMY NUMBERS", "Fewer: some guards are not there, groups are smaller, and waves come "
+                               "smaller and slower. More: some guards have a second who comes later, "
+                               "out of sight, groups are bigger, and waves come bigger and faster. "
+                               "Normal: as the game has them." },
+            { "TOUGHNESS", "Mixed: each ordinary enemy is tougher or weaker by its own amount, from about "
+                           "two thirds to one and a half times the usual health, and a tougher one also "
+                           "reacts faster and aims better. Weaker: every one somewhat weaker, slower "
+                           "and less steady. Tougher: every one somewhat tougher, quicker and steadier. "
+                           "Same: all as the game has them." },
+            { "PRESET", "Sets every row below at once. Mild: things trade places, enemies stay as "
+                        "tough as usual. Wild: enemies from other levels, more of them, mixed "
+                        "toughness, a twist a level and shuffled music. Chaos: a new weapon set every "
+                        "start, tougher enemies, fewer supplies and two twists a level. Picking one "
+                        "turns the randomizer on. Change any row and it says Custom." },
+            { "THIS LEVEL", "What the randomizer did to the Story level now loaded: its seed, its "
+                            "weapon set and its twists. None: not a Story level, or the randomizer "
+                            "is off." },
+            { "SUPPLIES", "How much the guns, ammo and armour lying about give. Fewer: about half "
+                          "the rounds, and each armour half what it was. More: about half as many "
+                          "rounds again, and half armour three quarters. What you start the level "
+                          "with, and what enemies drop, stay. Normal: as the game has them." },
+            { "LEVEL TWIST", "One: each level gets a twist, picked by the seed: one of the game's own "
+                             "cheats that Story allows (big heads, paintball, cardboard characters, "
+                             "slow-motion deaths and more), or every ordinary enemy a monkey, a duck, "
+                             "a robofish, a gingerbread man, an impersonator or a handyman. Two: two "
+                             "at once. A cheat already on in the CHEATS rows is not picked." },
+            { "MUSIC", "Shuffle: each level plays the music of another Story level, picked by the "
+                       "seed, and where it changes midway, that level's second track. Cutscenes "
+                       "keep their own. Own: its own." },
+        };
+        size_t i;
+
+        for (i = 0; i < sizeof k_help / sizeof k_help[0]; i++)
+            xbox_vr_row_help(k_help[i][0], k_help[i][1]);
+    }
 }
 
 static int ts2_rando_wanted(void)
@@ -4746,7 +4893,10 @@ static void ts2_rando_mounts(void (*mounts)(void))
     if ((!want && !cheat) || !k_ts2_rando.mount)
         return;
     guns = want && ts2_rando_set_for(TS2_MEM32(k_ts2_rando.level)) >= 0;
-    cast = ((want && g_rando_enemies > 1.5f) || cheat) && k_ts2_rando.chr_pak;
+    /* chr.pak for ANY LEVEL, ALL ENEMIES ARE or a LEVEL TWIST (whose enemy
+     * kind is drawn at the level load, after this) */
+    cast = ((want && (g_rando_enemies > 1.5f || g_rando_twist > 0.5f)) || cheat) &&
+           k_ts2_rando.chr_pak;
     if (!guns && !cast)
         return;
     {
@@ -4851,6 +5001,14 @@ static void ts2_rando_restore(void)
         memcpy(TS2_RANDO_PTR(g_rando_kept[i].set), g_rando_kept[i].set_was, 0x44);
         memcpy(TS2_RANDO_PTR(g_rando_kept[i].list), g_rando_kept[i].list_was, 0x7C);
     }
+    if (g_rando_music_row) {
+        memcpy(TS2_RANDO_PTR(g_rando_music_row), g_rando_music_was, sizeof g_rando_music_was);
+        g_rando_music_row = 0;
+    }
+    if (g_rando_armour_kept)
+        memcpy(TS2_RANDO_PTR(k_ts2_rando_supplies.armour), g_rando_armour_was,
+               sizeof g_rando_armour_was);
+    g_rando_music_from = NULL;
 }
 
 /* The level's story descriptor, or 0. */
@@ -5027,6 +5185,162 @@ static int ts2_rando_keep(uint32_t desc)
     return 1;
 }
 
+/* A pickup the player starts the level with, which PICKUP SPOTS and
+ * SUPPLIES leave alone: flagged 0x800 (Siberia's and Chicago's), on one of
+ * the level's start pads (the story descriptor's +0x24, +0x28 of them, 0x14
+ * each, the pad at +4; most levels' start guns, with no flag), or Planet
+ * X's start gun, which sits on pad 1334 beside its start pad, 1330. */
+static int ts2_rando_start_gear(uint32_t desc, uint32_t level, uint32_t r)
+{
+    uint32_t pad = TS2_MEM32(r + 0x18), st = TS2_MEM32(desc + 0x24), n = TS2_MEM32(desc + 0x28), i;
+
+    if (TS2_MEM32(r) & 0x800u)
+        return 1;
+    if (level == 40 && pad == 1334)
+        return 1;
+    if (n > 0 && n <= 16 && ts2_vr_ok(st, n * 0x14u))
+        for (i = 0; i < n; i++)
+            if (TS2_MEM32(st + 0x14u * i + 4) == pad)
+                return 1;
+    return 0;
+}
+
+/* SUPPLIES: the amount table's row nearest `scale` times row `row` (the
+ * same rounds left at none; the six counts compared by their ratios), or
+ * row itself when none is near enough or none goes the way asked. */
+static int32_t ts2_rando_amount_row(int32_t row, float scale)
+{
+    uint32_t tab = k_ts2_rando_supplies.amounts;
+    int32_t was[6], best = row, k, j;
+    float be = 0.35f, sum0 = 0.0f;
+
+    if (!tab || row < 0 || row >= 70 || !ts2_vr_ok(tab, 70 * 0x18))
+        return row;
+    for (j = 0; j < 6; j++) {
+        was[j] = (int32_t)TS2_MEM32(tab + 0x18u * (uint32_t)row + 4u * (uint32_t)j);
+        sum0 += was[j] > 0 ? (float)was[j] : 0.0f;
+    }
+    for (k = 0; k < 70; k++) {
+        float e = 0.0f, sum = 0.0f;
+        if (k == row)
+            continue;
+        for (j = 0; j < 6 && e < 1e8f; j++) {
+            int32_t h = (int32_t)TS2_MEM32(tab + 0x18u * (uint32_t)k + 4u * (uint32_t)j);
+            if ((was[j] > 0) != (h > 0)) {
+                e = 1e9f;               /* a kind of ammo given or taken away */
+            } else if (was[j] > 0) {
+                float d = logf((float)h / ((float)was[j] * scale));
+                e += d * d;
+                sum += (float)h;
+            }
+        }
+        if (e < be && (scale < 1.0f ? sum < sum0 : sum > sum0)) {
+            be = e;
+            best = k;
+        }
+    }
+    return best;
+}
+
+/* The level-table index of a level (its music row's), or -1. */
+static int ts2_rando_level_index(uint32_t level)
+{
+    int k;
+    for (k = 0; k < 64; k++)
+        if (TS2_MEM32(k_ts2_rando.level_table + 0x20u * (uint32_t)k + 4) == level)
+            return k;
+    return -1;
+}
+
+/* MUSIC: the ten Story levels, by number, for a donor's track. */
+static const struct { uint32_t level; const char *name; } k_rando_story_levels[10] = {
+    { 35, "Siberia" }, { 20, "Chicago" }, { 34, "Notre Dame" }, { 40, "Planet X" },
+    { 38, "NeoTokyo" }, { 32, "Wild West" }, { 31, "Atom Smasher" }, { 48, "Aztec" },
+    { 41, "Robot Factory" }, { 39, "Spacestation" }
+};
+
+/* MUSIC Shuffle, at the level load: the level's main track (slot 1, and
+ * slots 4-6 where they are copies of it) another Story level's, picked by
+ * the seed and the level; its second track (slot 2, which Siberia, Notre
+ * Dame and Robot Factory switch to midway) the donor's, or the donor's main
+ * one where it has none. Cutscene scores (0), Spacestation's cutscene
+ * tracks and Aztec's pyramid track (4-6 when not copies), the win and lose
+ * jingles (7, 8) and the minigames' (10-12) stay. The row is put back at
+ * the next level load, not before: the game reads it again for a track's
+ * volume, and a retry opens it again. */
+static void ts2_rando_music(uint32_t level, uint32_t seed)
+{
+    uint32_t rows = k_ts2_rando_supplies.music_rows, row, from, own1, d1, d2, k;
+    int idx = ts2_rando_level_index(level), didx, pick, n = 0, cand[10];
+
+    if (!rows || idx < 0)
+        return;
+    for (k = 0; k < 10; k++)
+        if (k_rando_story_levels[k].level != level)
+            cand[n++] = (int)k;
+    if (n == 10)
+        return;                         /* not one of the ten */
+    pick = cand[ts2_rando_hash(seed ^ 0x3051u, level) % (uint32_t)n];
+    didx = ts2_rando_level_index(k_rando_story_levels[pick].level);
+    row = rows + 0x34u * (uint32_t)idx;
+    if (didx < 0 || !ts2_vr_ok(row, 0x34) || !ts2_vr_ok(rows + 0x34u * (uint32_t)didx, 0x34))
+        return;
+    from = rows + 0x34u * (uint32_t)didx;
+    d1 = TS2_MEM32(from + 4);
+    d2 = TS2_MEM32(from + 8) ? TS2_MEM32(from + 8) : d1;
+    if (d1 == 0 || d1 > 0x51 || d2 > 0x51)
+        return;                         /* only tracks of music files (ids 1-0x51) */
+    memcpy(g_rando_music_was, TS2_RANDO_PTR(row), sizeof g_rando_music_was);
+    g_rando_music_row = row;
+    own1 = TS2_MEM32(row + 4);
+    TS2_MEM32(row + 4) = d1;
+    TS2_MEM32(row + 8) = d2;
+    for (k = 4; k <= 6; k++)
+        if (TS2_MEM32(row + 4 * k) == own1)
+            TS2_MEM32(row + 4 * k) = d1;
+    g_rando_music_from = k_rando_story_levels[pick].name;
+    fprintf(stderr, "[TS2] randomizer: level %u plays %s's music (track %u, then %u; its own %u)\n",
+            level, g_rando_music_from, d1, d2, own1);
+}
+
+/* SUPPLIES Fewer or More, after the other changes: each gun's and ammo
+ * pickup's rounds (not those the player starts with) the amount table's
+ * row nearest half or one and a half times its own, and the armour
+ * pickups' shares (half 0.25 and full 0.5, or half 0.75; full stays full,
+ * the most there is). Enemies' drops and what they carry are as the game
+ * has them. Returns how many pickups changed. */
+static int ts2_rando_supplies(uint32_t desc, uint32_t level, uint32_t pick, uint32_t npick)
+{
+    int more = g_rando_supplies > 1.5f, changed = 0, k;
+    float scale = more ? 1.5f : 0.5f;
+    uint32_t i, arm = k_ts2_rando_supplies.armour;
+
+    for (i = 0; i < npick; i++) {
+        uint32_t r = pick + 0x20u * i, t = TS2_MEM32(r + 4);
+        int32_t row, to;
+        if ((t != 2 && t != 0x40) || ts2_rando_start_gear(desc, level, r))
+            continue;
+        row = (int32_t)TS2_MEM32(r + 0x10);
+        to = ts2_rando_amount_row(row, scale);
+        if (to != row) {
+            TS2_MEM32(r + 0x10) = (uint32_t)to;
+            changed++;
+        }
+    }
+    if (arm && ts2_vr_ok(arm, sizeof g_rando_armour_was)) {
+        if (!g_rando_armour_kept) {
+            memcpy(g_rando_armour_was, TS2_RANDO_PTR(arm), sizeof g_rando_armour_was);
+            g_rando_armour_kept = 1;
+        }
+        for (k = 0; k < 8; k++) {
+            float f = g_rando_armour_was[k];
+            if (f > 0.0f && f <= 1.0f)
+                TS2_MEMF(arm + 4u * (uint32_t)k) = more ? (f < 1.0f ? 0.75f : 1.0f) : f * 0.5f;
+        }
+    }
+    return changed;
+}
+
 static void ts2_rando_apply(void)
 {
     uint32_t level = TS2_MEM32(k_ts2_rando.level), seed = ts2_rando_seed(), desc, set, list;
@@ -5034,7 +5348,7 @@ static void ts2_rando_apply(void)
     int32_t slots[16];
     int16_t chrs[32];
     uint32_t idx[256], val[256], val2[256], pool[32], npool, aipool[16], naipool;
-    int guns = 0, moved = 0, enemies = 0, egs = 0, counts = 0, themed = 0, cast = 0;
+    int guns = 0, moved = 0, enemies = 0, egs = 0, counts = 0, themed = 0, cast = 0, supplies = 0;
     uint32_t own_end = 0;
 
     g_rando_live = 0;
@@ -5096,12 +5410,14 @@ static void ts2_rando_apply(void)
     }
     g_rando_rng = ts2_rando_hash(seed, level * 8u + 2u);
     if (g_rando_spots > 0.5f) {
-        /* Guns, ammo, health and armour trade pads; not the start's (0x800)
-         * nor those for one or two players only. */
+        /* Guns, ammo, health and armour trade pads; not what the player
+         * starts with (ts2_rando_start_gear: most levels' start guns carry
+         * no 0x800, so the pad tells) nor those for one or two players
+         * only. */
         for (i = n = 0; i < npick && n < 256; i++) {
             uint32_t r = pick + 0x20u * i, t = TS2_MEM32(r + 4), w = TS2_MEM32(r + 8);
             uint32_t f = TS2_MEM32(r);
-            if (f & 0xC0800u)
+            if ((f & 0xC0000u) || ts2_rando_start_gear(desc, level, r))
                 continue;
             if (t == 0x40 || t == 8 || t == 0x10 || (t == 2 && w < nset && ts2_rando_gun_slot(slots[w]))) {
                 idx[n] = r;
@@ -5181,6 +5497,10 @@ static void ts2_rando_apply(void)
             }
         }
     }
+    if (g_rando_supplies < 0.5f || g_rando_supplies > 1.5f)
+        supplies = ts2_rando_supplies(desc, level, pick, npick);
+    if (g_rando_music > 0.5f)
+        ts2_rando_music(level, seed);
     g_rando_spawners = spawn;
     g_rando_nspawners = nspawn;
     g_rando_level = level;
@@ -5188,24 +5508,43 @@ static void ts2_rando_apply(void)
     g_rando_live = 1;
     fprintf(stderr, "[TS2] randomizer: level %u, seed %u: %d characters from other levels, %d of "
             "its set's guns swapped, %d guns moved between pickups, %d "
-            "pickups to other spots, %d enemies and %d enemy guns changed, %d spawners' numbers "
-            "(%s), toughness %s\n", level, seed, cast, themed, guns, moved, enemies, egs, counts,
-            k_rando_numbers[g_rando_numbers < 0.5f ? 0 : g_rando_numbers > 1.5f ? 2 : 1],
-            g_rando_tough > 0.5f ? "mixed" : "the same");
+            "pickups to other spots, %d pickups' rounds (supplies %s), %d enemies and %d enemy guns "
+            "changed, %d spawners' numbers (%s), toughness %s\n", level, seed, cast, themed, guns,
+            moved, supplies,
+            k_rando_numbers[g_rando_supplies < 0.5f ? 0 : g_rando_supplies > 1.5f ? 2 : 1], enemies,
+            egs, counts, k_rando_numbers[g_rando_numbers < 0.5f ? 0 : g_rando_numbers > 1.5f ? 2 : 1],
+            k_rando_tough[g_rando_tough < 0.5f || g_rando_tough > 3.5f ? 0
+                                                                  : (int)(g_rando_tough + 0.5f)]);
 }
 
 /* Level load (sub_000DD430 USA): the records as the disc has them, then the
  * randomizer's changes when it is on and this is Story. */
+static void ts2_rando_twists(uint32_t level, uint32_t seed);  /* LEVEL TWIST (below) */
+static void ts2_rando_poll(void);
+
 static void ts2_rando_level_load(void (*load)(void))
 {
     static uint32_t starts;
 
     ts2_rando_restore();
+    ts2_rando_poll();                   /* a PRESET picked while the menu was not holding the game */
     g_rando_live = 0;
+    g_rando_twist_bits = 0;
+    g_rando_twist_chr = 0;
     g_rando_roll = ts2_rando_hash((uint32_t)time(NULL) ^ (uint32_t)clock(), ++starts);
     if (ts2_rando_wanted())
         ts2_rando_apply();
     ts2_cheat_enemies();                /* ALL ENEMIES ARE (the cheats, below) */
+    if (g_rando_live) {
+        int theme = ts2_rando_set_for(g_rando_level);
+        ts2_rando_twists(g_rando_level, g_rando_live_seed);
+        snprintf(g_rando_said, sizeof g_rando_said, "Seed %u, %s set%s%s%s%s", g_rando_live_seed,
+                 theme >= 0 ? k_rando_sets[theme + 3] : "own", g_rando_twist_said[0] ? ", " : "",
+                 g_rando_twist_said, g_rando_music_from ? ", music of " : "",
+                 g_rando_music_from ? g_rando_music_from : "");
+    } else {
+        snprintf(g_rando_said, sizeof g_rando_said, "None");
+    }
     load();
 }
 
@@ -5278,14 +5617,17 @@ static void ts2_cheats_menu(void)
  * off again. */
 static void ts2_cheats_frame(void)
 {
-    uint32_t want = 0, on;
+    uint32_t rows = 0, want, on;
     int k;
 
     if (!k_ts2_cheats.on)
         return;
     for (k = 1; k < 13; k++)
         if (g_cheat_row[k] > 0.5f)
-            want |= 1u << k;
+            rows |= 1u << k;
+    want = rows;
+    if (g_rando_twist_bits && k_ts2_rando.level_table && TS2_MEM32(k_ts2_rando.mode) == 4)
+        want |= g_rando_twist_bits;     /* the randomizer's LEVEL TWIST, while Story is played */
     if (g_ts2_net_game)
         want = 0;                       /* a System Link game: only what the game's own menu set */
     on = TS2_MEM32(k_ts2_cheats.on);
@@ -5294,7 +5636,8 @@ static void ts2_cheats_frame(void)
     if (on != TS2_MEM32(k_ts2_cheats.on))
         TS2_MEM32(k_ts2_cheats.on) = on;
     if (want != g_cheats_forced)
-        fprintf(stderr, "[TS2] cheats from the VR menu: 0x%04X\n", want);
+        fprintf(stderr, "[TS2] cheats held on: 0x%04X (the VR menu's rows 0x%04X, the randomizer's "
+                "twists 0x%04X)\n", want, rows, want & ~rows);
     g_cheats_forced = want;
 }
 
@@ -5309,9 +5652,17 @@ static void ts2_cheats_unlocked(void (*unlocked)(void))
 /* ALL ENEMIES ARE, at a story level's load: every ordinary armed enemy's
  * spawner given the character (added to the level's list if it is not
  * there). */
+static void ts2_cheat_enemies_as(int pick, const char *who);
+
 static void ts2_cheat_enemies(void)
 {
-    int pick = (int)(g_cheat_enemies + 0.5f);
+    ts2_cheat_enemies_as((int)(g_cheat_enemies + 0.5f), "cheats");
+}
+
+/* The same for a kind given (1-6), by `who` (for the log): the row's, or
+ * the randomizer's LEVEL TWIST. */
+static void ts2_cheat_enemies_as(int pick, const char *who)
+{
     uint32_t level = TS2_MEM32(k_ts2_rando.level), desc, spawn, nspawn, list, nlist, i, ci;
     int16_t chr;
     int changed = 0;
@@ -5344,7 +5695,7 @@ static void ts2_cheat_enemies(void)
         TS2_MEM32(r + 0xC) = ci;
         changed++;
     }
-    fprintf(stderr, "[TS2] cheats: level %u: all enemies are %s (chr %d): %d spawners\n", level,
+    fprintf(stderr, "[TS2] %s: level %u: all enemies are %s (chr %d): %d spawners\n", who, level,
             k_cheat_enemy_names[pick], chr, changed);
 }
 
@@ -5352,6 +5703,95 @@ static int ts2_cheat_enemies_on(void)
 {
     return k_ts2_rando.level_table && k_ts2_rando.chr_pak && g_cheat_enemies > 0.5f &&
            TS2_MEM32(k_ts2_rando.mode) == 4;
+}
+
+/* LEVEL TWIST, at a story level's load after the randomizer's changes: one
+ * or two twists (the row), drawn by the seed and the level, so a Fixed seed
+ * gives each level the same ones again. Not two that undo each other (big
+ * and small heads), not two kinds of enemy, not a cheat already on (the
+ * CHEATS rows or the game's own menu), and no enemy kind while ALL ENEMIES
+ * ARE is set. A cheat is held on by ts2_cheats_frame while Story is played
+ * (the game's own allowed mask, from the cheat table's modes, lets these
+ * ten act in Story) and dropped at the next level load; an enemy kind is
+ * given to the spawners as ALL ENEMIES ARE gives it (the records kept and
+ * put back at each load, chr.pak opened by ts2_rando_mounts). */
+
+static void ts2_rando_twists(uint32_t level, uint32_t seed)
+{
+    int want = (int)(g_rando_twist + 0.5f), got = 0, tries;
+    uint32_t game_on = k_ts2_cheats.on ? TS2_MEM32(k_ts2_cheats.on) & ~g_cheats_forced : 0;
+
+    g_rando_twist_bits = 0;
+    g_rando_twist_chr = 0;
+    g_rando_twist_said[0] = 0;
+    if (want <= 0)
+        return;
+    g_rando_rng = ts2_rando_hash(seed ^ 0x7715u, level);
+    for (tries = 0; tries < 64 && got < want && got < 2; tries++) {
+        const Ts2RandoTwist *t = &k_rando_twists[ts2_rando_pick(16)];
+        if (t->cheat) {
+            uint32_t bit = 1u << t->cheat;
+            if (!k_ts2_cheats.on || (g_rando_twist_bits & bit) || g_cheat_row[t->cheat] > 0.5f ||
+                (game_on & bit))
+                continue;
+            if ((t->cheat == 1 && (g_rando_twist_bits & 4u)) ||
+                (t->cheat == 2 && (g_rando_twist_bits & 2u)))
+                continue;               /* big and small heads */
+            g_rando_twist_bits |= bit;
+        } else {
+            if (g_rando_twist_chr || g_cheat_enemies > 0.5f || !k_ts2_rando.chr_pak)
+                continue;
+            g_rando_twist_chr = t->enemies;
+        }
+        snprintf(g_rando_twist_said + strlen(g_rando_twist_said),
+                 sizeof g_rando_twist_said - strlen(g_rando_twist_said), "%s%s", got ? " + " : "",
+                 t->name);
+        got++;
+    }
+    if (g_rando_twist_chr)
+        ts2_cheat_enemies_as(g_rando_twist_chr, "randomizer's twist");
+    fprintf(stderr, "[TS2] randomizer: level %u's twist%s: %s (cheats 0x%04X)\n", level,
+            got > 1 ? "s" : "", got ? g_rando_twist_said : "none to pick", g_rando_twist_bits);
+}
+
+/* PRESET: the rows of WHAT CHANGES it sets, and each preset's choices for
+ * them (Mild, Wild, Chaos), as indices into the rows' own names. */
+static float *const k_rando_preset_rows[10] = {
+    &g_rando_set, &g_rando_weapons, &g_rando_spots, &g_rando_supplies, &g_rando_enemies,
+    &g_rando_guns, &g_rando_numbers, &g_rando_tough, &g_rando_twist, &g_rando_music
+};
+static const uint8_t k_rando_preset_values[3][10] = {
+    /* set, weapons, spots, supplies, enemies, guns, numbers, toughness, twist, music */
+    { 1, 1, 1, 1, 1, 1, 1, 0, 0, 0 },  /* Mild: Random set, shuffles, all else as usual */
+    { 1, 1, 1, 1, 2, 1, 2, 1, 1, 1 },  /* Wild: Any level, More, Mixed, one twist, music */
+    { 2, 1, 1, 0, 2, 1, 2, 3, 2, 1 },  /* Chaos: Each time, Fewer supplies, Tougher, two */
+};
+
+/* PRESET, from the menu's tick and at each level load: a preset just picked
+ * sets its rows (and the randomizer on); a row changed away from the
+ * preset's choice makes it Custom. */
+static void ts2_rando_poll(void)
+{
+    static int last = -1;
+    int p = (int)(g_rando_preset + 0.5f), k;
+
+    if (last < 0)
+        last = p;                       /* as kept in vr_menu.conf */
+    if (p >= 1 && p <= 3 && p != last) {
+        for (k = 0; k < 10; k++)
+            *k_rando_preset_rows[k] = (float)k_rando_preset_values[p - 1][k];
+        g_rando_on = 1.0f;
+        fprintf(stderr, "[TS2] randomizer: preset %s\n", k_rando_presets[p]);
+    } else if (p >= 1 && p <= 3) {
+        for (k = 0; k < 10; k++)
+            if (fabsf(*k_rando_preset_rows[k] - (float)k_rando_preset_values[p - 1][k]) > 0.5f)
+                break;
+        if (k < 10) {
+            g_rando_preset = 0.0f;      /* a row changed: Custom */
+            p = 0;
+        }
+    }
+    last = p;
 }
 
 /* TOUGHNESS: a character's factor (1: as the game has it), from the
@@ -5375,7 +5815,11 @@ static float ts2_rando_tough(uint32_t chr)
         return 1.0f;                    /* a character with a role: as it is */
     u = (float)(ts2_rando_hash(g_rando_live_seed ^ 0x5EEDu, g_rando_level * 1000u + i) >> 8) /
         16777216.0f;
-    return powf(2.0f, u * 1.2f - 0.6f);
+    switch ((int)(g_rando_tough + 0.5f)) {
+    case 2: return powf(2.0f, u * 0.35f - 0.6f);    /* WEAKER: 0.66 to 0.84 */
+    case 3: return powf(2.0f, u * 0.35f + 0.3f);    /* TOUGHER: 1.23 to 1.57 */
+    default: return powf(2.0f, u * 1.2f - 0.6f);    /* MIXED: 0.66 to 1.52 */
+    }
 }
 
 /* A character the ENEMIES knobs apply to: not a player (+0x128). (arms+8,
@@ -5746,10 +6190,14 @@ static void ts2_options_poll(void)
 
 /* The VR menu's tick (xbox_vr_set_menu_tick): what runs while the menu
  * holds the game. */
+static void ts2_mg_preset_poll(void);
+
 static void ts2_menu_tick(void)
 {
+    ts2_mg_preset_poll();               /* MapMaker's MADE FOR and PLAYERS */
     ts2_mapgen_poll();
     ts2_options_poll();
+    ts2_rando_poll();                   /* the Randomizer's PRESET */
 }
 
 /* The game's menu items, sub_000F0EC0(window, height, flags) (wrapped): in
@@ -6026,6 +6474,14 @@ static float g_mg_gun_items = 2.0f, g_mg_ammo = 2.0f, g_mg_health = 2.0f, g_mg_a
              g_mg_powerups = 1.0f, g_mg_place, g_mg_starts, g_mg_team_starts = 1.0f, g_mg_bases = 1.0f,
              g_mg_bag = 1.0f, g_mg_teleports = 1.0f, g_mg_zones = 1.0f;
 static float g_mg_music, g_mg_name_kind, g_mg_several, g_mg_keep;
+/* MADE FOR and PLAYERS set other rows (ts2_mg_preset_poll); MIRRORED and
+ * FAIR STARTS are how the map is laid out and its items placed. */
+static const char *const k_mg_made_for[8] = { "Custom", "Deathmatch", "Team games", "Capture the Bag",
+                                              "Bag Tag", "Zones", "Everything", "Story" };
+static const char *const k_mg_players[4] = { "Custom", "2 to 4", "5 to 8", "9 to 16" };
+/* STORY MISSION (ts2_ms_place): Random picks one of the three by the seed. */
+static const char *const k_mg_story[5] = { "Off", "Random", "Hunt", "Fetch", "Hunt and fetch" };
+static float g_mg_made_for, g_mg_players, g_mg_mirror, g_mg_fair, g_mg_story;
 /* All of them as one job reads them, taken at the press (a row changed
  * while maps are being made changes the next press's). */
 static struct {
@@ -6033,7 +6489,7 @@ static struct {
     int floor_light, light_zones, fx_kind, fx_speed, corridor_light;
     float bright;
     int guns, ammo, health, armour, powerups, place, starts, teams, bases, bag, teleports, zones;
-    int music, names, several, keep;
+    int music, names, several, keep, mirror, fair, story;
 } g_mo;
 /* The last map drawn beside the rows: each floor from above, its tiles in
  * their lights' colours, its items as dots (ts2_mg_draw). */
@@ -6072,6 +6528,26 @@ static void ts2_mapgen_help(void)
         { "FLOORS", "How many floors, joined by ramps and stairs. Random picks one to three." },
         { "SIZE", "How many tiles to aim for: about 24, 38 or 54. Huge keeps building until MapMaker's "
                   "memory meter is nearly full." },
+        { "MADE FOR", "Sets the game-mode rows for one kind of game: Deathmatch (starts only), Team "
+                      "games (team starts, mirrored), Capture the Bag (bases too), Bag Tag (the bag), "
+                      "Zones (zones and team starts, mirrored), Everything (all of them, as at "
+                      "first) or Story (a mission, below). Change one of those rows and it says "
+                      "Custom." },
+        { "STORY MISSION", "Makes the map a one-player mission, played from Arcade's MapMaker maps "
+                           "as Story. Hunt: kill every enemy, then get to the exit. Fetch: find "
+                           "one to three story items, guarded, then get to the exit. Hunt and "
+                           "fetch: both. Random: one of the three. The exit is the room far from "
+                           "the start where a green light pulses. The map has one start and no "
+                           "team starts, bases, bag or zones." },
+        { "PLAYERS", "Sets SIZE and PLAYER STARTS for how many will play: 2 to 4 a small map with 8 "
+                     "starts, 5 to 8 a medium one with 16, 9 to 16 a large one with 24. Change either "
+                     "row and it says Custom." },
+        { "MIRRORED", "The map's two halves the same, one turned half round, joined in the middle: "
+                      "each team's end, base and starts, and the items on each side, match the "
+                      "other's. The map has about as many tiles as one of its SIZE, half on each side." },
+        { "FAIR STARTS", "The lightest of the map's guns go beside the starts, one a start in turn "
+                         "(as many as half the guns), and the heaviest go halfway between the two "
+                         "teams' ends, or, with no team ends, as far from every start as they can." },
         { "LOOPS", "Corridors added at the end between open doorways, so there are more ways round. By "
                    "style uses the style's own number." },
         { "DEAD ENDS", "Corridors that lead nowhere. Shorter cuts each back by one piece; None cuts them "
@@ -6180,6 +6656,67 @@ static void ts2_mg_options(void)
     g_mo.names = ts2_mg_opt(g_mg_name_kind, 5);
     g_mo.several = ts2_mg_opt(g_mg_several, 3);
     g_mo.keep = ts2_mg_opt(g_mg_keep, 2);
+    g_mo.mirror = ts2_mg_opt(g_mg_mirror, 2);
+    g_mo.fair = ts2_mg_opt(g_mg_fair, 2);
+    g_mo.story = ts2_mg_opt(g_mg_story, 5);
+    if (g_mo.story) {
+        /* A Story map is played alone from one Start All: no team starts,
+         * bases, bag or zones, and no twin half */
+        g_mo.teams = g_mo.bases = g_mo.bag = g_mo.zones = 0;
+        g_mo.mirror = 0;
+    }
+}
+
+/* MADE FOR and PLAYERS, from the menu's tick: one just picked sets its
+ * rows; a row changed away from its choice makes it Custom. MADE FOR sets
+ * TEAM STARTS, BAG BASES, BAG TAG BAG, ZONES, MIRRORED and FAIR STARTS;
+ * PLAYERS sets SIZE and PLAYER STARTS. */
+static void ts2_mg_preset_poll(void)
+{
+    static float *const made_rows[7] = { &g_mg_team_starts, &g_mg_bases, &g_mg_bag, &g_mg_zones,
+                                         &g_mg_mirror, &g_mg_fair, &g_mg_story };
+    static const uint8_t made[7][7] = {
+        { 0, 0, 0, 0, 0, 1, 0 },        /* Deathmatch */
+        { 1, 0, 0, 0, 1, 1, 0 },        /* Team games */
+        { 1, 1, 0, 0, 1, 1, 0 },        /* Capture the Bag */
+        { 0, 0, 1, 0, 0, 1, 0 },        /* Bag Tag */
+        { 1, 0, 0, 1, 1, 1, 0 },        /* Zones */
+        { 1, 1, 1, 1, 0, 0, 0 },        /* Everything: as the rows were first */
+        { 0, 0, 0, 0, 0, 1, 1 },        /* Story: a Random mission (any kind keeps it Story) */
+    };
+    static float *const player_rows[2] = { &g_mg_size, &g_mg_starts };
+    static const uint8_t players[3][2] = { { 0, 0 }, { 1, 1 }, { 2, 2 } };   /* Small 8, Medium 16, Large 24 */
+    static int last_made = -1, last_players = -1;
+    int m = ts2_mg_opt(g_mg_made_for, 8), p = ts2_mg_opt(g_mg_players, 4), k;
+
+    if (last_made < 0) {
+        last_made = m;                  /* as kept in vr_menu.conf */
+        last_players = p;
+    }
+    if (m >= 1 && m != last_made) {
+        for (k = 0; k < 7; k++)
+            *made_rows[k] = (float)made[m - 1][k];
+        fprintf(stderr, "[TS2] MapMaker randomizer: made for %s\n", k_mg_made_for[m]);
+    } else if (m >= 1) {
+        /* STORY MISSION matches by on or off: Hunt, Fetch and both are Story too */
+        for (k = 0; k < 7 && (k == 6 ? (*made_rows[k] > 0.5f) == (made[m - 1][k] > 0)
+                                     : fabsf(*made_rows[k] - (float)made[m - 1][k]) < 0.5f); k++)
+            ;
+        if (k < 7)
+            g_mg_made_for = 0.0f, m = 0;
+    }
+    if (p >= 1 && p != last_players) {
+        for (k = 0; k < 2; k++)
+            *player_rows[k] = (float)players[p - 1][k];
+        fprintf(stderr, "[TS2] MapMaker randomizer: for %s players\n", k_mg_players[p]);
+    } else if (p >= 1) {
+        for (k = 0; k < 2 && fabsf(*player_rows[k] - (float)players[p - 1][k]) < 0.5f; k++)
+            ;
+        if (k < 2)
+            g_mg_players = 0.0f, p = 0;
+    }
+    last_made = m;
+    last_players = p;
 }
 
 static void ts2_mapgen_menu(void)
@@ -6199,6 +6736,11 @@ static void ts2_mapgen_menu(void)
     xbox_vr_page_choice_at(1, "THE MAP", "STYLE", &g_mg_style, k_mg_styles, 5);
     xbox_vr_page_choice_at(1, "THE MAP", "FLOORS", &g_mg_floors, k_mg_floor_names, 4);
     xbox_vr_page_choice_at(1, "THE MAP", "SIZE", &g_mg_size, k_mg_sizes, 4);
+    xbox_vr_page_choice_at(1, "THE MAP", "MADE FOR", &g_mg_made_for, k_mg_made_for, 8);
+    xbox_vr_page_choice_at(1, "THE MAP", "PLAYERS", &g_mg_players, k_mg_players, 4);
+    xbox_vr_page_choice_at(1, "THE MAP", "MIRRORED", &g_mg_mirror, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(1, "THE MAP", "FAIR STARTS", &g_mg_fair, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(1, "THE MAP", "STORY MISSION", &g_mg_story, k_mg_story, 5);
     xbox_vr_page_choice_at(1, "LAYOUT", "LOOPS", &g_mg_loops, k_mg_loop_names, 4);
     xbox_vr_page_choice_at(1, "LAYOUT", "DEAD ENDS", &g_mg_dead_ends, k_mg_dead_names, 3);
     xbox_vr_page_choice_at(1, "LAYOUT", "TWISTING", &g_mg_twist, k_mg_lmh, 4);
@@ -6257,7 +6799,7 @@ static void ts2_mapgen_menu(void)
 
 #define TS2_MG8(a) (*(volatile uint8_t *)((uintptr_t)(uint32_t)(a) + g_xbox_mem_offset))
 #define MG_TILES 100                    /* at most, a map */
-#define MG_TRIES 16                     /* layouts tried for one with a way back from everywhere */
+#define MG_TRIES 64                     /* layouts tried for one with a way back from everywhere */
 #define MG_GRID0 (-10)                  /* the grid: cells -10..9 across and down */
 #define MG_GRIDN 20
 #define MG_LEVELS 6
@@ -6296,6 +6838,7 @@ static float g_mg_pxyz[30][MG_PADS][3], g_mg_pang[30][MG_PADS];
 static uint16_t g_mg_pdoor[30][MG_PADS];
 static uint8_t g_mg_pdrop[30][MG_PADS];
 static uint8_t g_mg_walk_ok[MG_TILES][MG_PADS]; /* the last check: walkable to and back */
+static uint8_t g_mg_walk_home[MG_TILES][MG_PADS];   /* the last check: a way back from it */
 static int g_mg_walk_known;
 static uint32_t g_mg_rng;
 
@@ -6308,6 +6851,13 @@ static struct {
     uint8_t seen[30], pal[30];
     int small[16][2];                   /* a 1x1 tile with these open sides: type, turn */
     uint32_t reserve;                   /* the meter's last sum kept for the items */
+    /* MIRRORED (ts2_mg_mirror): half laid out on cells x >= 0 (half set),
+     * then each tile's twin turned half round about the point (0, seam / 2)
+     * on the line x = 0; nhalf the tiles laid out, their twins after them
+     * in the same order. third: each tile's fourth cost over three, summed
+     * (what the twins will add to the meter's last sum). */
+    int half, seam, seam_set, nhalf;
+    uint32_t third;
 } g_ml;
 
 enum { MG_MIXED, MG_CORRIDORS, MG_OPENAREAS, MG_MAZE, MG_ROOMS };
@@ -6761,6 +7311,8 @@ static void ts2_mg_outside(const MgDoor *d, int i, int *x, int *z)
 
 static int ts2_mg_free(int x, int z, int l)
 {
+    if (g_ml.half && (x < 0 || (g_ml.seam_set && (z < g_ml.seam - 10 || z > g_ml.seam + 9))))
+        return 0;                       /* MIRRORED: the half, and its twin inside the grid */
     return x >= MG_GRID0 && x < MG_GRID0 + MG_GRIDN && z >= MG_GRID0 && z < MG_GRID0 + MG_GRIDN &&
            l >= 0 && l <= g_ml.floors && l < MG_LEVELS && g_ml.occ[x - MG_GRID0][z - MG_GRID0][l] < 0;
 }
@@ -6820,7 +7372,7 @@ static int ts2_mg_climbs(int t)
  * the first set of items, before the game modes' own). */
 static int ts2_mg_cost_ok(const int *types, int n)
 {
-    uint32_t s[4];
+    uint32_t s[4], third = g_ml.third;
     uint8_t seen[30];
     int i, k;
 
@@ -6831,8 +7383,12 @@ static int ts2_mg_cost_ok(const int *types, int n)
         for (k = 0; k < 3; k++)
             s[k] += c[k];
         s[3] += seen[types[i]] ? c[3] / 3 : c[3];
+        third += c[3] / 3;
         seen[types[i]] = 1;
     }
+    if (g_ml.half)                      /* MIRRORED: the twins too, each a type already placed */
+        return 2 * s[0] <= 2280 && 2 * s[1] <= 4180 && 2 * s[2] <= 190 &&
+               s[3] + third + g_ml.reserve <= 3325;
     return s[0] <= 2280 && s[1] <= 4180 && s[2] <= 190 && s[3] + g_ml.reserve <= 3325;
 }
 
@@ -6935,6 +7491,7 @@ static int ts2_mg_add(int t, int x, int z, int l, int r, int entry)
     for (k = 0; k < 3; k++)
         g_ml.sum[k] += df->cost[k];
     g_ml.sum[3] += g_ml.seen[t] ? df->cost[3] / 3 : df->cost[3];
+    g_ml.third += df->cost[3] / 3;
     g_ml.seen[t] = 1;
     return ti;
 }
@@ -7429,11 +7986,32 @@ static void ts2_mg_palette(int style, int floors)
  * nothing else is cut off with it. */
 static int ts2_mg_piece(int t) { return t == 0 || t == 1 || t == 2 || t == 9 || t == 17; }
 
-static void ts2_mg_trim(int all)
+/* The map built again without the tiles marked gone, in the same order (the
+ * joins and the meter's sums as they were). */
+static void ts2_mg_rebuild(const uint8_t *gone)
 {
     static MgTile keep[MG_TILES];
+    int i, n;
+
+    for (i = 0, n = 0; i < g_ml.n; i++)
+        if (!gone[i])
+            keep[n++] = g_ml.t[i];
+    memset(g_ml.occ, -1, sizeof g_ml.occ);
+    memset(g_ml.owner, 0, sizeof g_ml.owner);
+    memset(g_ml.sum, 0, sizeof g_ml.sum);
+    memset(g_ml.seen, 0, sizeof g_ml.seen);
+    g_ml.third = 0;
+    g_ml.n = 0;
+    for (i = 0; i < n; i++) {
+        int ti = ts2_mg_add(keep[i].type, keep[i].x, keep[i].z, keep[i].l, keep[i].rot, -1);
+        g_ml.t[ti].reach = keep[i].reach;
+    }
+}
+
+static void ts2_mg_trim(int all)
+{
     uint8_t gone[MG_TILES];
-    int pass, i, k, n, cut;
+    int pass, i, k, cut;
 
     for (pass = 0; pass < (all ? 40 : 1); pass++) {
         memset(gone, 0, sizeof gone);
@@ -7453,18 +8031,7 @@ static void ts2_mg_trim(int all)
         }
         if (!cut || g_ml.n - cut < 8)
             break;
-        for (i = 0, n = 0; i < g_ml.n; i++)
-            if (!gone[i])
-                keep[n++] = g_ml.t[i];
-        memset(g_ml.occ, -1, sizeof g_ml.occ);
-        memset(g_ml.owner, 0, sizeof g_ml.owner);
-        memset(g_ml.sum, 0, sizeof g_ml.sum);
-        memset(g_ml.seen, 0, sizeof g_ml.seen);
-        g_ml.n = 0;
-        for (i = 0; i < n; i++) {
-            int ti = ts2_mg_add(keep[i].type, keep[i].x, keep[i].z, keep[i].l, keep[i].rot, -1);
-            g_ml.t[ti].reach = keep[i].reach;
-        }
+        ts2_mg_rebuild(gone);
     }
 }
 
@@ -7484,6 +8051,8 @@ static const int k_mg_amount_kinds[5][4] = {
 static int ts2_mg_starts_n(void)
 {
     int n = 8 * (g_mo.starts + 1);
+    if (g_mo.story)
+        return 1;                       /* STORY MISSION: the editor's one Start All */
     return g_mo.teams && n > 24 ? 24 : n;   /* the editor's 32 starts, of all three kinds */
 }
 
@@ -7498,7 +8067,129 @@ static uint32_t ts2_mg_item_cost(void)
     }
     kinds += 2 * g_mo.teams + 2 * g_mo.bases + g_mo.bag + g_mo.teleports + g_mo.zones;
     n += 8 * g_mo.teams + 2 * g_mo.bases + g_mo.bag + 2 * g_mo.teleports + 4 * g_mo.zones;
+    if (g_mo.story) {
+        /* STORY MISSION: its three story items and the exit's Location
+         * item, and its enemies as the editor counts them, the NPC items
+         * (six kinds, up to ten): what they cost in the editor's meter was
+         * not traced, so as much as items of those kinds would */
+        kinds += 3 + 1 + 6;
+        n += 3 + 1 + 10;
+    }
     return (uint32_t)(50 * kinds + (n - kinds) + 40);
+}
+
+/* MIRRORED: a map whose two halves are the same, one turned half round,
+ * so neither team's end is better (Capture the Bag, team games). Half is
+ * laid out on the cells x >= 0, then each tile gets a twin of its type
+ * turned two quarters more, at the place the half turn about the point
+ * (0, seam / 2) puts it: a turned tile is the tile turned about the middle
+ * of its box (docs/vr/ts2-game-hooks.md, "Doorways and rotation"), so the
+ * twin of a tile of width w and depth d at (x, z) is at (-x - w, seam - z
+ * - d). A turn and not a reflection, since a reflected tile is not always
+ * one of the game's: every tile has its four turns.
+ *
+ * The halves meet where a doorway on the line x = 0, facing west, meets
+ * its own twin: a doorway of rows start .. start + width - 1 there has its
+ * twin on rows seam - start - width .. seam - start - 1, the same rows
+ * only when seam = 2 start + width. So the first tile is put at x = 0
+ * with a walkable doorway of its ground floor facing west, and seam is
+ * taken from it; the half then grows only where its twin will be on the
+ * grid (ts2_mg_free). Other doorways on the line meet a twin's wall or a
+ * twin's doorway in other rows, and are capped as any doorway that meets
+ * nothing. The first tile of the kind asked for, in any of its turns, else
+ * a cross or a straight piece. */
+static int ts2_mg_seam_first(int want)
+{
+    const int cand[3] = { want, 17, 2 };
+    int c, i, k;
+
+    for (c = 0; c < 3; c++) {
+        int t = cand[c], r0 = (int)ts2_mg_rand(4), reach = ts2_mg_entry_group(t, -1);
+        for (i = 0; i < 4; i++) {
+            int r = (r0 + i) & 3;
+            const MgDef *df = &g_mg_def[t][r];
+            for (k = 0; k < df->nd; k++) {
+                const int *d = df->door[k];
+                /* the doorway across the middle row: seam 0 or 1, so the
+                 * half keeps nearly the grid's whole depth */
+                int z = -(d[4] / 2) - d[2];
+                if (d[0] != 4 || d[3] != 0 || g_mg_group[t][k] < 0 || g_mg_group[t][k] != reach)
+                    continue;
+                if (c > 0) {
+                    int one = t;
+                    if (!g_ml.pal[t] && !ts2_mg_cost_ok(&one, 1))
+                        break;
+                }
+                g_ml.pal[t] = 1;
+                ts2_mg_add(t, 0, z, 0, r, -1);
+                g_ml.seam = 2 * (z + d[2]) + d[4];
+                g_ml.seam_set = 1;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The twins added to the half laid out (MIRRORED). 0 if the halves would
+ * not meet (the seam's doorway, or every doorway that meets its twin there,
+ * gone or not walkable, as a join or a trim can leave it), there is no room
+ * for them, or the memory meter would be over. */
+static int ts2_mg_mirror(void)
+{
+    MgDoor dd[16];
+    int n = g_ml.n, i, k, nd, meet = 0;
+
+    if (!g_ml.half || !g_ml.seam_set || n < 1 || 2 * n > MG_TILES)
+        return 0;
+    for (i = 0; i < n; i++) {
+        nd = ts2_mg_doors(i, dd);
+        for (k = 0; k < nd; k++)
+            if (dd[k].side == 4 && dd[k].line == 0 && 2 * dd[k].start + dd[k].wid == g_ml.seam &&
+                ts2_mg_live(&dd[k]))
+                meet++;
+    }
+    if (!meet)
+        return 0;
+    for (i = 0; i < n; i++) {
+        /* every twin on the grid and on empty cells, before any is added */
+        const MgTile *tl = &g_ml.t[i];
+        const MgDef *df = &g_mg_def[tl->type][tl->rot];
+        int x = -tl->x - df->w, z = g_ml.seam - tl->z - df->d, a, b, c;
+        if (x < MG_GRID0 || x + df->w > MG_GRID0 + MG_GRIDN || z < MG_GRID0 ||
+            z + df->d > MG_GRID0 + MG_GRIDN || tl->l < 0 || tl->l + df->lv > MG_LEVELS)
+            return 0;
+        for (a = 0; a < df->w; a++)
+            for (b = 0; b < df->d; b++)
+                for (c = 0; c < df->lv; c++)
+                    if (g_ml.occ[x + a - MG_GRID0][z + b - MG_GRID0][tl->l + c] >= 0)
+                        return 0;
+    }
+    g_ml.half = 0;
+    for (i = 0; i < n; i++) {
+        const MgTile *tl = &g_ml.t[i];
+        const MgDef *df = &g_mg_def[tl->type][tl->rot];
+        int ti = ts2_mg_add(tl->type, -tl->x - df->w, g_ml.seam - tl->z - df->d, tl->l, (tl->rot + 2) & 3,
+                            -1);
+        if (ti < 0)
+            return 0;
+        g_ml.t[ti].reach = tl->reach;   /* a turn keeps the doorways' order, so their groups */
+    }
+    g_ml.nhalf = n;
+    return ts2_mg_cost_ok(NULL, 0);
+}
+
+static int ts2_mg_walk_check(void);
+
+/* A half laid out and joined (ts2_mg_join_pits) made whole and walked:
+ * 0 if every place has a way to and from the first tile, as for any map. */
+static int ts2_mg_mirror_check(void)
+{
+    if (!ts2_mg_mirror()) {
+        fprintf(stderr, "[TS2] MapMaker randomizer: the mirrored halves would not meet\n");
+        return 1;
+    }
+    return ts2_mg_walk_check();
 }
 
 /* The layout: a first tile, then features grown from open doorways until
@@ -7519,6 +8210,7 @@ static int ts2_mg_layout(int style, int floors, int target)
     memset(&g_ml, 0, sizeof g_ml);
     memset(g_ml.occ, -1, sizeof g_ml.occ);
     g_ml.floors = floors;
+    g_ml.half = g_mo.mirror;
     g_ml.reserve = ts2_mg_item_cost();
     for (k = 0; k < 16; k++)
         g_ml.small[k][0] = g_ml.small[k][1] = -1;
@@ -7582,8 +8274,14 @@ static int ts2_mg_layout(int style, int floors, int target)
         if (ts2_mg_cost_ok(&hall, 1))
             t = 29;
     }
-    g_ml.pal[t] = 1;
-    ts2_mg_add(t, -(g_mg_def[t][0].w / 2), -(g_mg_def[t][0].d / 2), 0, (int)ts2_mg_rand(4), -1);
+    if (g_ml.half) {
+        if (!ts2_mg_seam_first(t))
+            return 0;
+        target /= 2;                    /* the other half is the twins */
+    } else {
+        g_ml.pal[t] = 1;
+        ts2_mg_add(t, -(g_mg_def[t][0].w / 2), -(g_mg_def[t][0].d / 2), 0, (int)ts2_mg_rand(4), -1);
+    }
 
     while (g_ml.n < target && stuck < 60) {
         int no = ts2_mg_open(op, MG_OPEN, 0), per[MG_LEVELS], f, fl[MG_LEVELS], nfl = 0, nn = 0, kind,
@@ -7679,19 +8377,42 @@ static int ts2_mg_layout(int style, int floors, int target)
  * floor areas meet only at a doorway (type 26's far side, below a ledge off
  * its raised floor, and others) counted as one area even with that doorway
  * capped, and starts and items went into the part one could only drop into.
- * Now a place fails if one can walk or drop to it from the first tile and
- * not get back, if a pad of a tile one cannot get to lies more than half a
- * unit below one that can be got to in that tile (a ledge the pads do not
- * show, off which one could fall into a pit with no way out), or if a whole
- * tile cannot be got to. Starts and items go only on pads walkable to and
- * back (g_mg_walk_ok). 0 is the only answer the rules allow; a map that is
- * not 0 is laid out again (ts2_mj_step). -1 if it could not be checked. */
+ * Now a place fails if it has no way back to the first tile, whether or not
+ * the graph says one can get there, and a tile fails if no part of it can
+ * be got to. The first used to count only places the graph reaches, and
+ * maps with a fall into a pit with no way out still passed: the graph has
+ * the drops the bots take, but a player, or a bot knocked about in a fight,
+ * goes over edges and through openings where no link leads, so a place the
+ * graph never reaches is not one nobody gets into. (A pad below a ledge
+ * that the graph does not reach is counted only if it has no way back:
+ * one that has one is somewhere one can walk out of.) A bridge hall's ramp
+ * (types 11 and 24: from the floor up beside the bridge to a landing on
+ * it, one link or two; the hall's other links are level or drops) counts
+ * going up only once the hall's floor has a way back without it. Walked
+ * into from the rest of the map, the hall is a way between floors. Entered
+ * only by dropping off the bridge, from the other half of the floor the
+ * ramp is behind the bridge with its side looking like a wall: such a hall
+ * was a pit in play, where a player found no way out and the bots that
+ * dropped in with them stood still. An open doorway on its floor is not
+ * enough: one onto a piece that leads nowhere else (a join's adapter with
+ * its other doorways capped) only made the pit bigger, and the ramp still
+ * counted. So the walk is made with every hall's ramp left out, and each
+ * hall's ramp is put in once a pad of its floor has a way back, again until
+ * no more are: a hall's floor needs a way out at floor level, by a join if
+ * need be. The walk starts at the first tile's pad tied to the earliest
+ * tile laid after it, the way the map grew out of it: the first such pad
+ * in load order could be one tied to a join's piece, inside the very place
+ * being checked. Starts and items go only on pads walkable to and back
+ * (g_mg_walk_ok). 0 is the only answer
+ * the rules allow: a map that is not 0 has its pits joined to the rest
+ * (ts2_mg_join_pits), and if that cannot be done it is laid out again and
+ * never kept (ts2_mj_step). -1 if it could not be checked. */
 static int ts2_mg_walk_check(void)
 {
-    int *base, *tile_of, *dir, *ef, *et, *off, *roff, *adj, *radj, *stack, *list;
+    int *base, *tile_of, *dir, *ef, *et, *off, *roff, *adj, *radj, *stack, *list, *mate, *hr;
     float *wx, *wy, *wz;
-    uint8_t *drop, *tied, *pair, *fwd, *home;
-    int total = 0, ne = 0, emax = 0, ti, i, j, k, root = -1, traps = 0, nl = 0;
+    uint8_t *drop, *tied, *pair, *fwd, *home, *hopen;
+    int total = 0, ne = 0, emax = 0, ti, i, j, k, root = -1, traps = 0, nl = 0, nr = 0;
 
     g_mg_walk_known = 0;
     if (g_ml.n < 1 || g_ml.n > MG_TILES)
@@ -7724,8 +8445,11 @@ static int ts2_mg_walk_check(void)
     roff = (int *)calloc((size_t)total + 2, sizeof(int));
     adj = (int *)malloc(sizeof(int) * (size_t)(emax + 1));
     radj = (int *)malloc(sizeof(int) * (size_t)(emax + 1));
+    mate = (int *)malloc(sizeof(int) * (size_t)(total + 1));
+    hr = (int *)malloc(sizeof(int) * 3 * (size_t)(emax + 1));     /* the halls' ramp links: from, to, tile */
+    hopen = (uint8_t *)calloc((size_t)g_ml.n + 1, 1);
     if (!tile_of || !dir || !list || !stack || !wx || !wy || !wz || !drop || !tied || !pair || !fwd || !home ||
-        !ef || !et || !off || !roff || !adj || !radj) {
+        !ef || !et || !off || !roff || !adj || !radj || !mate || !hr || !hopen) {
         traps = -1;
         goto out;
     }
@@ -7755,6 +8479,7 @@ static int ts2_mg_walk_check(void)
                 d = sw;
             }
             tile_of[b + k] = ti;
+            mate[b + k] = -1;
             wx[b + k] = u + 6.0f * (float)tl->x;
             wy[b + k] = g_mg_pxyz[t][k][1] + 5.0f * (float)tl->l;
             wz[b + k] = v + 6.0f * (float)tl->z;
@@ -7771,12 +8496,22 @@ static int ts2_mg_walk_check(void)
             dir[b + k] = a == 0.0f ? 0x40000 : a == 90.0f ? 0x20000 : a == 180.0f ? 0x10000 :
                          a == 270.0f ? 0x80000 : 0;
         }
-        /* the tile's own links, pad to pad (not its doorway nodes) */
-        for (i = 0; i < g_mg_ne[t]; i++)
-            if (g_mg_ef[t][i] < g_mg_npad[t] && g_mg_et[t][i] < g_mg_npad[t] && ne < emax) {
-                ef[ne] = b + g_mg_ef[t][i];
-                et[ne++] = b + g_mg_et[t][i];
+        /* the tile's own links, pad to pad (not its doorway nodes); a
+         * bridge hall's ramp kept apart, put in once its floor has a way
+         * back without it (below) */
+        for (i = 0; i < g_mg_ne[t]; i++) {
+            int from = g_mg_ef[t][i], to = g_mg_et[t][i];
+            if (from >= g_mg_npad[t] || to >= g_mg_npad[t] || ne >= emax)
+                continue;
+            if ((t == 11 || t == 24) && g_mg_pxyz[t][to][1] - g_mg_pxyz[t][from][1] > 1.0f) {
+                hr[3 * nr] = b + from;
+                hr[3 * nr + 1] = b + to;
+                hr[3 * nr++ + 2] = ti;
+                continue;
             }
+            ef[ne] = b + from;
+            et[ne++] = b + to;
+        }
     }
     /* The ties, in load order (sub_00130720). */
     for (i = 0; i < total; i++)
@@ -7808,6 +8543,8 @@ static int ts2_mg_walk_check(void)
                 ef[ne] = best; et[ne++] = i;
             }
             tied[i] = tied[best] = pair[i] = pair[best] = 1;
+            mate[i] = best;
+            mate[best] = i;
             continue;
         }
         bd = 3.5f;
@@ -7832,26 +8569,14 @@ static int ts2_mg_walk_check(void)
             tied[i] = tied[best] = 1;
         }
     }
-    /* laid out (CSR), each way */
-    for (i = 0; i < ne; i++) {
-        off[ef[i] + 1]++;
-        roff[et[i] + 1]++;
+    /* From the first tile: the pad of it tied both ways to the earliest
+     * tile laid after it (the way the map grew out of it; a join's pieces
+     * are laid last), or one of its reached group. */
+    for (k = 0; k < g_mg_npad[g_ml.t[0].type]; k++) {
+        int p = base[0] + k;
+        if (pair[p] && mate[p] >= 0 && (root < 0 || tile_of[mate[p]] < tile_of[mate[root]]))
+            root = p;
     }
-    for (i = 0; i < total; i++) {
-        off[i + 1] += off[i];
-        roff[i + 1] += roff[i];
-    }
-    memcpy(list, off, sizeof(int) * (size_t)total);
-    for (i = 0; i < ne; i++)
-        adj[list[ef[i]]++] = et[i];
-    memcpy(list, roff, sizeof(int) * (size_t)total);
-    for (i = 0; i < ne; i++)
-        radj[list[et[i]]++] = ef[i];
-    /* From the first tile: a pad of it tied both ways to another tile (the
-     * way the map grew out of it), or one of its reached group. */
-    for (k = 0; k < g_mg_npad[g_ml.t[0].type] && root < 0; k++)
-        if (pair[base[0] + k])
-            root = base[0] + k;
     for (k = 0; k < g_mg_npad[g_ml.t[0].type] && root < 0; k++)
         if (g_mg_scc[g_ml.t[0].type][k] == g_ml.t[0].reach)
             root = base[0] + k;
@@ -7859,8 +8584,27 @@ static int ts2_mg_walk_check(void)
         traps = 1;
         goto out;
     }
-    {
-        int pass;
+    for (;;) {
+        int pass, r, more = 0;
+        /* laid out (CSR), each way */
+        memset(off, 0, sizeof(int) * (size_t)(total + 2));
+        memset(roff, 0, sizeof(int) * (size_t)(total + 2));
+        for (i = 0; i < ne; i++) {
+            off[ef[i] + 1]++;
+            roff[et[i] + 1]++;
+        }
+        for (i = 0; i < total; i++) {
+            off[i + 1] += off[i];
+            roff[i + 1] += roff[i];
+        }
+        memcpy(list, off, sizeof(int) * (size_t)total);
+        for (i = 0; i < ne; i++)
+            adj[list[ef[i]]++] = et[i];
+        memcpy(list, roff, sizeof(int) * (size_t)total);
+        for (i = 0; i < ne; i++)
+            radj[list[et[i]]++] = ef[i];
+        memset(fwd, 0, (size_t)total + 1);
+        memset(home, 0, (size_t)total + 1);
         for (pass = 0; pass < 2; pass++) {
             uint8_t *mark = pass ? home : fwd;
             int *o = pass ? roff : off, *a = pass ? radj : adj, sp = 0;
@@ -7875,27 +8619,45 @@ static int ts2_mg_walk_check(void)
                     }
             }
         }
+        /* Each hall not yet open whose floor (a pad below 1 in the tile)
+         * now has a way back: its ramp put in, and the walk made again. */
+        for (r = 0; r < nr; r++) {
+            int h = hr[3 * r + 2], ht = g_ml.t[h].type, hb = base[h];
+            if (hopen[h])
+                continue;
+            for (k = 0; k < g_mg_npad[ht]; k++)
+                if (g_mg_pxyz[ht][k][1] < 1.0f && home[hb + k])
+                    break;
+            hopen[h] = k < g_mg_npad[ht] ? 2 : 3;      /* 2 opened now, 3 not yet */
+        }
+        for (r = 0; r < nr; r++)
+            if (hopen[hr[3 * r + 2]] == 2 && ne < emax) {
+                ef[ne] = hr[3 * r];
+                et[ne++] = hr[3 * r + 1];
+                more = 1;
+            }
+        for (r = 0; r < nr; r++) {
+            uint8_t *o = &hopen[hr[3 * r + 2]];
+            *o = *o == 2 ? 1 : *o == 3 ? 0 : *o;
+        }
+        if (!more)
+            break;
     }
+    /* Every pad, got to or not: the graph shows where the bots walk, not
+     * everywhere one can end up (see above). */
     for (i = 0; i < total; i++)
-        traps += fwd[i] && !home[i];
+        traps += !home[i];
     for (ti = 0; ti < g_ml.n; ti++) {
         int b = base[ti], np = base[ti + 1] - b, any = 0;
-        float top = -1e9f;
         for (k = 0; k < np; k++) {
-            if (fwd[b + k] && home[b + k]) {
-                any = 1;
-                if (wy[b + k] > top)
-                    top = wy[b + k];
-            }
-            if (k < MG_PADS)
+            any |= fwd[b + k] && home[b + k];
+            if (k < MG_PADS) {
                 g_mg_walk_ok[ti][k] = fwd[b + k] && home[b + k];
+                g_mg_walk_home[ti][k] = home[b + k];
+            }
         }
-        if (!any && np) {
+        if (!any && np)
             traps++;                    /* a tile one cannot get to */
-            continue;
-        }
-        for (k = 0; k < np; k++)
-            traps += !fwd[b + k] && wy[b + k] < top - 0.5f;
     }
     g_mg_walk_known = 1;
 out:
@@ -7918,6 +8680,329 @@ out:
     free(roff);
     free(adj);
     free(radj);
+    free(mate);
+    free(hr);
+    free(hopen);
+    return traps;
+}
+
+/* PITS JOINED. The layout grows from a doorway when the tile's pads join it
+ * to the part the map entered by, through any of the tile's doorways, open
+ * or not (ts2_mg_pad_info joins each doorway to the pads along it). So a
+ * part that meets the rest only at a doorway left capped is cut off, and so
+ * is whatever was grown from it: type 26's low strip under the end of its
+ * raised floor, which one drops into off the ledge, meets its main floor
+ * only along its two side doorways. Laying such a map out again would make
+ * the tiles that have such parts turn up far less often than the rest
+ * (type 26 kept in about a third of the layouts it was in), so each place
+ * with no way back is joined to the map instead. A free doorway by it gets a
+ * piece: on a wide doorway an adapter, which alone joins the parts it runs
+ * along, and if that is not enough, or on a narrow doorway, a corridor of
+ * single cells to the nearest free narrow doorway on that floor by a place
+ * one can walk to and back. A join is kept only if the check then finds
+ * fewer places with no way back. When no join can be made, the memory meter
+ * is nearly always the reason (a layout grows until it is full): tiles are
+ * taken away to make room, and the joins tried again (ts2_mg_join_cut).
+ * Returns the check's count for the map as left (0: none left), -1 if it
+ * could not be checked. */
+#define MG_JOIN_ROUNDS 24               /* joins kept, at most */
+#define MG_JOIN_TRIES 24                /* doorways tried for each */
+#define MG_JOIN_PATH 24                 /* a corridor's cells, at most */
+static uint8_t g_mg_keep_ml[sizeof g_ml];
+static uint8_t g_mg_keep_ok[sizeof g_mg_walk_ok], g_mg_keep_home[sizeof g_mg_walk_home];
+
+/* The pads by doorway k of tile ti, as the last check left them: bit 1 one
+ * walkable to and back, bit 2 one with no way back, bit 4 one not got to. */
+static int ts2_mg_door_pads(int ti, int k)
+{
+    int t = g_ml.t[ti].type, p, s = 0;
+
+    for (p = 0; p < g_mg_npad[t] && p < MG_PADS; p++)
+        if (g_mg_pdoor[t][p] >> k & 1)
+            s |= g_mg_walk_ok[ti][p] ? 1 : g_mg_walk_home[ti][p] ? 4 : 2;
+    return s;
+}
+
+/* A tile with no pad walkable to and back (one the check counts whole). */
+static int ts2_mg_tile_lost(int ti)
+{
+    int t = g_ml.t[ti].type, p;
+
+    for (p = 0; p < g_mg_npad[t] && p < MG_PADS; p++)
+        if (g_mg_walk_ok[ti][p])
+            return 0;
+    return g_mg_npad[t] > 0;
+}
+
+/* A doorway nothing faces, on one of the map's floors, its cells outside free. */
+static int ts2_mg_door_free(const MgDoor *d)
+{
+    int i, x, z;
+
+    if (d->lvl < 0 || d->lvl >= g_ml.floors || ts2_mg_faced(d))
+        return 0;
+    for (i = 0; i < d->wid; i++) {
+        ts2_mg_outside(d, i, &x, &z);
+        if (!ts2_mg_free(x, z, d->lvl))
+            return 0;
+    }
+    return 1;
+}
+
+/* Single cells from the narrow doorway S to the nearest free narrow doorway
+ * on its floor with a pad walkable to and back by it, of the first old
+ * tiles (those the last check saw). */
+static int ts2_mg_join_path(const MgDoor *S, int old)
+{
+    static int16_t prev[MG_GRIDN][MG_GRIDN], tgt[MG_GRIDN][MG_GRIDN];
+    static int8_t depth[MG_GRIDN][MG_GRIDN];
+    static MgDoor goal[MG_OPEN];
+    int q[MG_GRIDN * MG_GRIDN], qn = 0, at = 0, ng = 0, ti, k, nd, sx, sz, l = S->lvl, end = -1, np = 0, i;
+    int path[MG_GRIDN * MG_GRIDN], cell[64][2], opn[64];
+    MgDoor dd[16];
+
+    memset(tgt, 0xFF, sizeof tgt);
+    memset(prev, 0xFF, sizeof prev);
+    for (ti = 0; ti < old; ti++) {
+        nd = ts2_mg_doors(ti, dd);
+        for (k = 0; k < nd && ng < MG_OPEN; k++) {
+            int x, z;
+            if (dd[k].wid != 1 || dd[k].lvl != l || !ts2_mg_door_free(&dd[k]) || !(ts2_mg_door_pads(ti, k) & 1))
+                continue;
+            ts2_mg_outside(&dd[k], 0, &x, &z);
+            if (tgt[x - MG_GRID0][z - MG_GRID0] < 0) {
+                tgt[x - MG_GRID0][z - MG_GRID0] = (int16_t)ng;
+                goal[ng++] = dd[k];
+            }
+        }
+    }
+    ts2_mg_outside(S, 0, &sx, &sz);
+    if (!ng || !ts2_mg_free(sx, sz, l))
+        return 0;
+    prev[sx - MG_GRID0][sz - MG_GRID0] = -2;        /* the start */
+    depth[sx - MG_GRID0][sz - MG_GRID0] = 0;
+    q[qn++] = (sx - MG_GRID0) * MG_GRIDN + (sz - MG_GRID0);
+    while (at < qn) {
+        int c = q[at++], cx = c / MG_GRIDN, cz = c % MG_GRIDN, s;
+        if (tgt[cx][cz] >= 0) {
+            end = c;
+            break;
+        }
+        if (depth[cx][cz] >= MG_JOIN_PATH - 1)
+            continue;
+        for (s = 1; s <= 4; s++) {
+            int nx = cx + k_mg_out[s][0], nz = cz + k_mg_out[s][1];
+            if (nx < 0 || nz < 0 || nx >= MG_GRIDN || nz >= MG_GRIDN || prev[nx][nz] != -1 ||
+                !ts2_mg_free(nx + MG_GRID0, nz + MG_GRID0, l))
+                continue;
+            prev[nx][nz] = (int16_t)c;
+            depth[nx][nz] = (int8_t)(depth[cx][cz] + 1);
+            q[qn++] = nx * MG_GRIDN + nz;
+        }
+    }
+    if (end < 0)
+        return 0;
+    for (i = end; i >= 0 && np < 64; i = prev[i / MG_GRIDN][i % MG_GRIDN])
+        path[np++] = i;
+    for (i = 0; i < np; i++) {
+        int c = path[np - 1 - i];                    /* from the start */
+        cell[i][0] = c / MG_GRIDN + MG_GRID0;
+        cell[i][1] = c % MG_GRIDN + MG_GRID0;
+        opn[i] = 0;
+    }
+    opn[0] |= 1 << (k_mg_opp[S->side] - 1);
+    opn[np - 1] |= 1 << (k_mg_opp[goal[tgt[end / MG_GRIDN][end % MG_GRIDN]].side] - 1);
+    for (i = 0; i + 1 < np; i++) {
+        int s;
+        for (s = 1; s <= 4; s++)
+            if (cell[i][0] + k_mg_out[s][0] == cell[i + 1][0] && cell[i][1] + k_mg_out[s][1] == cell[i + 1][1]) {
+                opn[i] |= 1 << (s - 1);
+                opn[i + 1] |= 1 << (k_mg_opp[s] - 1);
+            }
+    }
+    return ts2_mg_cells((const int (*)[2])cell, opn, np, l);
+}
+
+/* One join from the free doorway D, kept if the check then counts fewer
+ * than traps: the new count, or -1 (the map as it was). */
+static int ts2_mg_join_one(MgDoor D, int traps)
+{
+    int old = g_ml.n, t2, ti, j, m, k, nn = 0, narrow[16];
+    MgDoor nx[16];
+
+    memcpy(g_mg_keep_ml, &g_ml, sizeof g_ml);
+    memcpy(g_mg_keep_ok, g_mg_walk_ok, sizeof g_mg_walk_ok);
+    memcpy(g_mg_keep_home, g_mg_walk_home, sizeof g_mg_walk_home);
+    if (D.wid != 1) {
+        /* any of the adapters, not only the map's own (the memory meter
+         * still has the last word, ts2_mg_cost_ok) */
+        for (k = 0; k < 3; k++)
+            g_ml.pal[k_mg_adapters[k]] = 1;
+        if ((ti = ts2_mg_attach(k_mg_adapters, 3, &D, &j)) < 0)
+            goto undo;
+        t2 = ts2_mg_walk_check();
+        if (t2 >= 0 && t2 < traps)
+            return t2;
+        m = ts2_mg_onward(ti, j, nx);
+        for (k = 0; k < m; k++)
+            if (nx[k].wid == 1)
+                narrow[nn++] = k;
+        for (k = nn - 1; k > 0; k--) {
+            int r = (int)ts2_mg_rand((uint32_t)k + 1), s = narrow[k];
+            narrow[k] = narrow[r];
+            narrow[r] = s;
+        }
+        for (k = 0; k < nn; k++)
+            if (ts2_mg_join_path(&nx[narrow[k]], old))
+                break;
+        if (k == nn)
+            goto undo;
+    } else if (!ts2_mg_join_path(&D, old))
+        goto undo;
+    t2 = ts2_mg_walk_check();
+    if (t2 >= 0 && t2 < traps)
+        return t2;
+undo:
+    memcpy(&g_ml, g_mg_keep_ml, sizeof g_ml);
+    memcpy(g_mg_walk_ok, g_mg_keep_ok, sizeof g_mg_walk_ok);
+    memcpy(g_mg_walk_home, g_mg_keep_home, sizeof g_mg_walk_home);
+    return -1;
+}
+
+/* Joins, one after another, while each lowers the count traps (the last
+ * check's): the count left. */
+static int ts2_mg_join_rounds(int traps)
+{
+    static MgDoor cand[MG_OPEN];
+    MgDoor dd[16];
+    int round, nc, ti, k, nd, i, t2;
+
+    for (round = 0; traps > 0 && round < MG_JOIN_ROUNDS; round++) {
+        int pass, from = 0;
+        /* doorways by a place with no way back first, then those of tiles
+         * no part of which can be got to (one can leave them, not reach
+         * them); each lot in a random order */
+        for (nc = 0, pass = 0; pass < 2; pass++, from = nc) {
+            for (ti = 0; ti < g_ml.n; ti++) {
+                int lost = pass && ts2_mg_tile_lost(ti);
+                nd = ts2_mg_doors(ti, dd);
+                for (k = 0; k < nd && nc < MG_OPEN; k++) {
+                    int s = ts2_mg_door_pads(ti, k);
+                    if ((pass ? lost && (s & 4) && !(s & 2) : (s & 2)) && ts2_mg_door_free(&dd[k]))
+                        cand[nc++] = dd[k];
+                }
+            }
+            for (i = nc - 1; i > from; i--) {
+                int r = from + (int)ts2_mg_rand((uint32_t)(i - from) + 1);
+                MgDoor s = cand[i];
+                cand[i] = cand[r];
+                cand[r] = s;
+            }
+        }
+        for (i = 0, t2 = -1; i < nc && i < MG_JOIN_TRIES && t2 < 0; i++)
+            t2 = ts2_mg_join_one(cand[i], traps);
+        if (t2 < 0)
+            break;
+        traps = t2;
+    }
+    return round ? ts2_mg_walk_check() : traps;
+}
+
+/* Tiles taken away to make the joins possible, and the joins tried again,
+ * kept only if the count then falls: what = 0 the tiles no part of which
+ * can be got to though every part has a way out (of no use to anyone, and
+ * room on the meter), 1 the dead ends (DEAD ENDS above) a layer at a time,
+ * or once none is left the tile on the end of a branch that frees the most,
+ * up to MG_JOIN_CUTS times, until the joins work: the meter is nearly
+ * always full when they fail (a layout grows until it is), and a dead end
+ * may sit across a doorway by a pit. */
+#define MG_JOIN_CUTS 6
+static uint8_t g_mg_keep2_ml[sizeof g_ml];
+
+/* A tile joined to the map by one doorway or none, every pad of it
+ * walkable to and back (not the root: the check walks from it). */
+static int ts2_mg_leaf(int ti)
+{
+    MgDoor dd[16];
+    int t = g_ml.t[ti].type, nd = ts2_mg_doors(ti, dd), joined = 0, k, p;
+
+    for (k = 0; k < nd; k++)
+        joined += ts2_mg_faced(&dd[k]);
+    if (ti == 0 || joined > 1)
+        return 0;
+    for (p = 0; p < g_mg_npad[t] && p < MG_PADS; p++)
+        if (!g_mg_walk_ok[ti][p])
+            return 0;
+    return 1;
+}
+
+static int ts2_mg_join_cut(int what, int traps)
+{
+    uint8_t gone[MG_TILES];
+    int ti, cut, pass, t2 = traps, any = 0;
+
+    memcpy(g_mg_keep2_ml, &g_ml, sizeof g_ml);
+    for (pass = 0; pass < (what ? MG_JOIN_CUTS : 1) && t2 > 0; pass++) {
+        memset(gone, 0, sizeof gone);
+        for (ti = 1, cut = 0; ti < g_ml.n; ti++) {
+            int t = g_ml.t[ti].type, p, ok = 1;
+            if (what == 0) {
+                for (p = 0; p < g_mg_npad[t] && p < MG_PADS; p++)
+                    ok &= !g_mg_walk_ok[ti][p] && g_mg_walk_home[ti][p];
+                ok &= g_mg_npad[t] > 0;
+            } else {
+                ok = ts2_mg_piece(t) && ts2_mg_leaf(ti);
+            }
+            gone[ti] = (uint8_t)ok;
+            cut += ok;
+        }
+        if (what && !cut) {
+            /* no dead end left (DEAD ENDS None takes them all): the one
+             * other tile on the end of a branch that frees the most */
+            int best = -1, n[30], most = 0;
+            memset(n, 0, sizeof n);
+            for (ti = 0; ti < g_ml.n; ti++)
+                n[g_ml.t[ti].type]++;
+            for (ti = 1; ti < g_ml.n; ti++) {
+                int t = g_ml.t[ti].type, c = (int)g_mg_def[t][0].cost[3];
+                if (n[t] > 1)
+                    c /= 3;
+                if (ts2_mg_leaf(ti) && c > most) {
+                    most = c;
+                    best = ti;
+                }
+            }
+            if (best >= 0) {
+                gone[best] = 1;
+                cut = 1;
+            }
+        }
+        if (!cut || g_ml.n - cut < 8)
+            break;
+        ts2_mg_rebuild(gone);
+        any = 1;
+        t2 = ts2_mg_walk_check();
+        if (t2 > 0)
+            t2 = ts2_mg_join_rounds(t2);
+        if (t2 < 0)
+            break;
+    }
+    if (!any)
+        return traps;
+    if (t2 >= 0 && t2 < traps)
+        return t2;
+    memcpy(&g_ml, g_mg_keep2_ml, sizeof g_ml);
+    return ts2_mg_walk_check();
+}
+
+static int ts2_mg_join_pits(void)
+{
+    int traps = ts2_mg_join_rounds(ts2_mg_walk_check());
+
+    if (traps > 0)
+        traps = ts2_mg_join_cut(0, traps);
+    if (traps > 0)
+        traps = ts2_mg_join_cut(1, traps);
     return traps;
 }
 
@@ -8150,6 +9235,7 @@ static int g_mi_n, g_mi_max, g_mi_ns;
 static int g_mi_st[1024], g_mi_sid[1024];
 static float g_mi_sx[1024], g_mi_sz[1024], g_mi_sl[1024];
 static float g_mi_px[128], g_mi_pz[128], g_mi_pl[128];     /* where each item taken is */
+static uint8_t g_mi_tag[128];           /* each item's link tag (+8): STORY MISSION's, else 0 */
 static uint8_t g_mi_used[MG_TILES];
 static int16_t *g_mi_type;
 static uint32_t *g_mi_tile, *g_mi_spot;
@@ -8165,6 +9251,7 @@ static void ts2_mi_take(int i, int type)
     if (g_mi_n >= g_mi_max || i < 0 || i >= g_mi_ns)
         return;
     g_mi_type[g_mi_n] = (int16_t)type;
+    g_mi_tag[g_mi_n] = 0;
     g_mi_tile[g_mi_n] = (uint32_t)g_mi_st[i];
     g_mi_spot[g_mi_n] = (uint32_t)g_mi_sid[i];
     g_mi_px[g_mi_n] = g_mi_sx[i];
@@ -8179,10 +9266,11 @@ static void ts2_mi_take(int i, int type)
     g_mi_sl[i] = g_mi_sl[g_mi_ns];
 }
 
-/* The spot furthest from the items taken from `from` on (a spot at random
- * if none), on a tile with nothing yet if there is one (and a bigger tile
- * if big). */
-static int ts2_mi_far(int from, int big)
+/* The spot furthest from the items taken from `from` up to `to` (a spot at
+ * random if none), on a tile with nothing yet if there is one (and a bigger
+ * tile if big). On a mirrored map, from their twins too (where the items
+ * of the other half will be). */
+static int ts2_mi_far_in(int from, int to, int big)
 {
     int i, j, best = -1, pass, seen = 0;
     float far = -1.0f;
@@ -8196,13 +9284,18 @@ static int ts2_mi_far(int from, int big)
                 continue;
             if (pass == 1 && g_mi_used[g_mi_st[i]])
                 continue;
-            if (from >= g_mi_n) {
+            if (from >= to) {
                 if (ts2_mg_rand((uint32_t)++seen) == 0)
                     best = i;           /* none to be far from: one at random */
                 continue;
             }
-            for (j = from; j < g_mi_n; j++) {
+            for (j = from; j < to; j++) {
                 float d = ts2_mi_d2(i, g_mi_px[j], g_mi_pz[j], g_mi_pl[j]);
+                if (g_ml.nhalf > 0) {
+                    float e = ts2_mi_d2(i, -g_mi_px[j], (float)g_ml.seam - g_mi_pz[j], g_mi_pl[j]);
+                    if (e < d)
+                        d = e;
+                }
                 if (d < near)
                     near = d;
             }
@@ -8212,6 +9305,11 @@ static int ts2_mi_far(int from, int big)
             }
         }
     return best;
+}
+
+static int ts2_mi_far(int from, int big)
+{
+    return ts2_mi_far_in(from, g_mi_n, big);
 }
 
 /* The spot nearest (x, z, l), on another tile than those with items if it
@@ -8260,17 +9358,407 @@ static int ts2_mi_pickup(void)
     return np ? pick[ts2_mg_rand((uint32_t)np)] : -1;
 }
 
-static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
+/* The spot nearest (x, z, l), whatever is on its tile. */
+static int ts2_mi_nearest(float x, float z, float l)
+{
+    int i, best = -1;
+    float bd = 1e9f;
+
+    for (i = 0; i < g_mi_ns; i++)
+        if (ts2_mi_d2(i, x, z, l) < bd) {
+            bd = ts2_mi_d2(i, x, z, l);
+            best = i;
+        }
+    return best;
+}
+
+/* The spot as near the same way from the two ends as can be: on a tile with
+ * nothing yet if one is within a cell of the best, else the best wherever
+ * it is (the middle of a mirrored map is often already taken by the bag). */
+static int ts2_mi_between(float ax, float az, float al, float bx, float bz, float bl)
+{
+    int i, best = -1, free = -1;
+    float bd = 1e9f, fd = 1e9f;
+
+    for (i = 0; i < g_mi_ns; i++) {
+        float d = fabsf(sqrtf(ts2_mi_d2(i, ax, az, al)) - sqrtf(ts2_mi_d2(i, bx, bz, bl)));
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+        if (!g_mi_used[g_mi_st[i]] && d < fd) {
+            fd = d;
+            free = i;
+        }
+    }
+    return free >= 0 && fd <= bd + 1.0f ? free : best;
+}
+
+/* FAIR STARTS: the map's n gun pickups (Gun 1-5, items 10-14) placed for
+ * the starts, the items before starts_end (team starts, bases, starts for
+ * everyone; the first of them the furthest apart). The five guns ordered by
+ * what they are (ts2_rando_role: a pistol first, heavy last; one with no
+ * role counted as an automatic): the lightest two beside the starts, on the
+ * start's own tile where there is room, one a start in turn, as many as
+ * half the pickups; the heaviest, about one in four of the pickups,
+ * halfway between the two ends where the map has them (team starts or
+ * bases: neither team nearer), else as far from every start as can be; the
+ * rest the middle three in turn, each where pickups go. ends: the two
+ * ends, or NULL. */
+static void ts2_mi_fair_guns(const uint16_t *guns, int n, int starts_end, const float *ends)
+{
+    int order[5], role[5], i, j, k, placed = 0, near, heavy, starts[128], ns = 0;
+
+    for (k = 0; k < 5; k++) {
+        order[k] = k;
+        role[k] = ts2_rando_role((int32_t)guns[k]);
+        if (role[k] == 0)
+            role[k] = 2;
+    }
+    for (i = 1; i < 5; i++)
+        for (j = i; j > 0 && role[order[j - 1]] > role[order[j]]; j--) {
+            k = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = k;
+        }
+    for (i = 0; i < starts_end && i < g_mi_n && ns < 128; i++)
+        if (g_mi_type[i] <= 2)
+            starts[ns++] = i;
+    near = n / 2 < ns ? n / 2 : ns;
+    heavy = (n + 3) / 4;
+    for (i = 0; i < near && placed < n; i++) {
+        int at = ts2_mi_nearest(g_mi_px[starts[i]], g_mi_pz[starts[i]], g_mi_pl[starts[i]]);
+        if (at < 0)
+            break;
+        ts2_mi_take(at, 10 + order[i & 1]);
+        placed++;
+    }
+    for (i = 0; i < heavy && placed < n; i++) {
+        int at = ends ? ts2_mi_between(ends[0], ends[1], ends[2], ends[3], ends[4], ends[5])
+                      : ts2_mi_far_in(0, starts_end, 0);
+        if (at < 0)
+            break;
+        ts2_mi_take(at, 10 + order[4 - (i & 1)]);
+        placed++;
+    }
+    for (i = 0; placed < n; i++) {
+        int at = ts2_mi_pickup();
+        if (at < 0)
+            break;
+        ts2_mi_take(at, 10 + order[1 + i % 3]);
+        placed++;
+    }
+    fprintf(stderr, "[TS2] MapMaker randomizer: fair starts: %d guns, %d by the %d starts (the "
+            "lightest, slots %d and %d), %d %s (the heaviest, slots %d and %d)\n", placed, near, ns,
+            guns[order[0]], guns[order[1]], heavy, ends ? "halfway between the ends" : "far from them",
+            guns[order[4]], guns[order[3]]);
+}
+
+/* STORY MISSION: the MapMaker randomizer's map made a one-player mission,
+ * as the editor's Advanced mode makes one (the arcade lists Story for a
+ * MapMaker map whose modes have 0x80 and that has a logic chunk, 0x2E, for
+ * one player; it is level 100 in game mode 4). Built as the game's own
+ * story maps are (built-ins 005-007):
+ *   - enemies (chunk 2B, ten records): each one character, standing guard
+ *     or walking between two pads (ping-pong), facing one of eight ways,
+ *     from the map's character list (built-in 001's, set 1, none of the
+ *     characters the game treats as special) with one of the map's guns
+ *     an enemy can carry, appearing when the game starts (trigger 0). One
+ *     to a tile, spread out, the first the furthest from the start, none
+ *     on the start's tile or within three cells of it;
+ *   - story items (47, 49-58 in the map: Ankh to Duty Free, story kind
+ *     item - 49), each a Pickup trigger (Collected) by its tile and the
+ *     pad its spot stands by, as far from the start and each other as can
+ *     be;
+ *   - the exit: the tile furthest from the start (one with two walkable
+ *     pads if there is one), lit green and pulsing, where any of up to
+ *     MS_EXITS of its walkable pads is the exit: a Location trigger asks
+ *     for the player within 1.5 units of its pad in each of x, y and z
+ *     (0x2200C8, a cell 6), so one pad alone could be walked past. A
+ *     Location item (60, not built in play) marks it for the editor;
+ *   - objectives (actions of type 7, op 12): kill them all (a logic of all
+ *     the kills), recover the items (all the pickups), get to the exit (a
+ *     logic for each exit pad: the pad and every other objective's
+ *     triggers at once; kills and pickups stay true, so the exit is
+ *     reached last). The game ends the level when all are complete.
+ * Kept within the game's bounds: ten enemy types, a logic's ten triggers
+ * (kills + items + 1 <= 10), twelve objectives, 127 characters a text,
+ * every tile and pad index one the map has (the game does not check). */
+#define MS_ENEMIES 9
+#define MS_ITEMS 3
+#define MS_EXITS 6
+#define MS_TAG_EXIT 11                  /* tags above the enemies' ids, 1-10, as the editor gives them */
+#define MS_TAG_ITEM 12
+#define MS_TAG_OBJ 20
+static struct {
+    int on, kind;                       /* kind: 1 hunt, 2 fetch, 3 both */
+    int nenemy, nitem, nexit, exit_tile, patrols, start_tile;
+    struct { int tile, pad, tile2, pad2, mode, chr, gun, facing; } e[MS_ENEMIES];
+    struct { int item, kind, tile, pad; } it[MS_ITEMS];
+    int exit_pad[MS_EXITS];
+    int kill_obj, item_obj;             /* objectives asked for (kills, items) */
+    char obj[3][128];                   /* kill them, recover them, the exit ("" none) */
+    char brief[320];
+} g_ms;
+static const char *const k_ms_item_names[10] = { "Ankh", "Bag of Cash", "Secret Files", "Secret Plans",
+                                                 "Artefact", "Jewels", "Brain", "Remains", "Ransom",
+                                                 "Duty Free" };
+
+static float ts2_ms_d2(int ti, float x, float z, float l)
+{
+    const MgTile *tl = &g_ml.t[ti];
+    const MgDef *df = &g_mg_def[tl->type][tl->rot];
+    float dx = (float)tl->x + 0.5f * (float)df->w - x, dz = (float)tl->z + 0.5f * (float)df->d - z,
+          dl = 3.0f * ((float)tl->l - l);
+    return dx * dx + dz * dz + dl * dl;
+}
+
+/* A walkable pad of tile ti (not a doorway's nor one bots drop onto, if it
+ * can be), other than avoid; -1 none. */
+static int ts2_ms_pad(int ti, int avoid)
+{
+    static int cand[MG_PADS];
+    int t = g_ml.t[ti].type, np = g_mg_npad[t] < MG_PADS ? g_mg_npad[t] : MG_PADS, nc = 0, k, pass;
+
+    for (pass = 0; pass < 2 && !nc; pass++)
+        for (k = 0; k < np; k++)
+            if (g_mg_walk_ok[ti][k] && k != avoid && (pass || (!g_mg_pdoor[t][k] && !g_mg_pdrop[t][k])))
+                cand[nc++] = k;
+    return nc ? cand[ts2_mg_rand((uint32_t)nc)] : -1;
+}
+
+static int ts2_ms_walkable(int ti)
+{
+    int t = g_ml.t[ti].type, np = g_mg_npad[t] < MG_PADS ? g_mg_npad[t] : MG_PADS, k, n = 0;
+    for (k = 0; k < np; k++)
+        n += g_mg_walk_ok[ti][k] != 0;
+    return n;
+}
+
+/* The mission laid on the map's items (after the rest; one Start All among
+ * them), from the items' stream. guns: the map's five. */
+static void ts2_ms_place(const uint16_t *guns)
+{
+    static const int k_hunt[4] = { 5, 6, 8, 9 }, k_guard[4] = { 3, 4, 5, 6 };
+    float sx = 0.0f, sz = 0.0f, sl = 0.0f, best;
+    int i, k, j, st = -1, want_items = 0, want_enemies, size = g_mo.size < 0 ? 0 : g_mo.size > 3 ? 3 : g_mo.size;
+    int used[MG_TILES], slot[5], nslot = 0;
+    char what[96];
+
+    memset(&g_ms, 0, sizeof g_ms);
+    g_ms.exit_tile = g_ms.start_tile = -1;
+    if (!g_mo.story)
+        return;
+    if (!g_mg_walk_known) {
+        fprintf(stderr, "[TS2] MapMaker randomizer: no story mission: the walk check had no answer\n");
+        return;
+    }
+    for (i = 0; i < g_mi_n; i++)
+        if (g_mi_type[i] == 0) {
+            st = (int)g_mi_tile[i];
+            sx = g_mi_px[i]; sz = g_mi_pz[i]; sl = g_mi_pl[i];
+            break;
+        }
+    if (st < 0) {
+        fprintf(stderr, "[TS2] MapMaker randomizer: no story mission: no start\n");
+        return;
+    }
+    g_ms.start_tile = st;
+    g_ms.kind = g_mo.story == 1 ? 1 + (int)ts2_mg_rand(3) : g_mo.story - 1;
+    memset(used, 0, sizeof used);
+    used[st] = 1;
+
+    /* the exit */
+    for (best = -1.0f, i = 0; i < g_ml.n; i++) {
+        float d = ts2_ms_d2(i, sx, sz, sl) + (ts2_ms_walkable(i) >= 2 ? 1000.0f : 0.0f);
+        if (i != st && ts2_ms_walkable(i) >= 1 && d > best) {
+            best = d;
+            g_ms.exit_tile = i;
+        }
+    }
+    if (g_ms.exit_tile >= 0) {
+        int ti = g_ms.exit_tile, t = g_ml.t[ti].type, np = g_mg_npad[t] < MG_PADS ? g_mg_npad[t] : MG_PADS;
+        int all[MG_PADS], na = 0;
+        for (k = 0; k < np; k++)
+            if (g_mg_walk_ok[ti][k])
+                all[na++] = k;
+        for (k = 0; k < MS_EXITS && k < na; k++)
+            g_ms.exit_pad[g_ms.nexit++] = all[na <= MS_EXITS ? k : k * na / MS_EXITS];
+        used[ti] = 1;
+        for (i = 0; i < g_mi_ns; i++)
+            if (g_mi_st[i] == ti) {
+                ts2_mi_take(i, 60);     /* the Location item: the exit, for the editor */
+                g_mi_tag[g_mi_n - 1] = MS_TAG_EXIT;
+                break;
+            }
+    }
+
+    /* the story items, as far from the start and each other as can be */
+    if (g_ms.kind >= 2)
+        want_items = size == 0 ? 1 + (int)ts2_mg_rand(2) : g_ms.kind == 3 ? 1 + (int)ts2_mg_rand(2)
+                                                                           : 1 + (int)ts2_mg_rand(3);
+    for (k = 0; k < want_items; k++) {
+        int at = -1, pass, type, s, t, kind, dup;
+        for (pass = 0; pass < 2 && at < 0; pass++)
+            for (best = -1.0f, i = 0; i < g_mi_ns; i++) {
+                float d = ts2_mi_d2(i, sx, sz, sl);
+                if (g_mi_st[i] == g_ms.exit_tile || g_mi_st[i] == st || (pass == 0 && g_mi_used[g_mi_st[i]]))
+                    continue;
+                for (j = 0; j < g_ms.nitem; j++) {
+                    float e = ts2_mi_d2(i, g_mi_px[g_ms.it[j].item], g_mi_pz[g_ms.it[j].item],
+                                        g_mi_pl[g_ms.it[j].item]);
+                    if (e < d)
+                        d = e;
+                }
+                if (d > best) {
+                    best = d;
+                    at = i;
+                }
+            }
+        if (at < 0)
+            break;
+        do {
+            kind = (int)ts2_mg_rand(10);
+            for (dup = 0, j = 0; j < g_ms.nitem; j++)
+                dup |= g_ms.it[j].kind == kind;
+        } while (dup);
+        type = 49 + kind;
+        ts2_mi_take(at, type);
+        g_mi_tag[g_mi_n - 1] = (uint8_t)(MS_TAG_ITEM + g_ms.nitem);
+        t = g_ml.t[g_mi_tile[g_mi_n - 1]].type;
+        for (s = 0; s < g_mg_nspot[t] && (int)g_mg_spot[t][s] != (int)g_mi_spot[g_mi_n - 1]; s++)
+            ;
+        if (s >= g_mg_nspot[t] || g_mg_spot_pad[t][s] < 0) {
+            g_mi_n--;                   /* no pad to tell its pickup by: not this one */
+            continue;
+        }
+        g_ms.it[g_ms.nitem].item = g_mi_n - 1;
+        g_ms.it[g_ms.nitem].kind = kind;
+        g_ms.it[g_ms.nitem].tile = (int)g_mi_tile[g_mi_n - 1];
+        g_ms.it[g_ms.nitem].pad = g_mg_spot_pad[t][s];
+        g_ms.nitem++;
+    }
+
+    /* the enemies: one to a tile, each the furthest from the start and
+     * those before it, none within three cells of the start */
+    want_enemies = g_ms.kind == 2 ? k_guard[size] : k_hunt[size];
+    if (want_enemies > MS_ENEMIES - g_ms.nitem)
+        want_enemies = MS_ENEMIES - g_ms.nitem;
+    for (k = 0; k < 5; k++)
+        if (guns && ts2_rando_ai_slot((int32_t)guns[k]))
+            slot[nslot++] = k;
+    for (k = 0; k < want_enemies; k++) {
+        int at = -1, pad;
+        for (best = -1.0f, i = 0; i < g_ml.n; i++) {
+            float d = ts2_ms_d2(i, sx, sz, sl);
+            if (used[i] && i != g_ms.exit_tile)
+                continue;
+            if (i == g_ms.exit_tile) {
+                for (j = 0; j < g_ms.nenemy && g_ms.e[j].tile != i; j++)
+                    ;
+                if (j < g_ms.nenemy)
+                    continue;           /* one guard at the exit at most */
+            }
+            if (d < 9.0f || !ts2_ms_walkable(i))
+                continue;
+            for (j = 0; j < g_ms.nenemy; j++) {
+                const MgTile *o = &g_ml.t[g_ms.e[j].tile];
+                const MgDef *od = &g_mg_def[o->type][o->rot];
+                float c = ts2_ms_d2(i, (float)o->x + 0.5f * (float)od->w, (float)o->z + 0.5f * (float)od->d,
+                                    (float)o->l);
+                if (c < d)
+                    d = c;
+            }
+            d += 0.25f * ts2_mg_unit();     /* ties broken at random */
+            if (d > best) {
+                best = d;
+                at = i;
+            }
+        }
+        if (at < 0 || (pad = ts2_ms_pad(at, -1)) < 0)
+            break;
+        used[at] = 1;
+        g_ms.e[g_ms.nenemy].tile = at;
+        g_ms.e[g_ms.nenemy].pad = pad;
+        g_ms.e[g_ms.nenemy].tile2 = g_ms.e[g_ms.nenemy].pad2 = -1;
+        g_ms.e[g_ms.nenemy].mode = 0;
+        if (ts2_mg_rand(3) == 0) {
+            /* a patrol: to a pad of another tile on its floor, 1.5 to 4 cells away */
+            int cand[MG_TILES], nc = 0;
+            const MgTile *a = &g_ml.t[at];
+            const MgDef *ad = &g_mg_def[a->type][a->rot];
+            float ax = (float)a->x + 0.5f * (float)ad->w, az = (float)a->z + 0.5f * (float)ad->d;
+            for (i = 0; i < g_ml.n; i++) {
+                float d = ts2_ms_d2(i, ax, az, (float)a->l);
+                if (i != at && i != st && g_ml.t[i].l == a->l && d >= 2.25f && d <= 16.0f && ts2_ms_walkable(i))
+                    cand[nc++] = i;
+            }
+            if (nc) {
+                int t2 = cand[ts2_mg_rand((uint32_t)nc)], p2 = ts2_ms_pad(t2, -1);
+                if (p2 >= 0) {
+                    g_ms.e[g_ms.nenemy].tile2 = t2;
+                    g_ms.e[g_ms.nenemy].pad2 = p2;
+                    g_ms.e[g_ms.nenemy].mode = 1;
+                    g_ms.patrols++;
+                }
+            }
+        }
+        g_ms.e[g_ms.nenemy].chr = (int)ts2_mg_rand(10);
+        g_ms.e[g_ms.nenemy].gun = nslot ? slot[ts2_mg_rand((uint32_t)nslot)] : 0;
+        g_ms.e[g_ms.nenemy].facing = (int)ts2_mg_rand(8);
+        g_ms.nenemy++;
+    }
+
+    /* the objectives and the briefing */
+    g_ms.kill_obj = g_ms.kind != 2 && g_ms.nenemy > 0;
+    g_ms.item_obj = g_ms.kind >= 2 && g_ms.nitem > 0;
+    if (g_ms.kill_obj)
+        snprintf(g_ms.obj[0], sizeof g_ms.obj[0], "Eliminate all %d enemies", g_ms.nenemy);
+    if (g_ms.item_obj) {
+        int n = 0;
+        n += snprintf(g_ms.obj[1] + n, sizeof g_ms.obj[1] - (size_t)n, "Recover the %s",
+                      k_ms_item_names[g_ms.it[0].kind]);
+        for (k = 1; k < g_ms.nitem; k++)
+            n += snprintf(g_ms.obj[1] + n, sizeof g_ms.obj[1] - (size_t)n, "%s the %s",
+                          k == g_ms.nitem - 1 ? " and" : ",", k_ms_item_names[g_ms.it[k].kind]);
+    }
+    if (g_ms.nexit > 0)
+        snprintf(g_ms.obj[2], sizeof g_ms.obj[2], "Get to the exit, where the green light pulses");
+    if (!g_ms.kill_obj && !g_ms.item_obj && !g_ms.nexit) {
+        fprintf(stderr, "[TS2] MapMaker randomizer: no story mission: nowhere to put one\n");
+        return;
+    }
+    {
+        int n = snprintf(g_ms.brief, sizeof g_ms.brief, "A mission made by the VR randomizer.");
+        if (g_ms.kill_obj)
+            n += snprintf(g_ms.brief + n, sizeof g_ms.brief - (size_t)n, " Eliminate all %d enemies%s",
+                          g_ms.nenemy, g_ms.item_obj ? "," : ".");
+        if (g_ms.item_obj)
+            n += snprintf(g_ms.brief + n, sizeof g_ms.brief - (size_t)n, " %s%s.",
+                          g_ms.kill_obj ? "recover" : "Recover", g_ms.obj[1] + 7);
+        if (g_ms.nexit)
+            snprintf(g_ms.brief + n, sizeof g_ms.brief - (size_t)n, " %s the exit, where the green light "
+                     "pulses.", g_ms.kill_obj || g_ms.item_obj ? "Then get to" : "Get to");
+    }
+    g_ms.on = 1;
+    snprintf(what, sizeof what, "%s", g_ms.kind == 1 ? "hunt" : g_ms.kind == 2 ? "fetch" : "hunt and fetch");
+    fprintf(stderr, "[TS2] MapMaker randomizer: story mission (%s): %d enemies (%d walking), %d story "
+            "item%s, the exit on tile %d (%d pads); \"%s\"\n", what, g_ms.nenemy, g_ms.patrols, g_ms.nitem,
+            g_ms.nitem == 1 ? "" : "s", g_ms.exit_tile, g_ms.nexit, g_ms.brief);
+}
+
+static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max, const uint16_t *guns)
 {
     float ax = 0.0f, az = 0.0f, al = 0.0f, bx = 0.0f, bz = 0.0f, bl = 0.0f;
-    int ti, s, i, k, from, a[5], ends = g_mo.teams || g_mo.bases;
+    float sx = 0.0f, sz = 0.5f * (float)g_ml.seam;     /* MIRRORED: the seam's middle */
+    int ti, s, i, k, from, a[5], ends = g_mo.teams || g_mo.bases, nh = g_ml.nhalf, starts_end;
 
     g_mi_type = type;
     g_mi_tile = tile;
     g_mi_spot = spot;
     g_mi_max = max < 128 ? max : 128;
     g_mi_n = g_mi_ns = 0;
-    for (ti = 0; ti < g_ml.n; ti++) {
+    for (ti = 0; ti < (nh > 0 ? nh : g_ml.n); ti++) {
         const MgTile *tl = &g_ml.t[ti];
         const MgDef *df = &g_mg_def[tl->type][tl->rot];
         for (s = 0; s < g_mg_nspot[tl->type] && g_mi_ns < 1024; s++) {
@@ -8287,7 +9775,23 @@ static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
         }
     }
     memset(g_mi_used, 0, sizeof g_mi_used);
-    if (ends && g_mi_ns > 1) {
+    if (ends && g_mi_ns > 0 && nh > 0) {
+        /* MIRRORED: the red end the half's spot furthest from the seam's
+         * middle; the blue end is its twin */
+        int pa = 0;
+        float far = -1.0f;
+        for (i = 0; i < g_mi_ns; i++)
+            if (ts2_mi_d2(i, sx, sz, 0.0f) > far) {
+                far = ts2_mi_d2(i, sx, sz, 0.0f);
+                pa = i;
+            }
+        ax = g_mi_sx[pa]; az = g_mi_sz[pa]; al = g_mi_sl[pa];
+        if (g_mo.bases)
+            ts2_mi_take(ts2_mi_near(ax, az, al), 8);        /* Bag Base RED */
+        if (g_mo.teams)
+            for (k = 0; k < 4; k++)
+                ts2_mi_take(ts2_mi_near(ax, az, al), 1);    /* Start Team RED */
+    } else if (ends && g_mi_ns > 1) {
         /* the two ends: the spot furthest from one at random, then the one
          * furthest from that */
         int r = (int)ts2_mg_rand((uint32_t)g_mi_ns), pa = r, pb;
@@ -8315,13 +9819,17 @@ static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
             }
     }
     from = g_mi_n;
-    for (k = ts2_mg_starts_n(); k > 0; k--)
+    for (k = nh > 0 ? ts2_mg_starts_n() / 2 : ts2_mg_starts_n(); k > 0; k--)
         ts2_mi_take(ts2_mi_far(from, 0), 0);                 /* Start All */
+    starts_end = g_mi_n;
     if (g_mo.bag && g_mi_ns > 0) {
         /* the Bag Tag bag: in the middle, between the two ends if there are
-         * any, else of all the spots */
+         * any, else of all the spots (MIRRORED: by the seam's middle, the
+         * one item with no twin) */
         float mx = 0.0f, mz = 0.0f, ml = 0.0f;
-        if (ends) {
+        if (nh > 0) {
+            mx = sx; mz = sz;
+        } else if (ends) {
             mx = 0.5f * (ax + bx); mz = 0.5f * (az + bz); ml = 0.5f * (al + bl);
         } else {
             for (i = 0; i < g_mi_ns; i++) {
@@ -8332,23 +9840,26 @@ static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
         ts2_mi_take(ts2_mi_near(mx, mz, ml), 24);
     }
     for (k = 0; k < g_mo.teleports && k < 5; k++) {
-        /* a pair: one end on a tile at random, the other the furthest from it */
+        /* a pair: one end on a tile at random, the other the furthest from it
+         * (MIRRORED: the other end is the first's twin) */
         int one = ts2_mi_pickup();
         if (one < 0)
             break;
         ts2_mi_take(one, 3 + k);
-        ts2_mi_take(ts2_mi_far(g_mi_n - 1, 0), 3 + k);
+        if (nh <= 0)
+            ts2_mi_take(ts2_mi_far(g_mi_n - 1, 0), 3 + k);
     }
     if (g_mo.zones) {
         int z0 = g_mi_n;
-        for (k = 0; k < 4; k++)
+        for (k = 0; k < (nh > 0 ? 2 : 4); k++)
             ts2_mi_take(ts2_mi_far(k ? z0 : g_mi_n, 1), 59);
     }
     a[0] = g_mo.guns; a[1] = g_mo.ammo; a[2] = g_mo.health; a[3] = g_mo.armour; a[4] = g_mo.powerups;
     {
         /* the pickups: Gun 1-5 and Ammo 1-5 each once, then again from the
          * first; health and armour the small ones first; two power-ups of
-         * the four at random (Fewer), all four, or all four twice */
+         * the four at random (Fewer), all four, or all four twice
+         * (MIRRORED: half of each, rounded up, as the twins are the rest) */
         static const int8_t k_first[5] = { 10, 15, 26, 28, 30 };
         int pw[4] = { 30, 31, 32, 33 };
         for (k = 3; k > 0; k--) {
@@ -8358,6 +9869,19 @@ static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
         }
         for (k = 0; k < 5; k++) {
             int n = k_mg_amount_n[k][a[k]], kinds = k_mg_amount_kinds[k][a[k]];
+            if (nh > 0)
+                n = (n + 1) / 2;
+            if (k == 0 && g_mo.fair && guns && n > 0) {
+                float e[6];
+                e[0] = ax; e[1] = az; e[2] = al;
+                if (nh > 0) {
+                    e[3] = -ax; e[4] = (float)g_ml.seam - az; e[5] = al;   /* the blue end: the red's twin */
+                } else {
+                    e[3] = bx; e[4] = bz; e[5] = bl;
+                }
+                ts2_mi_fair_guns(guns, n, starts_end, ends ? e : NULL);
+                continue;
+            }
             for (i = 0; i < n; i++) {
                 int t = k == 4 ? pw[i % kinds] : k >= 2 ? k_first[k] + (n > 1 && i >= (n + 1) / 2)
                       : k_first[k] + i % 5;
@@ -8368,7 +9892,190 @@ static int ts2_mg_items(int16_t *type, uint32_t *tile, uint32_t *spot, int max)
             }
         }
     }
+    if (nh > 0) {
+        /* MIRRORED: each item's twin, on its tile's twin (the tiles' twins
+         * are after them in the same order) at the same spot of the same
+         * type; red's twin blue; the bag has none */
+        int n = g_mi_n;
+        for (i = 0; i < n && g_mi_n < g_mi_max; i++) {
+            int t = g_mi_type[i];
+            if (t == 24)
+                continue;
+            g_mi_type[g_mi_n] = (int16_t)(t == 1 ? 2 : t == 8 ? 9 : t);
+            g_mi_tile[g_mi_n] = g_mi_tile[i] + (uint32_t)nh;
+            g_mi_spot[g_mi_n] = g_mi_spot[i];
+            g_mi_px[g_mi_n] = -g_mi_px[i];
+            g_mi_pz[g_mi_n] = (float)g_ml.seam - g_mi_pz[i];
+            g_mi_tag[g_mi_n] = 0;
+            g_mi_pl[g_mi_n++] = g_mi_pl[i];
+        }
+    }
+    ts2_ms_place(guns);                 /* STORY MISSION (none on a mirrored map) */
     return g_mi_n;
+}
+
+/* STORY MISSION's chunks, as the editor writes them (sub_00116700): an
+ * enemy type (2B) from the reference map's record k (built-in 001's: all
+ * Unused), then the triggers (2C), actions (2D) and logic (2E), each record
+ * a chunk of its own. Each returns the new length, or 0 past cap. */
+static void ts2_ms_16(uint8_t *b, int v)
+{
+    b[0] = (uint8_t)v;
+    b[1] = (uint8_t)((unsigned)v >> 8);
+}
+
+static uint32_t ts2_ms_chunk(uint8_t *buf, uint32_t len, uint32_t cap, uint32_t tag, const uint8_t *d,
+                             uint32_t sz)
+{
+    if (!len || len + 8 + sz > cap)
+        return 0;
+    ts2_mg_put32(buf + len, tag);
+    ts2_mg_put32(buf + len + 4, sz);
+    memcpy(buf + len + 8, d, sz);
+    return len + 8 + sz;
+}
+
+static uint32_t ts2_ms_put_2b(uint8_t *buf, uint32_t len, uint32_t cap, int k, const uint8_t *ref)
+{
+    uint8_t d[0x80];
+    uint32_t sz = ts2_mg_le32(ref + 4);
+
+    if (sz > sizeof d)
+        return ts2_ms_chunk(buf, len, cap, ts2_mg_le32(ref), ref + 8, sz);
+    memcpy(d, ref + 8, sz);
+    if (k < g_ms.nenemy && sz >= 0x5C) {
+        int n = g_ms.e[k].mode == 1 ? 2 : 1;
+        memset(d, 0, 0x20);
+        snprintf((char *)d, 0x20, "Enemy %d", k + 1);
+        d[0x20] = (uint8_t)g_ms.e[k].mode;          /* 0 standing guard, 1 walking */
+        d[0x21] = 0;
+        ts2_ms_16(d + 0x22, 1);                     /* one trigger starts it: */
+        memset(d + 0x24, 0, 10);                    /* trigger 0, the game started */
+        memset(d + 0x2E, 0, 10);
+        ts2_ms_16(d + 0x38, k + 1);                 /* its id */
+        ts2_ms_16(d + 0x3A, g_ms.e[k].chr);         /* in the map's character list */
+        ts2_ms_16(d + 0x3C, g_ms.e[k].gun);         /* of the map's five guns */
+        ts2_ms_16(d + 0x3E, n);
+        ts2_mg_put32(d + 0x40, 1);                  /* ping-pong */
+        ts2_mg_put32(d + 0x44, (uint32_t)g_ms.e[k].facing);
+        ts2_mg_put32(d + 0x48, 1);
+        ts2_mg_put32(d + 0x4C, 1);
+        ts2_mg_put32(d + 0x50, 0);
+        ts2_ms_16(d + 0x54, g_ms.e[k].pad);
+        ts2_ms_16(d + 0x56, g_ms.e[k].tile);
+        if (n == 2) {
+            ts2_ms_16(d + 0x58, g_ms.e[k].pad2);
+            ts2_ms_16(d + 0x5A, g_ms.e[k].tile2);
+        }
+    }
+    return ts2_ms_chunk(buf, len, cap, ts2_mg_le32(ref), d, sz);
+}
+
+static uint32_t ts2_ms_trigger(uint8_t *buf, uint32_t len, uint32_t cap, const char *name, int type, int own,
+                               int tag, int event, int tile, int kind, int pad)
+{
+    uint8_t d[0x30];
+
+    memset(d, 0, sizeof d);
+    snprintf((char *)d, 0x20, "%s", name);
+    ts2_ms_16(d + 0x20, type);
+    ts2_ms_16(d + 0x22, own);
+    ts2_ms_16(d + 0x24, tag);
+    ts2_ms_16(d + 0x26, event);
+    ts2_ms_16(d + 0x28, tile);
+    ts2_ms_16(d + 0x2A, kind);
+    ts2_ms_16(d + 0x2C, pad);
+    return ts2_ms_chunk(buf, len, cap, 0x0132462Cu, d, sizeof d);
+}
+
+static uint32_t ts2_ms_put_logic(uint8_t *buf, uint32_t len, uint32_t cap)
+{
+    int k, j, own = 1, kill0, item0, exit0, nact = 0, act[3], nlog = 0;
+    char name[32];
+    uint8_t d[0xC0];
+
+    /* the triggers: 0 the game started (as every map has), the kills, the
+     * pickups, the exit's pads */
+    len = ts2_ms_trigger(buf, len, cap, "", 6, 0, -1, 13, -1, -1, -1);
+    kill0 = own;
+    for (k = 0; k < g_ms.nenemy; k++) {
+        snprintf(name, sizeof name, "Enemy %d killed", k + 1);
+        len = ts2_ms_trigger(buf, len, cap, name, 3, own++, k + 1, 4, 8, 0, 0);
+    }
+    item0 = own;
+    for (k = 0; k < g_ms.nitem; k++)
+        len = ts2_ms_trigger(buf, len, cap, k_ms_item_names[g_ms.it[k].kind], 1, own++, MS_TAG_ITEM + k, 2,
+                             g_ms.it[k].tile, g_ms.it[k].kind, g_ms.it[k].pad);
+    exit0 = own;
+    for (k = 0; k < g_ms.nexit; k++) {
+        snprintf(name, sizeof name, "Exit %d", k + 1);
+        len = ts2_ms_trigger(buf, len, cap, name, 4, own++, MS_TAG_EXIT, 5, g_ms.exit_tile, -1,
+                             g_ms.exit_pad[k]);
+    }
+    /* the objectives */
+    for (k = 0; k < 3; k++) {
+        uint32_t n = (uint32_t)strlen(g_ms.obj[k]), sz = (0x2A + n + 1 + 15) & ~15u;
+        act[k] = -1;
+        if (!n || (k == 0 && !g_ms.kill_obj) || (k == 1 && !g_ms.item_obj))
+            continue;
+        memset(d, 0, sizeof d);
+        snprintf((char *)d, 0x20, "Objective %c", 'A' + nact);
+        ts2_ms_16(d + 0x20, 7);
+        ts2_ms_16(d + 0x22, MS_TAG_OBJ + k);
+        ts2_ms_16(d + 0x24, nact);
+        ts2_ms_16(d + 0x26, 12);
+        ts2_ms_16(d + 0x28, 0);
+        memcpy(d + 0x2A, g_ms.obj[k], n);
+        len = ts2_ms_chunk(buf, len, cap, 0x0132462Du, d, sz);
+        act[k] = nact++;
+    }
+    /* the logic: all the kills; all the pickups; for each exit pad, it and
+     * the other objectives' triggers together */
+    for (k = 0; k < 2 + g_ms.nexit; k++) {
+        int trig[10], nt = 0, a;
+        const char *nm;
+        char nmb[32];
+        if (k == 0) {
+            if (act[0] < 0)
+                continue;
+            for (j = 0; j < g_ms.nenemy; j++)
+                trig[nt++] = kill0 + j;
+            a = act[0];
+            nm = "Kill all";
+        } else if (k == 1) {
+            if (act[1] < 0)
+                continue;
+            for (j = 0; j < g_ms.nitem; j++)
+                trig[nt++] = item0 + j;
+            a = act[1];
+            nm = "Recover";
+        } else {
+            if (act[2] < 0)
+                continue;
+            for (j = 0; act[0] >= 0 && j < g_ms.nenemy; j++)
+                trig[nt++] = kill0 + j;
+            for (j = 0; act[1] >= 0 && j < g_ms.nitem; j++)
+                trig[nt++] = item0 + j;
+            trig[nt++] = exit0 + (k - 2);
+            a = act[2];
+            snprintf(nmb, sizeof nmb, "Exit %d", k - 1);
+            nm = nmb;
+        }
+        if (nt > 10)
+            return 0;
+        memset(d, 0, sizeof d);
+        ts2_ms_16(d, nlog);
+        ts2_ms_16(d + 2, nt);
+        for (j = 0; j < nt; j++)
+            ts2_ms_16(d + 4 + 2 * j, trig[j]);  /* all at once (flags 0) */
+        ts2_ms_16(d + 0x18, 1);
+        ts2_ms_16(d + 0x1A, a);
+        d[0x38] = 1;                            /* the objective completed */
+        memcpy(d + 0x42, nm, strlen(nm));
+        len = ts2_ms_chunk(buf, len, cap, 0x0132462Eu, d, (0x42 + (uint32_t)strlen(nm) + 1 + 15) & ~15u);
+        nlog++;
+    }
+    return len;
 }
 
 /* A map's chunks (from the version to the end chunk, len bytes; buf has
@@ -9040,8 +10747,6 @@ static void ts2_mg_name(uint32_t seed, char *out, size_t n)
 enum { MJ_IDLE, MJ_READ, MJ_LAYOUT, MJ_CHECK, MJ_DRESS, MJ_SAVE, MJ_DONE, MJ_FAIL };
 static struct {
     int stage, shown, attempt, n, nitems, set, style, floors, target;
-    int best_traps;                     /* the layout with the fewest places with no way back, */
-    uint32_t layout_rng, best_rng;      /* its stream (laid out from), and the last layout's */
     double since;
     uint32_t seed;
     MgPak l100, l102;
@@ -9148,6 +10853,8 @@ static int ts2_mj_save(void)
             modes |= 0x02u;
         if (zones)
             modes |= 0x40u;
+        if (g_ms.on)
+            modes |= 0x80u;             /* STORY MISSION: Story in the arcade's list */
         ts2_mg_put32(s, modes);
         g_mj.modes = modes;
         ts2_mg_put32(s + 4, (uint32_t)n);
@@ -9166,6 +10873,13 @@ static int ts2_mj_save(void)
         memset(s + 0x62, 0, 256);
         memcpy(s + 0x62, desc, strlen(desc));
         s[0x362] = 0;
+        if (g_ms.on) {
+            /* the editor's Advanced mode, which a story map is made in, and
+             * the mission's briefing */
+            s[0x362] = 1;
+            memset(s + 0x162, 0, 512);
+            memcpy(s + 0x162, g_ms.brief, strlen(g_ms.brief));
+        }
     }
     len += 8 + 0x364;
     {
@@ -9206,23 +10920,41 @@ static int ts2_mj_save(void)
                 buf[len + 2] = (uint8_t)g_mj.item_spot[j];
                 buf[len + 3] = (uint8_t)(g_mj.item_spot[j] >> 8);
                 ts2_mg_put32(buf + len + 4, 4);
-                ts2_mg_put32(buf + len + 8, 0);
+                ts2_mg_put32(buf + len + 8, g_mi_tag[j]);   /* its link tag (STORY MISSION's) */
                 len += 12;
             }
         }
         ts2_mg_put32(buf + start + 4, len - start - 8);
     }
-    for (o = 8; o + 8 <= ref_n; ) {
-        uint32_t tag = ts2_mg_le32(ref + o), sz = ts2_mg_le32(ref + o + 4);
-        if ((tag & 0xFF) == 0x29 || o + 8 + sz > ref_n)
-            break;
-        if ((tag & 0xFF) == 0x2B || (tag & 0xFF) == 0x2C || (tag & 0xFF) == 0x2F) {
-            if (len + 8 + sz + 8 + 24 > sizeof buf)
-                return 0;
-            memcpy(buf + len, ref + o, 8 + sz);
-            len += 8 + sz;
+    {
+        /* The reference's enemy types, its trigger 0 and 2F; STORY MISSION's
+         * enemies, triggers, actions and logic in their places */
+        int nb = 0, logic = 0;
+        for (o = 8; o + 8 <= ref_n; ) {
+            uint32_t tag = ts2_mg_le32(ref + o), sz = ts2_mg_le32(ref + o + 4);
+            if ((tag & 0xFF) == 0x29 || o + 8 + sz > ref_n)
+                break;
+            if (g_ms.on && (tag & 0xFF) == 0x2B) {
+                if (!(len = ts2_ms_put_2b(buf, len, sizeof buf - 300, nb++, ref + o)))
+                    return 0;
+            } else if (g_ms.on && ((tag & 0xFF) == 0x2C || ((tag & 0xFF) == 0x2F && !logic))) {
+                if (!logic && !(len = ts2_ms_put_logic(buf, len, sizeof buf - 300)))
+                    return 0;
+                logic = 1;
+                if ((tag & 0xFF) == 0x2F) {
+                    memcpy(buf + len, ref + o, 8 + sz);
+                    len += 8 + sz;
+                }
+            } else if ((tag & 0xFF) == 0x2B || (tag & 0xFF) == 0x2C || (tag & 0xFF) == 0x2F) {
+                if (len + 8 + sz + 8 + 24 > sizeof buf)
+                    return 0;
+                memcpy(buf + len, ref + o, 8 + sz);
+                len += 8 + sz;
+            }
+            o += 8 + sz;
         }
-        o += 8 + sz;
+        if (g_ms.on && !logic)
+            return 0;
     }
     ts2_mg_put32(buf + len, 0x01324629u);
     ts2_mg_put32(buf + len + 4, len);
@@ -9414,8 +11146,6 @@ static void ts2_mj_step(void)
         }
         return;
     case MJ_LAYOUT:
-        g_mj.layout_rng = g_mg_rng;
-        g_mj.best_traps = -1;
         g_mj.n = ts2_mg_layout(g_mj.style, g_mj.floors, g_mj.target);
         if (g_mj.n < 2) {
             ts2_mj_fail("no layout");
@@ -9428,49 +11158,81 @@ static void ts2_mj_step(void)
         }
         return;
     case MJ_CHECK:
-        /* Laid out again (another stream) if anywhere one could get to has
-         * no way back: the rules allow none. The stricter check (the bots'
-         * own graph) sends about one map in six round again, so a few
-         * layouts are tried a step, up to MG_TRIES; past that, the one with
-         * the fewest is laid out again and kept (its items still only where
-         * one can walk to and back). */
-        traps = ts2_mg_walk_check();
-        for (i = 0; traps != 0 && i < 3 && g_mj.attempt < MG_TRIES - 1; i++) {
-            if (traps > 0 && (g_mj.best_traps < 0 || traps < g_mj.best_traps)) {
-                g_mj.best_traps = traps;
-                g_mj.best_rng = g_mj.layout_rng;
-            }
-            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: %d places with no way back; "
-                    "made again\n", g_mj.seed, traps);
+        /* Every place with no way back joined to the map (ts2_mg_join_pits),
+         * and the map laid out again (another stream) only if that cannot
+         * be done: the rules allow none. Laying out again was the only
+         * remedy once, and it made the tiles that have such places turn up
+         * far less often than the rest. Offline, over 13,500 maps of every
+         * style, floor count and tile set, the joins mend about 93 layouts
+         * in a hundred that have such a place (about one layout in seven,
+         * sealed bridge halls counted), every tile type is kept at 92 to 106
+         * in a hundred of the times it is laid, and no map takes more than
+         * 2 layouts; a few are tried a step, up to MG_TRIES. A map
+         * with a place with no way back is never kept: it used to be, the
+         * one with the fewest after the tries, and that is a way a pit with
+         * no way out could reach a saved map. Past MG_TRIES the press
+         * fails, which the odds put out of reach unless the options leave
+         * no other layout. The joins add tiles and may take some away, so
+         * the count is the map's own from here on (the save writes it). */
+        traps = ts2_mg_join_pits();
+        if (traps == 0 && g_mo.mirror)
+            traps = ts2_mg_mirror_check();  /* MIRRORED: the half joined, then made whole */
+        for (i = 0; traps != 0 && i < 4 && g_mj.attempt < MG_TRIES - 1; i++) {
+            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: %d places with no way back that could "
+                    "not be joined; made again\n", g_mj.seed, traps);
             g_mg_rng = ts2_rando_hash(g_mj.seed, 0x51E7u + (uint32_t)g_mj.attempt++);
-            g_mj.layout_rng = g_mg_rng;
             g_mj.n = ts2_mg_layout(g_mj.style, g_mj.floors, g_mj.target);
-            traps = g_mj.n < 2 ? 1 : ts2_mg_walk_check();
+            traps = g_mj.n < 2 ? 1 : ts2_mg_join_pits();
+            if (traps == 0 && g_mo.mirror)
+                traps = ts2_mg_mirror_check();
         }
+        if (g_mj.n >= 2)
+            g_mj.n = g_ml.n;
         if (traps != 0 && g_mj.attempt < MG_TRIES - 1) {
             ts2_mj_to(MJ_CHECK, 0.25f + 0.25f * (float)g_mj.attempt / (float)MG_TRIES, "Laying out again");
             g_mj.since -= 0.25;         /* the next few soon */
             return;
         }
-        if (traps != 0 && g_mj.best_traps > 0 && (traps < 0 || g_mj.best_traps < traps)) {
-            g_mg_rng = g_mj.best_rng;
-            g_mj.n = ts2_mg_layout(g_mj.style, g_mj.floors, g_mj.target);
-            traps = g_mj.n < 2 ? -1 : ts2_mg_walk_check();
-        }
         if (g_mj.n < 2) {
             ts2_mj_fail("no layout");
             return;
         }
-        if (traps != 0)
-            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: no map without places with no "
-                    "way back in %d tries; kept the one with the fewest (%d)\n", g_mj.seed, MG_TRIES, traps);
+        if (traps != 0) {
+            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: every one of %d layouts had places "
+                    "with no way back (the last %d)\n", g_mj.seed, MG_TRIES, traps);
+            ts2_mj_fail("no layout with a way back from everywhere");
+            return;
+        }
+        {
+            /* The layout as laid out (type x z floor turn a tile), so a map
+             * someone finds wrong can be made again from its log alone. */
+            char line[MG_TILES * 20 + 1];
+            int len = 0;
+            for (i = 0; i < g_mj.n && len < (int)sizeof line - 20; i++)
+                len += snprintf(line + len, sizeof line - (size_t)len, "%s%d %d %d %d %d", i ? "; " : "",
+                                g_ml.t[i].type, g_ml.t[i].x, g_ml.t[i].z, g_ml.t[i].l, g_ml.t[i].rot);
+            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: layout %d of %d (%s, %d floors, %d tiles "
+                    "wanted, %d kept back): %s\n", g_mj.seed, g_mj.attempt + 1, MG_TRIES,
+                    k_mg_style_words[g_mj.style], g_mj.floors, g_mj.target, (int)g_ml.reserve, line);
+        }
         ts2_mj_to(MJ_DRESS, 0.7f, "Items, lights, name");
         return;
     case MJ_DRESS:
         ts2_mg_lights(g_mj.set);
+        for (i = 0; i < g_ml.nhalf && g_ml.nhalf + i < g_ml.n; i++) {
+            /* MIRRORED: each twin lit as its tile, so neither half is darker */
+            g_mg_light[g_ml.nhalf + i] = g_mg_light[i];
+            g_mg_fx[g_ml.nhalf + i] = g_mg_fx[i];
+            g_mg_phase[g_ml.nhalf + i] = g_mg_phase[i];
+        }
         ts2_mg_guns(g_mj.guns);
         g_mg_rng = ts2_rando_hash(g_mj.seed, 0x17E3u);   /* the items: their own stream */
-        g_mj.nitems = ts2_mg_items(g_mj.item_type, g_mj.item_tile, g_mj.item_spot, 128);
+        g_mj.nitems = ts2_mg_items(g_mj.item_type, g_mj.item_tile, g_mj.item_spot, 128, g_mj.guns);
+        if (g_ms.on && g_ms.exit_tile >= 0 && g_ms.exit_tile < g_ml.n) {
+            g_mg_light[g_ms.exit_tile] = 0x30FE50u << 8 | 0xFFu;   /* STORY MISSION's exit: green, */
+            g_mg_fx[g_ms.exit_tile] = 3 * 4 + 1;                    /* pulsing, medium */
+            g_mg_phase[g_ms.exit_tile] = 0;
+        }
         g_mj.music = 0;                 /* the track the built-in arenas have */
         if (g_mo.music && k_ts2_mapgen.music)
             g_mj.music = TS2_MG8(k_ts2_mapgen.music + 1 + ts2_mg_rand(48));     /* one of the others */
@@ -9491,8 +11253,12 @@ static void ts2_mj_step(void)
             for (i = 0; i < MG_LEVELS; i++)
                 used += per[i] > 0;
             snprintf(g_mg_last, sizeof g_mg_last, "%s", g_mj.name);
-            snprintf(g_mg_made, sizeof g_mg_made, "%d tiles, %d floor%s", g_mj.n, used,
-                     used == 1 ? "" : "s");
+            if (g_ms.on)                /* STORY MISSION: which kind, in the room there is */
+                snprintf(g_mg_made, sizeof g_mg_made, "%d tiles, %s", g_mj.n,
+                         g_ms.kind == 1 ? "hunt mission" : g_ms.kind == 2 ? "fetch mission" : "hunt & fetch");
+            else
+                snprintf(g_mg_made, sizeof g_mg_made, "%d tiles, %d floor%s", g_mj.n, used,
+                         used == 1 ? "" : "s");
         }
         if (g_mg_batch_n > 1)
             snprintf(g_mg_said, sizeof g_mg_said, "done %d of %d", g_mg_batch_at, g_mg_batch_n);
@@ -12659,27 +14425,336 @@ static void ts2_vr_view_model(void (*view_model)(void))
     g_ts2_vr_vm_player = 0;
 }
 
-/* The flash at a hand's muzzle (sub_000AF440 in USA, (hand, gun), called by
- * view_model for hand 0 then hand 1 after the guns are drawn): a sprite the
- * game projects itself, depth tested, sized for the camera. Tagged with its
- * hand, and the engine's 2D batch drawn before and after it, so the
- * renderer moves it with that hand's gun (XBOX_VR_TAG_GUN_*, a gun-tagged
- * sprite). Left untagged it was drawn where the game's own gun is: the
- * Tommy gun's flash sat between the hands, in the middle of the view. */
+/* The game's own gun's muzzle in hand h (0: the second gun of a pair), in
+ * the view's space (x right, y up, z back), or 0: learned at the weapon's
+ * shots (ts2_vr_shot), mirrored across for the second gun as the game
+ * places it; else estimated, where the game puts the model, a barrel's
+ * length ahead by the kind of gun and a little up. The game itself fills a
+ * gun's muzzle (its hand record's +0x00, and the shot object's +0x58) only
+ * when it fires: both were zero for a pair of Lugers held unfired (PC, an
+ * arcade match). From the model's grip alone the laser sight ran along the
+ * stock over the gun (seen in the headset). */
+static int ts2_vr_muzzle_view(uint32_t player, int h, float p[3])
+{
+    if (ts2_muzzle_of(ts2_vr_hand_weapon(player, h), p)) {
+        if (h == 0)
+            p[0] = -p[0];
+        return 1;
+    }
+    if (ts2_vr_vm_point(player, h, p)) {
+        uint32_t arms = ts2_vr_arms(player);
+        int kind = arms ? ts2_vr_kind(ts2_vr_slot_name(TS2_MEM32(arms + TS2A_SLOT_HELD)))
+                        : XBOX_VR_WHEEL_RIFLES;
+        float len = kind == XBOX_VR_WHEEL_PISTOLS ? 0.28f : kind == XBOX_VR_WHEEL_HEAVY ? 0.85f : 0.70f;
+        p[1] += 0.04f;
+        p[2] -= len;
+        return 1;
+    }
+    return 0;
+}
+
+/* A point in the game's view (x right, y up, z back: the eye at
+ * player+TS2P_EYE, forward +TS2P_FORWARD, up +0x124) in the world: the
+ * inverse of ts2_vr_to_hand's first step. */
+static void ts2_vr_view_to_world(uint32_t player, const float v[3], float out[3])
+{
+    float e[3], fw[3], up[3], rt[3];
+    int k;
+
+    for (k = 0; k < 3; k++) {
+        e[k] = TS2_MEMF(player + TS2P_EYE + 4u * (uint32_t)k);
+        fw[k] = TS2_MEMF(player + TS2P_FORWARD + 4u * (uint32_t)k);
+        up[k] = TS2_MEMF(player + 0x124 + 4u * (uint32_t)k);
+    }
+    rt[0] = fw[1] * up[2] - fw[2] * up[1];
+    rt[1] = fw[2] * up[0] - fw[0] * up[2];
+    rt[2] = fw[0] * up[1] - fw[1] * up[0];
+    for (k = 0; k < 3; k++)
+        out[k] = e[k] + v[0] * rt[k] + v[1] * up[k] - v[2] * fw[k];
+}
+
+/* The Lasergun's glow at a hand's muzzle (sub_000AF440 in USA, (hand, gun),
+ * called by view_model for hand 0 then hand 1 after the guns are drawn;
+ * only weapon 15 draws one, while the gun's +0xC8 and +0xCC are above
+ * zero): a sprite the game projects itself, depth tested, sized for the
+ * camera. Tagged with its hand, and the engine's 2D batch drawn before and
+ * after it, so the renderer moves it with that hand's gun (XBOX_VR_TAG_GUN_*,
+ * a gun-tagged sprite). Left untagged it was drawn where the game's own gun
+ * is, between the hands, in the middle of the view.
+ *
+ * The game puts it at the hand record's first three floats (the gun's,
+ * without a hand object: hand+0x44), the muzzle fire last wrote as a shot
+ * left: a point in the world, which need not be where the game's gun is
+ * now. The renderer moves a gun-tagged sprite from where the game's gun is
+ * to the hand, so a point anywhere else is carried off with it: in the
+ * headset the glow hung off to the side of the gun, and swung the other way
+ * as the gun turned. For its draw alone the point is the muzzle as the
+ * game's gun has it now (ts2_vr_muzzle_view, where the laser sight leaves
+ * the barrel), and put back after; the log says how far off the game's own
+ * point was.
+ *
+ * The tag alone did not take it to the gun: the renderer takes a tagged
+ * sprite for the gun's only when it is depth tested at the world's depths,
+ * and this one is not always, so it was left on the HUD's plane, following
+ * the head at the place on the screen where the game's own muzzle is. Its
+ * draw also says it belongs at the muzzle (xbox_vr_set_gun_sprites_at_muzzle),
+ * and the renderer puts its middle at the muzzle of the gun in the hand
+ * whatever depth it was drawn at. */
 static void ts2_vr_flash(void (*flash)(void), void (*batch_flush)(void))
 {
-    uint32_t player = g_ts2_vr_vm_player, hand = TS2_MEM32(g_esp + 4);
-    int tag = xbox_vr_draw_tag();
+    uint32_t player = g_ts2_vr_vm_player, hand = TS2_MEM32(g_esp + 4), gun = TS2_MEM32(g_esp + 8), at;
+    int tag = xbox_vr_draw_tag(), h, k, moved = 0;
+    float keep[3], v[3], p[3];
 
     if (!player || !xbox_vr_active()) {
         flash();
         return;
     }
+    h = hand == player + TS2P_HAND0 ? 0 : 1;
+    at = hand && ts2_vr_ok(hand, TS2H_OBJECT + 4) && TS2_MEM32(hand + TS2H_OBJECT) ? hand : gun;
+    if (ts2_vr_ok(at, 12) && ts2_vr_muzzle_view(player, h, v)) {
+        static unsigned long said;
+        float d2 = 0.0f;
+
+        ts2_vr_view_to_world(player, v, p);
+        for (k = 0; k < 3; k++) {
+            keep[k] = TS2_MEMF(at + 4u * (uint32_t)k);
+            d2 += (keep[k] - p[k]) * (keep[k] - p[k]);
+            TS2_MEMF(at + 4u * (uint32_t)k) = p[k];
+        }
+        moved = 1;
+        /* How far off the game's own point was (the first 6 with a gun
+         * whose glow this is, then one in 600). */
+        if (ts2_vr_ok(gun, 0x40) && TS2_MEM32(gun + TS2G_WEAPON) == 15u && (said++ < 6 || said % 600 == 0))
+            fprintf(stderr, "[TS2-VR] the Lasergun's glow (hand %d) drawn at its muzzle, view %.3f %.3f "
+                    "%.3f: the game's point was %.2f m from it (%lu)\n", h, (double)v[0], (double)v[1],
+                    (double)v[2], sqrtf(d2), said);
+    }
     ts2_ui_flush(batch_flush);
-    xbox_vr_set_draw_tag(hand == player + TS2P_HAND0 ? XBOX_VR_TAG_GUN_LEFT : XBOX_VR_TAG_GUN_RIGHT);
+    xbox_vr_set_draw_tag(h == 0 ? XBOX_VR_TAG_GUN_LEFT : XBOX_VR_TAG_GUN_RIGHT);
+    xbox_vr_set_gun_sprites_at_muzzle(1);
     flash();
     ts2_ui_flush(batch_flush);
+    xbox_vr_set_gun_sprites_at_muzzle(0);
     xbox_vr_set_draw_tag(tag);
+    if (moved)
+        for (k = 0; k < 3; k++)
+            TS2_MEMF(at + 4u * (uint32_t)k) = keep[k];
+}
+
+/* ── VR: the guns' charge, steam and sparks at the gun in the hand ────────
+ *
+ * The weapons' particles (sparks, steam, smoke, the ElectroTool's and the
+ * Lasergun's charge) come from the particle pool's two makers,
+ * sub_000B8B30 and sub_000B8CA0 in USA, (type, owner, where, velocity,
+ * size): a new particle starts at *where (its +0x00..+0x08) and moves at
+ * *velocity (+0x28..+0x30), and from then on it is a sprite in the world
+ * (the flame drawer, sub_000B80E0). The weapon code gives three kinds of
+ * where:
+ *
+ *  - a hand record (player+TS2P_HAND0/1) or a gun slot (arms+TS2A_GUN0/1):
+ *    its first three floats, the muzzle fire wrote at the gun's last shot
+ *    (fire sub_000B0670, the hand's firing start sub_000B35C0, its update
+ *    sub_000B52B0 from player_weapons, the fire frame sub_000ACBA0). On a
+ *    flat screen the game's gun stays put in the view and that point is
+ *    near it. In VR it is where the game's unseen gun was at the last
+ *    shot, a metre or two off: the charge and the steam hung off to one
+ *    side of the gun in the hand, and stayed there as it moved.
+ *  - a point worked out from the game's gun model (the fire frame,
+ *    sub_000ACBA0, the hand record its first argument): on the game's
+ *    unseen gun.
+ *  - anything else (a thrown object's trail, sub_00025920): not the gun's,
+ *    left alone.
+ *
+ * Moved for the spawn to the gun in the hand, through the gun's matrix as
+ * the shots are (ts2_vr_to_hand): a hand record's or gun slot's point to
+ * the muzzle of the game's gun as it is now (ts2_vr_muzzle_view, where
+ * shots and the laser sight leave), a point on the game's gun from where it
+ * is on it. Put back after. The velocity is the game's. Their sprites are
+ * drawn as the world's (ts2_vr_particles), so the renderer does not move
+ * them with the gun a second time.
+ *
+ * A hand record's point the game has just worked out again (sub_000AC220,
+ * ts2_vr_muzzle_now) is taken as it is, as a shot's is: the muzzle of the
+ * game's gun as it is posed this frame. The overheat's update (sub_000B52B0)
+ * works it out just before it makes the plasma autorifle's steam, two
+ * puffs a frame, and the gun is in its overheat pose then: the muzzle learned
+ * at the shots, from the gun as it fires, put the steam below the front of
+ * the gun in the hand, under the barrel, and not at its end (seen in the
+ * headset). */
+static int g_ts2_fx_hand = -1;   /* the hand sub_000ACBA0 makes effects for (0: the second gun) */
+
+/* sub_000AC220 in USA, (player, hand, gun, which point): the gun's muzzle
+ * point (the weapon's +0x1C0 entry, a point of its first-person model)
+ * through the model as it is posed now, into the hand record's first three
+ * floats. Fire (0x000B0B87), the hand's firing start (0x000B3B75) and the
+ * overheat's update (0x000B5387) call it before they make their effects
+ * there. Kept for each of the player's hands: what it wrote, and when (the
+ * wall clock). */
+static float g_ts2_muzzle_now[2][3];
+static double g_ts2_muzzle_now_at[2] = { -1.0, -1.0 };
+
+static void ts2_vr_muzzle_now(void (*muzzle_now)(void))
+{
+    uint32_t hand = TS2_MEM32(g_esp + 8), player = ts2_vr_player();
+    int h, k;
+
+    muzzle_now();
+    if (!player || (hand != player + TS2P_HAND0 && hand != player + TS2P_HAND1))
+        return;
+    h = hand == player + TS2P_HAND1;
+    for (k = 0; k < 3; k++)
+        g_ts2_muzzle_now[h][k] = TS2_MEMF(hand + 4u * (uint32_t)k);
+    g_ts2_muzzle_now_at[h] = ts2_wall_seconds();
+}
+
+/* The hand record's point is what sub_000AC220 wrote for it a moment ago
+ * (within a tenth of a second): the game's muzzle as its gun is now, not a
+ * last shot's. */
+static int ts2_vr_muzzle_fresh(uint32_t player, uint32_t at)
+{
+    int h, k;
+
+    if (at != player + TS2P_HAND0 && at != player + TS2P_HAND1)
+        return 0;
+    h = at == player + TS2P_HAND1;
+    if (g_ts2_muzzle_now_at[h] < 0.0 || ts2_wall_seconds() - g_ts2_muzzle_now_at[h] > 0.1)
+        return 0;
+    for (k = 0; k < 3; k++)
+        if (TS2_MEMF(at + 4u * (uint32_t)k) != g_ts2_muzzle_now[h][k])
+            return 0;
+    return 1;
+}
+
+static void ts2_vr_fx_spawn(void (*spawn)(void))
+{
+    uint32_t type = TS2_MEM32(g_esp + 4), at = TS2_MEM32(g_esp + 0xC), player = ts2_vr_player(), arms;
+    float keep[3], p[3], q[3], v[3], d2 = 0.0f;
+    int h = -1, k, from_gun = 0, fresh;
+
+    if (!ts2_vr_live(player) || !ts2_vr_ok(at, 12) || !(arms = ts2_vr_arms(player))) {
+        spawn();
+        return;
+    }
+    if (at == player + TS2P_HAND0 || at == arms + TS2A_GUN0)
+        h = 0, from_gun = 1;
+    else if (at == player + TS2P_HAND1 || at == arms + TS2A_GUN1)
+        h = 1, from_gun = 1;
+    else
+        h = g_ts2_fx_hand;
+    if (h < 0) {
+        /* Not moved: which particles a held gun leaves where the game made
+         * them, and how far that is from the eye (the first 4 of each type
+         * for each gun held), to find any that still start away from the
+         * gun in the hand. */
+        static uint8_t said[64][32];
+        int w = ts2_vr_hand_weapon(player, 1);
+
+        if (w >= 0 && w < 64 && type < 32u && said[w][type] < 4) {
+            for (k = 0; k < 3; k++)
+                d2 += (TS2_MEMF(at + 4u * (uint32_t)k) - TS2_MEMF(player + TS2P_EYE + 4u * (uint32_t)k)) *
+                      (TS2_MEMF(at + 4u * (uint32_t)k) - TS2_MEMF(player + TS2P_EYE + 4u * (uint32_t)k));
+            said[w][type]++;
+            fprintf(stderr, "[TS2-VR] a particle (type %u) left where the game made it, %.2f m from the eye, "
+                    "weapon %d held, from %08X (caller %08X) (%u)\n", type, sqrtf(d2), w, at,
+                    TS2_MEM32(g_esp), said[w][type]);
+            d2 = 0.0f;
+        }
+        spawn();
+        return;
+    }
+    for (k = 0; k < 3; k++)
+        keep[k] = p[k] = TS2_MEMF(at + 4u * (uint32_t)k);
+    fresh = from_gun && ts2_vr_muzzle_fresh(player, at);
+    if (from_gun && !fresh) {
+        if (!ts2_vr_muzzle_view(player, h, v)) {
+            spawn();
+            return;
+        }
+        ts2_vr_view_to_world(player, v, p);
+    }
+    for (k = 0; k < 3; k++)
+        d2 += (p[k] - TS2_MEMF(player + TS2P_EYE + 4u * (uint32_t)k)) *
+              (p[k] - TS2_MEMF(player + TS2P_EYE + 4u * (uint32_t)k));
+    /* Only a point on the game's gun: near the eye. */
+    if (!(d2 < 16.0f) ||
+        !ts2_vr_to_hand(player, h ? XBOX_VR_HAND_RIGHT : XBOX_VR_HAND_LEFT, p, q, v)) {
+        spawn();
+        return;
+    }
+    {
+        /* How far the game had it from the gun in the hand (the first 4 of
+         * each type for each gun held, then one in 1000). */
+        static unsigned long said;
+        static uint8_t first[64][32];
+        int w = ts2_vr_hand_weapon(player, h);
+        float off = 0.0f;
+        for (k = 0; k < 3; k++)
+            off += (keep[k] - q[k]) * (keep[k] - q[k]);
+        said++;
+        if ((w >= 0 && w < 64 && type < 32u && first[w][type] < 4 && ++first[w][type]) || said % 1000 == 0) {
+            fprintf(stderr, "[TS2-VR] a gun effect (particle type %u, hand %d, weapon %d, from the %s) started "
+                    "at the gun in the hand: the game had it %.2f m away (%lu)\n", type, h, w,
+                    !from_gun ? "game's gun model" : fresh ? "game's muzzle as its gun is now"
+                    : at == player + TS2P_HAND0 || at == player + TS2P_HAND1
+                    ? "hand's last shot" : "gun's last shot", sqrtf(off), said);
+            if (fresh) {
+                /* Against the muzzle learned at the shots: how far the gun's
+                 * pose now (the overheat's, for the plasma's steam) moved it. */
+                float m[3];
+                if (ts2_vr_muzzle_view(player, h, m))
+                    fprintf(stderr, "[TS2-VR]   in the view: the game's muzzle now %.3f %.3f %.3f, learned at "
+                            "the shots %.3f %.3f %.3f (%.2f m apart)\n", (double)v[0], (double)v[1],
+                            (double)v[2], (double)m[0], (double)m[1], (double)m[2],
+                            (double)sqrtf((v[0] - m[0]) * (v[0] - m[0]) + (v[1] - m[1]) * (v[1] - m[1]) +
+                                          (v[2] - m[2]) * (v[2] - m[2])));
+            }
+        }
+    }
+    for (k = 0; k < 3; k++)
+        TS2_MEMF(at + 4u * (uint32_t)k) = q[k];
+    spawn();
+    for (k = 0; k < 3; k++)
+        TS2_MEMF(at + 4u * (uint32_t)k) = keep[k];
+}
+
+/* The fire frame's effects for a hand (sub_000ACBA0 in USA, (hand, gun),
+ * called by the hand's fire frame sub_000B3E10): the points it works out
+ * from the game's gun model are that hand's (ts2_vr_fx_spawn). */
+static void ts2_vr_fx_fire_frame(void (*fire_frame)(void))
+{
+    uint32_t hand = TS2_MEM32(g_esp + 4), player = ts2_vr_player();
+    int keep = g_ts2_fx_hand;
+
+    if (ts2_vr_live(player))
+        g_ts2_fx_hand = hand == player + TS2P_HAND0 ? 0 : hand == player + TS2P_HAND1 ? 1 : -1;
+    fire_frame();
+    g_ts2_fx_hand = keep;
+}
+
+/* The particles' pass (sub_000B8710 in USA, called at 0x00088C70,
+ * 0x00088EF1, 0x0008F3B5 and 0x000B92FF): every particle, type by type,
+ * through the flame drawer sub_000B80E0, its sprites through the 2D batch
+ * (sub_001C98AF draws it). They are all in the world, the guns' own started
+ * at the gun in the hand (ts2_vr_fx_spawn), so they are drawn as the
+ * world's (xbox_vr_set_world_sprites), the batch drawn before and after so
+ * that no one else's sprites share their draws. Without it the renderer
+ * took any batch near where the game's own gun is for that gun's muzzle
+ * flash and moved it with the gun as well: the plasma autorifle's steam
+ * rose from the barrel in the hand, and the puffs that drifted towards
+ * where the game's gun would be were moved as far again, nearer the eye
+ * than the barrel (seen in the headset, in both eyes). */
+static void ts2_vr_particles(void (*particles)(void), void (*batch_flush)(void))
+{
+    if (!xbox_vr_active()) {
+        particles();
+        return;
+    }
+    ts2_ui_flush(batch_flush);
+    xbox_vr_set_world_sprites(1);
+    particles();
+    ts2_ui_flush(batch_flush);
+    xbox_vr_set_world_sprites(0);
 }
 
 /* Which of the local player's guns an instance drawn outside the view model
@@ -13316,30 +15391,16 @@ static void ts2_vr_scope(uint32_t player)
         xbox_vr_set_scope(on, zoom, 60.0f);
     g_ts2_vr_scope = on;
     {
-        /* The muzzle the shots leave, as seen at this weapon's shots
-         * (ts2_vr_shot), for every gun: the scope's view starts there, the
-         * laser sight leaves it, and a muzzle flash drawn there goes with
-         * the gun to the hand. Unknown until the weapon first fires. */
-        int wm = ts2_vr_hand_weapon(player, 1);
+        /* The muzzle the shots leave, for every gun: the scope's view
+         * starts there, the laser sight leaves it, and a muzzle flash drawn
+         * there goes with the gun to the hand. Learned at a shot (this run,
+         * or kept from one before); else, so the laser sight is on whenever
+         * a gun is held (as in Resident Evil 4), estimated
+         * (ts2_vr_muzzle_view). */
         float p[3];
-        /* The muzzle learned at a shot (this run, or kept from one before);
-         * else, so the laser sight is on whenever a gun is held (as in
-         * Resident Evil 4), one estimated: where the game puts the model,
-         * a barrel's length ahead by the kind of gun and a little up. The
-         * game itself fills a gun's muzzle (its hand record's +0x00, and
-         * the shot object's +0x58) only when it fires: both were zero for a
-         * pair of Lugers held unfired (PC, an arcade match). From the
-         * model's grip alone the beam ran along the stock over the gun
-         * (seen in the headset). */
-        if (ts2_muzzle_of(wm, p))
+
+        if (ts2_vr_muzzle_view(player, 1, p))
             xbox_vr_set_scope_muzzle(1, p[0], p[1], p[2]);
-        else if (ts2_vr_vm_point(player, 1, p)) {
-            uint32_t arms = ts2_vr_arms(player);
-            int kind = arms ? ts2_vr_kind(ts2_vr_slot_name(TS2_MEM32(arms + TS2A_SLOT_HELD)))
-                            : XBOX_VR_WHEEL_RIFLES;
-            float len = kind == XBOX_VR_WHEEL_PISTOLS ? 0.28f : kind == XBOX_VR_WHEEL_HEAVY ? 0.85f : 0.70f;
-            xbox_vr_set_scope_muzzle(1, p[0], p[1] + 0.04f, p[2] - len);
-        }
         else
             xbox_vr_set_scope_muzzle(0, 0.0f, 0.0f, 0.0f);
     }

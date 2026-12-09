@@ -283,9 +283,16 @@ const uint32_t k_ts2_remote_desc = 0;
 /* A camera view turned by the pointer: only its PC test needs addresses
  * (USA's sub_00030640 and the script's record table); not found here. */
 const Ts2CamView k_ts2_cam_view = { 0, 0, 0 };
+/* The pause menu's face buttons drawn the right way up
+ * (ts2_pad_buttons_upright): not found in this release (USA: the return
+ * from sub_001B75A0 in sub_000AA360, 0x000AA421). */
+const uint32_t k_ts2_pad_atlas_site = 0;
 /* The Story randomizer: not found in this release (USA's level table,
  * weapon sets and character lists, and its level load). */
 const Ts2Rando k_ts2_rando = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+/* Its SUPPLIES and MUSIC: not found here either (USA's music rows, amount
+ * table and armour shares). */
+const Ts2RandoSupplies k_ts2_rando_supplies = { 0, 0, 0 };
 /* The MapMaker randomizer: not found in this release (USA's tile catalogue
  * and save image); its tab is not shown. */
 const Ts2MapGen k_ts2_mapgen = { 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, 0, 0, 0 };

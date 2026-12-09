@@ -204,6 +204,10 @@ typedef struct D3D8Texture {
     RhiImage               *vr_sbs;
     RhiView                *vr_sbs_srv, *vr_sbs_rtv;
     BOOL                    vr_sbs_ok;
+    /* The view a screen copy draws into, made at the first copy and kept
+     * (d3d8_screencopy.c): made at every copy, each one waited for the
+     * render thread, once a frame in levels that copy the screen. */
+    RhiView                *copy_rtv;
 } D3D8Texture;
 
 /* d3d8_device.c: in VR, whether a copy of the whole screen into the

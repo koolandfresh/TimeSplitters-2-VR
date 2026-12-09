@@ -330,6 +330,11 @@ VrPose vr_core_body(void);              /* the body frame in tracking space */
 /* Where the virtual screen is centred from (its distance ahead of this):
  * where the head looked as the screen came up. */
 VrPose vr_core_screen_pose(void);
+/* The VR menu's button beside the virtual screen: to its right, turned to
+ * face where the screen was put from, w x h metres, lit while a hand points
+ * at it. 0 when there is none (the eyes in play, the menu open). */
+typedef struct { VrPose pose; float w, h; int lit; } VrScreenButton;
+int  vr_core_screen_button(VrScreenButton *out);
 
 void vr_core_frame_tick(double dt);
 void vr_core_auto_gun_anchor(int hand, const float *mv_rows);
@@ -473,6 +478,11 @@ void vr_draw_wheel(struct RhiView *dst, unsigned size, const VrWheelView *wv);
 /* The VR menu, onto a w x h image (twice as wide as tall: VR_MENU_W x
  * VR_MENU_H design units), cleared first. */
 void vr_draw_menu(struct RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv);
+/* The VR menu's button beside the virtual screen (vr_core_screen_button),
+ * onto a w x h image, cleared first, lit or not. `size` is the image height
+ * the menu's faces are made for (the menu's), so it draws with their atlas
+ * and does not make another. */
+void vr_draw_screen_button(struct RhiView *dst, unsigned w, unsigned h, unsigned size, int lit);
 /* RECOMP_VR_MENU_PREVIEW=<folder>: once the renderer has drawn a few
  * hundred frames, every page of the menu is drawn off screen and written
  * there as BMPs (menu_<page>.bmp, and _sel for a row picked), so the menu

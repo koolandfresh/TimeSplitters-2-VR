@@ -297,6 +297,11 @@ uint32_t d3d8_vsh_bound_reads(int first, int count);
  * (*has_mv). 0 when the program reads no projection. For a headset's eyes
  * (d3d8_device.c, VR). */
 int d3d8_vsh_bound_projection_rows(float proj[16], float mv[16], int *has_mv);
+/* The depth the bound program hands on past the screen-space undo: z there
+ * is *a times its own z / w, plus *b, as d3d8_vsh_bound_projection_rows
+ * folds a projection's depth row. 1 when that is the program's own (its
+ * c58/c59); *a 1, *b 0 and 0 when it has none of its own there. */
+int d3d8_vsh_bound_depth_map(float *a, float *b);
 
 /* The input register the bound program copies oPos from, or -1; and where
  * a register sits in the vertex, per that program's own declaration.

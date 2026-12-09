@@ -191,6 +191,11 @@ typedef struct {
      * never leave the tile). 0 or 1 for none. rhi_image_get_desc says what
      * was given: 0 where the backend or device cannot. */
     uint32_t  render_samples;
+    /* Nonzero: a pass drawing into it is never foveated (Vulkan's fragment
+     * density map, rhi_vulkan_set_foveation), whatever its layers. For
+     * images that are not the eyes' and not their size, whose own map would
+     * have the eyes' made again at the next pass. */
+    uint32_t  whole;
 } RhiImageDesc;
 
 /* Initial contents of one subresource (D3D11_SUBRESOURCE_DATA). */

@@ -18,6 +18,8 @@ from your disc.
 - Two hands on the gun, flick to reload, a laser sight, punching with your
   own hands, and hitting with the gun in hand.
 - Mines, TNT and bricks thrown by the arm, at the hand's own speed.
+- Gun effects at the gun in your hand: its muzzle flash, its particles,
+  and the plasma autorifle's overheat steam at the end of its barrel.
 - The sniper rifle's, Vintage Rifle's and Crossbow's scopes as lenses on
   the gun; the SBP90's screen sight and the Lasergun's dot sight.
 - A hand weapon wheel (hold A).
@@ -29,7 +31,8 @@ from your disc.
   ahead and behind), with each level's own room echo.
 - Haptics: each shot's kick, and both hands when you are hit.
 
-**The VR menu** (click both sticks)
+**The VR menu** (click both sticks, or the VR MENU card beside the
+virtual screen)
 - GENERAL, GUN, HUD, GRAPHICS, GAMEPLAY, RANDOMIZER, MAPMAKER, NETWORK,
   SAVES and ABOUT pages, with a pointer and the sticks; every change kept
   for the next start. Page Lock and Page Defaults on every page.
@@ -41,9 +44,22 @@ from your disc.
   when the GPU cannot hold 60.
 - GAMEPLAY: game speed, damage, ammo, enemies' health, reactions and aim,
   and the game's own cheats without unlocking.
-- A Story randomizer (weapons, pickups, enemies), and a MapMaker arena
-  generator whose maps play in Arcade with bots.
+- A Story randomizer: weapon sets, weapons and pickups shuffled,
+  enemies from other levels, their numbers and toughness, supplies,
+  a level twist (one of the game's own cheats, or every enemy one
+  character) and shuffled music; Mild, Wild and Chaos presets.
+- A MapMaker arena generator whose maps play in Arcade with bots:
+  presets for a kind of game and a number of players, mirrored maps,
+  fair starts, and one-player Story missions (hunt, fetch, or both).
+  Every map is checked for places one cannot walk back from.
 - Saves managed from the menu: delete, restore and back up.
+
+**Fixes**
+- The pause menu's face-button icons the right way up (the game's
+  button sheet has them upside down).
+- The game runs in a process of its own, apart from the setup and
+  build screens: started straight after the first build, it was
+  sometimes silent until it was restarted.
 
 **Not yet**
 - The PAL release: a PAL disc is told it is not supported yet.

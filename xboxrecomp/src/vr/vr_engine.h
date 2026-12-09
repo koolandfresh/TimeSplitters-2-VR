@@ -105,6 +105,10 @@ int  vr_core_glows_on(void);
  * top-left corner (d3d8_vr_eyes.h). */
 double vr_core_scope_rect(void);
 void vr_core_set_sprite_mid(float x, float y);
+/* Whether the title has said the sprites drawn now under a gun's tag belong
+ * at its muzzle (xbox_vr_set_gun_sprites_at_muzzle): VR_EYES_GUN_2D_* with
+ * the middle set, whatever their depth. */
+int  vr_core_gun_sprites_at_muzzle(void);
 /* ... and its depth (its clip z / w), for a sprite at the title's own gun's
  * muzzle (VR_EYES_WORLD_2D), which goes with the gun. */
 void vr_core_set_sprite_z(double z);
@@ -112,6 +116,13 @@ void vr_core_set_sprite_z(double z);
  * its nearest and farthest depths (clip z / w). A batch is a muzzle flash
  * only if all of it is at the muzzle, not just its middle. */
 void vr_core_set_sprite_box(float x0, float y0, float x1, float y1, double z0, double z1);
+/* The next vr_core_eye_clip's draw's own slice of depth: past the screen
+ * transform its z is a times its projection's z / w, plus b (the identity
+ * and own 0 when it has none of its own). Kept with the projection a world
+ * draw leaves as the reference; a sprite put back in the world
+ * (VR_EYES_WORLD_2D) from a slice other than that one is put back from its
+ * own, and drawn in it. For that call only. */
+void vr_core_set_draw_depth(float a, float b, int own);
 /* The menu pointer (xbox_vr_set_menu_tags): its tags (0 highlight, 1
  * items; 0 when none), each draw of one measured in the title's pixels,
  * and the end of a frame, the title's screen being w x h. */

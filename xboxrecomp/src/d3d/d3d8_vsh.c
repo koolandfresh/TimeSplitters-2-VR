@@ -1753,6 +1753,29 @@ static void hor_plus_widen(NV2AVSConstants *k, float factor, int reg)
  * headset's eyes need of a draw (d3d8_device.c, VR). */
 static float camera_zoom(void);
 
+/* The bound program's own slice of depth, as the fold below takes it: what
+ * the screen-space undo hands on for z is a * (the program's z / w) + b,
+ * a = c58.z / S and b = (c59.z - O) / S with the undo's scale S and offset
+ * O. A screen-space program's z goes through it too, when it reads c58/c59:
+ * TimeSplitters 2's 2D batch writes z * c58.z + c59.z, and draws its
+ * overheat steam in its gun's slice (0.0053-0.0092 of the depth buffer,
+ * where its world has 0.0092-1). The identity, and 0, with no undo, a
+ * program that reads neither, or z replaced by w (a W-buffer), as the fold
+ * leaves those. */
+int d3d8_vsh_bound_depth_map(float *a, float *b)
+{
+    float s = g_vsh_screen.scale[2];
+
+    *a = 1.0f;
+    *b = 0.0f;
+    if (g_vsh_screen.enable[0] == 0.0f || g_vsh_screen.enable[1] != 0.0f || s == 0.0f ||
+        !(d3d8_vsh_bound_reads(56, 4) & 1u))
+        return 0;
+    *a = g_vsh_constants.c[96 - 38][2] / s;
+    *b = (g_vsh_constants.c[96 - 37][2] - g_vsh_screen.offset[2]) / s;
+    return 1;
+}
+
 int d3d8_vsh_bound_projection_rows(float proj[16], float mv[16], int *has_mv)
 {
     int reg = g_bound_proj_reg, p, first, count, k;

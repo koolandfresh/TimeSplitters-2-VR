@@ -1074,6 +1074,7 @@ static ULONG __stdcall tex_Release(IDirect3DTexture8 *self)
     D3D8Texture *tex = tex_from_iface(self);
     LONG ref = InterlockedDecrement(&tex->ref_count);
     if (ref <= 0) {
+        rhi_view_destroy(tex->copy_rtv);
         rhi_view_destroy(tex->vr_sbs_srv);
         rhi_view_destroy(tex->vr_sbs_rtv);
         rhi_image_destroy(tex->vr_sbs);

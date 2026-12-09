@@ -112,8 +112,10 @@ static PFN_xrSetColorSpaceFB            p_xrSetColorSpaceFB;
 /* SC_MENU: the VR menu's panel, twice as wide as tall (for a wider view; it
  * had shared the wheel's square images). SC_LAYER: the HUD's own layer in
  * single pass (hud_layer_next), made the first time it is wanted; SC_HUD is
- * the replay's HUD panel. */
-enum { SC_EYE0, SC_EYE1, SC_HUD, SC_SCREEN, SC_WHEEL, SC_LENS, SC_MENU, SC_LAYER, SC_COUNT };
+ * the replay's HUD panel. SC_BUTTON: the VR menu's button beside the virtual
+ * screen (vr_core_screen_button), drawn again only when it lights or goes
+ * out. */
+enum { SC_EYE0, SC_EYE1, SC_HUD, SC_SCREEN, SC_WHEEL, SC_LENS, SC_MENU, SC_LAYER, SC_BUTTON, SC_COUNT };
 #define MAX_IMAGES 8
 
 typedef struct {
@@ -196,6 +198,9 @@ static struct {
     int         auto_cpu, auto_gpu, clk_n, clk_gn, clk_low_cpu, clk_low_gpu;
     double      clk_cpu, clk_gpu;
     int         foveation_ok;                   /* the renderer can (rhi_vulkan_set_foveation) */
+    int         fov_set;                        /* ... asked once; then only when these change: */
+    int         fov_level;
+    float       fov_cx[2], fov_cy[2];
     uint32_t    layer_flags;            /* XR_FB_composition_layer_settings, on the eyes' layer */
     uint32_t    eye_w, eye_h;
     int64_t     sc_format;
@@ -257,6 +262,7 @@ static struct {
     XrView      shown_views[2];         /* the eyes the frame now on the eyes' images was drawn for */
     int         menu_frame;             /* end_frame: a paused frame, the VR menu over it */
     int         lens_on;                /* the scope's lens drawn this title frame (a quad) */
+    int         button_lit;             /* the screen's VR menu button as last drawn: lit or not */
     int         lens_eyes;              /* ... drawn into the eyes' pictures */
     int         dot_eyes;               /* a dot sight's dot drawn into them instead */
     uint32_t    views_next;             /* the scene's views in the frame drawn next (and being shown) */
@@ -995,6 +1001,10 @@ static int create_session(void)
         !make_chain(&X.chain[SC_LENS], 512, 512) ||
         !make_chain(&X.chain[SC_MENU], 2048, 1024))
         return 0;
+    /* The screen's VR menu button (SB_TALL in vr_core.c is its height over
+     * its width): without it there is only the two sticks, as before. */
+    if (!make_chain(&X.chain[SC_BUTTON], 512, 216))
+        LOGF("[VR] no image for the VR menu's button beside the screen: not shown\n");
     if (!create_actions())
         return 0;
     /* The title's colours are sRGB's (Rec.709 primaries). Without saying so
@@ -1145,9 +1155,15 @@ static void perf_apply(void)
     {
         /* Foveation: each eye's map centred where it looks straight ahead,
          * from its field of view (the angles from that direction). The
-         * scope's layer is drawn whole. */
+         * scope's layer is drawn whole.
+         *
+         * Told to the renderer only when it changes, like the rest of this
+         * page. rhi_vulkan_set_foveation waits for the render thread to
+         * finish everything queued before it, and this runs at every title
+         * frame's end: told every frame, the frame's end waited for the
+         * render thread once more each frame, for nothing. */
         float cx[2] = { 0.5f, 0.5f }, cy[2] = { 0.5f, 0.5f };
-        int e;
+        int e, moved = 0;
         for (e = 0; e < 2 && X.vv.valid; e++) {
             double l = X.vv.tan_l[e], r = X.vv.tan_r[e], u = X.vv.tan_u[e], d = X.vv.tan_d[e];
             if (r - l > 1e-3)
@@ -1155,7 +1171,16 @@ static void perf_apply(void)
             if (u - d > 1e-3)
                 cy[e] = (float)(u / (u - d));
         }
-        X.foveation_ok = rhi_vulkan_set_foveation(w.foveation, cx, cy, 2);
+        for (e = 0; e < 2; e++)
+            if (fabsf(cx[e] - X.fov_cx[e]) > 1e-4f || fabsf(cy[e] - X.fov_cy[e]) > 1e-4f)
+                moved = 1;
+        if (!X.fov_set || w.foveation != X.fov_level || moved) {
+            X.foveation_ok = rhi_vulkan_set_foveation(w.foveation, cx, cy, 2);
+            X.fov_set = 1;
+            X.fov_level = w.foveation;
+            memcpy(X.fov_cx, cx, sizeof cx);
+            memcpy(X.fov_cy, cy, sizeof cy);
+        }
     }
 }
 
@@ -2722,12 +2747,13 @@ static void end_frame(XrTime t, int stereo, int wheel_open)
     XrCompositionLayerSettingsFB ls = { XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
     XrCompositionLayerQuad hud = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad screen = { XR_TYPE_COMPOSITION_LAYER_QUAD };
+    XrCompositionLayerQuad button = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad wheel = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad menu = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerCylinderKHR menu_cyl = { XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR };
     XrCompositionLayerQuad lens = { XR_TYPE_COMPOSITION_LAYER_QUAD };
     XrCompositionLayerQuad hq[VR_HUD_PIECES];
-    const XrCompositionLayerBaseHeader *layers[6 + VR_HUD_PIECES];
+    const XrCompositionLayerBaseHeader *layers[7 + VR_HUD_PIECES];
     XrFrameEndInfo fe = { XR_TYPE_FRAME_END_INFO };
     uint32_t n = 0;
     int e;
@@ -2836,6 +2862,21 @@ static void end_frame(XrTime t, int stereo, int wheel_open)
         screen.size.width = w;
         screen.size.height = w * 0.75f;
         layers[n++] = (const XrCompositionLayerBaseHeader *)&screen;
+        {
+            /* The VR menu's button to the screen's right, facing the
+             * player (vr_core_screen_button). */
+            VrScreenButton sb;
+            if (X.chain[SC_BUTTON].drawn && vr_core_screen_button(&sb)) {
+                button.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                button.space = X.play;
+                button.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                button.subImage = sub(&X.chain[SC_BUTTON]);
+                button.pose = to_xr(sb.pose);
+                button.size.width = sb.w;
+                button.size.height = sb.h;
+                layers[n++] = (const XrCompositionLayerBaseHeader *)&button;
+            }
+        }
     }
     if (wheel_open && X.chain[SC_WHEEL].drawn && X.vv.valid) {
         VrWheelView wv;
@@ -3320,6 +3361,16 @@ static void present_title_frame(int stereo, const VrWheelView *wv, int dumping)
     } else if ((dst[n] = chain_acquire(&X.chain[SC_SCREEN], &idx[n])) != NULL) {
         c[n++] = &X.chain[SC_SCREEN];
     }
+    if (!stereo && n < MAX_OUT) {
+        /* The VR menu's button beside the screen: drawn again only when it
+         * lights or goes out (the compositor shows the last image). */
+        VrScreenButton sb;
+        if (vr_core_screen_button(&sb) && (!X.chain[SC_BUTTON].drawn || X.button_lit != sb.lit) &&
+            (dst[n] = chain_acquire(&X.chain[SC_BUTTON], &idx[n])) != NULL) {
+            c[n++] = &X.chain[SC_BUTTON];
+            X.button_lit = sb.lit;
+        }
+    }
     if (wv->open && (dst[n] = chain_acquire(&X.chain[SC_WHEEL], &idx[n])) != NULL)
         c[n++] = &X.chain[SC_WHEEL];
     /* The VR menu over a game that goes on (menu_live_begin): its panel is
@@ -3414,6 +3465,10 @@ static void present_title_frame(int stereo, const VrWheelView *wv, int dumping)
         }
         if (c[i] == &X.chain[SC_LENS]) {
             vr_draw_lens(xbox_D3D8VrSceneLayerView(2, &sw, &sh), dst[i], cw[i]);
+            continue;
+        }
+        if (c[i] == &X.chain[SC_BUTTON]) {
+            vr_draw_screen_button(dst[i], cw[i], ch[i], X.chain[SC_MENU].h, X.button_lit);
             continue;
         }
         if (!straight[i]) {

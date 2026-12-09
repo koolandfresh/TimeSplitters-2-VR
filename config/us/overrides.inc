@@ -72,6 +72,14 @@ const Ts2Rando k_ts2_rando = { 0x002D0F48, 0x004A46EC, 0x004AD80C, 0x002CF858, 0
                                0x002CF858 + 0x44 * 14, sub_00085D50, 0x00221EB0, 0x00221F00,
                                0x00221E9C,      /* host0:data/chr.pak: ENEMIES ANY LEVEL */
                                0x00493144, 0x003F4E90, 0x20D8, 0xE0 + 0xF8, 5 };
+/* Its SUPPLIES and MUSIC: the Story music rows at 0x3441C0, 0x34 a
+ * level-table index (read only by sub_001AAAF0, which opens the level's
+ * thirteen tracks at its start from sub_000DD6F0 / sub_000DD570, after
+ * sub_000DD430, and sub_001BA250, a slot's volume); the ammo amount table at
+ * 0x2D0340 (70 rows of 0x18, resolved for the difficulty when the level's
+ * items are made, sub_000E1D80 -> sub_000E0750 -> sub_0013FA30); the armour
+ * shares at 0x2D7950 (read by sub_0013D770 when armour is picked up). */
+const Ts2RandoSupplies k_ts2_rando_supplies = { 0x003441C0, 0x002D0340, 0x002D7950 };
 extern void sub_000DD430_gen(void);
 void sub_000DD430(void) { ts2_rando_level_load(sub_000DD430_gen); }
 extern void sub_00086560_gen(void);
@@ -206,7 +214,15 @@ void sub_001B3AC0(void) { ts2_ui_enter(); sub_001B3AC0_gen(); ts2_ui_leave(); }
 extern void sub_000C4F10_gen(void);   /* PAL 0x000C4F80, -0x70 */
 void sub_000C4F10(void) { ts2_ui_enter(); sub_000C4F10_gen(); ts2_ui_leave(); }
 extern void sub_001B75A0_gen(void);   /* PAL 0x001B79B0, -0x410 */
-void sub_001B75A0(void) { ts2_ui_enter(); sub_001B75A0_gen(); ts2_ui_leave(); }
+void sub_001B75A0(void) { ts2_ui_enter(); ts2_pad_buttons_upright(); sub_001B75A0_gen(); ts2_ui_leave(); }
+/* The pause menu's face buttons from the buttons atlas (ts2_pad_buttons_upright):
+ * sub_000AA360(x0, y0, x1, y1, button, alpha) binds the atlas ([0x2BF44C]),
+ * picks the button's texels (button 0 B, 1 A, 2 Y, 3 X, from the top row;
+ * 4 START, 5 BACK, from the row below; its jump table at 0x000AA428) and
+ * calls sub_001B75A0, which returns to 0x000AA421. Its callers are the
+ * pause menu's pages, through sub_000CCEC0 and sub_000CD030 (the prompt and
+ * its label). */
+const uint32_t k_ts2_pad_atlas_site = 0x000AA421;
 extern void sub_001B7450_gen(void);   /* PAL 0x001B7860, -0x410 */
 void sub_001B7450(void) { ts2_ui_enter(); sub_001B7450_gen(); ts2_ui_leave(); }
 extern void sub_001B7540_gen(void);   /* PAL 0x001B7950, -0x410 */
@@ -815,5 +831,33 @@ extern void sub_000C5AC0_gen(void);
 void sub_000C5AC0(void) { ts2_vr_hud_boss(sub_000C5AC0_gen, sub_001C98AF); }
 extern void sub_000AF440_gen(void);
 void sub_000AF440(void) { ts2_vr_flash(sub_000AF440_gen, sub_001C98AF); }
+/* The particles' pass, every type through the flame drawer sub_000B80E0
+ * into the 2D batch (sub_001C98AF), called at 0x00088C70, 0x00088EF1,
+ * 0x0008F3B5 and 0x000B92FF: drawn as the world's sprites, never taken for
+ * a muzzle flash at the game's own gun (ts2_vr_particles). */
+extern void sub_000B8710_gen(void);
+void sub_000B8710(void) { ts2_vr_particles(sub_000B8710_gen, sub_001C98AF); }
+/* The particle pool's two makers, sub_000B8B30 and sub_000B8CA0 (type,
+ * owner, where, velocity, size; their 359 bytes alike), called for the
+ * guns by fire (0x000B0C6D), the hand's firing start sub_000B35C0
+ * (0x000B3C4C, 0x000B3C6C), its update sub_000B52B0 (0x000B5455,
+ * 0x000B5471) and the fire frame's effects sub_000ACBA0 (0x000AD102,
+ * 0x000AD158), and for a thrown object's trail by sub_00025920: a gun's
+ * effects start at the gun in the hand (ts2_vr_fx_spawn). sub_000ACBA0 is
+ * (hand, gun), called by the hand's fire frame sub_000B3E10 at 0x000B49A1
+ * (ts2_vr_fx_fire_frame). */
+extern void sub_000B8B30_gen(void);
+void sub_000B8B30(void) { ts2_vr_fx_spawn(sub_000B8B30_gen); }
+extern void sub_000B8CA0_gen(void);
+void sub_000B8CA0(void) { ts2_vr_fx_spawn(sub_000B8CA0_gen); }
+extern void sub_000ACBA0_gen(void);
+void sub_000ACBA0(void) { ts2_vr_fx_fire_frame(sub_000ACBA0_gen); }
+/* The gun's muzzle as its model is posed now, into the hand record
+ * (player, hand, gun, which point), called by fire (0x000B0B87), the hand's
+ * firing start (0x000B3B75), the overheat's update (0x000B5387) and once at
+ * 0x000B611D: the effects made there next start from it, at the gun in the
+ * hand (ts2_vr_muzzle_now). */
+extern void sub_000AC220_gen(void);
+void sub_000AC220(void) { ts2_vr_muzzle_now(sub_000AC220_gen); }
 extern void sub_0012A5F0_gen(void);
 void sub_0012A5F0(void) { ts2_vr_instance_draw(sub_0012A5F0_gen, sub_001C98AF); }

@@ -92,8 +92,18 @@
             android:screenOrientation="sensorLandscape"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:exported="false" />
+        <!-- The game runs in a process of its own (":game"), one that has
+             never shown a 2D panel. On a Quest the setup and build screens
+             are panels, and Horizon OS sets up a panel app's sound for the
+             panel; started in the same process after a build (the build
+             screen up for minutes), the game was often silent until it was
+             quit and started again, and the system's log showed it skipped
+             re-processing the app's spatial audio when it went immersive.
+             The screens before it pass it only the game's folder, in the
+             intent. -->
         <activity android:name="org.xboxrecomp.app.RecompActivity"
             android:label="@LABEL@"
+            android:process=":game"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"

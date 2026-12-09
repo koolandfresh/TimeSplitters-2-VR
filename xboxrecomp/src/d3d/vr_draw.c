@@ -2390,8 +2390,8 @@ static void ring_layout(const VrWheelView *wv)
     }
 }
 
-/* The ring's quads (layer 2) onto the wheel's image. */
-static void panel_draw(RhiView *dst, unsigned size)
+/* Layer 2's quads onto a w x h image: the wheel's, the screen's button. */
+static void panel_draw(RhiView *dst, unsigned w, unsigned h)
 {
     static const float clear[4] = { 0, 0, 0, 0 };
     RhiOutputState saved;
@@ -2401,7 +2401,8 @@ static void panel_draw(RhiView *dst, unsigned size)
     rhi_output_save(&saved);
     rhi_clear_color(dst, clear);
     vp.x = vp.y = 0.0f;
-    vp.width = vp.height = (float)size;
+    vp.width = (float)w;
+    vp.height = (float)h;
     vp.min_depth = 0.0f;
     vp.max_depth = 1.0f;
     rhi_set_render_target(dst, NULL);
@@ -2416,7 +2417,7 @@ static void panel_draw(RhiView *dst, unsigned size)
     rhi_set_samplers(8, 1, &g.linear);
     rhi_set_blend_state(g.premul, bf, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
-    menu_draw_layer(2, size, size, 0, 0, 0, 0);
+    menu_draw_layer(2, w, h, 0, 0, 0, 0);
     {
         RhiView *none = NULL;
         rhi_set_raster_state(g.raster);
@@ -2430,7 +2431,30 @@ static void vr_draw_ring(RhiView *dst, unsigned size, const VrWheelView *wv)
     if (!dst || !wv || !size || !menu_create(size))
         return;
     ring_layout(wv);
-    panel_draw(dst, size);
+    panel_draw(dst, size, size);
+}
+
+/* ── the VR menu's button beside the virtual screen ──
+ *
+ * A card in the menu's look, the image's size in design units at the
+ * menu's scale: VR MENU, and under it how else to open it; lit (cyan edge,
+ * the focus wash) it says what the trigger does. */
+void vr_draw_screen_button(RhiView *dst, unsigned w, unsigned h, unsigned size, int lit)
+{
+    const int L = 2;
+    float dw, dh;
+
+    if (!dst || !w || !h || !size || !menu_create(size))
+        return;
+    dw = (float)w / M.s;
+    dh = (float)h / M.s;
+    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
+    box(L, 6.0f, 6.0f, dw - 6.0f, dh - 6.0f, 24.0f, lit ? C_FOCUS : C_PANEL, 0.94f,
+        lit ? C_CYAN : C_PANEL_ED, 1.0f, lit ? 3.5f : 2.0f, 1.0f);
+    text_centre(L, F_TITLE, dw * 0.5f, mid(F_TITLE, dh * 0.40f), C_TEXT, "VR MENU");
+    text_centre(L, F_LABEL, dw * 0.5f, mid(F_LABEL, dh * 0.72f), lit ? C_VALUE : C_DIM,
+                lit ? "pull the trigger" : "or click both sticks");
+    panel_draw(dst, w, h);
 }
 
 /* ── a preview, without a headset ── */

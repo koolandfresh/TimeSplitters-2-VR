@@ -47,7 +47,7 @@
  * pixel of both eyes pays for them.
  * With it on they are worked out for a quarter of the pixels, into images
  * of half the scene's width and height, both eyes at once where the scene
- * is layered (an eye at a time where foveated; half_draw says why):
+ * is layered, foveated or not (half_draw says why):
  *
  *   1. the depth, halved: each half pixel takes the farthest of the four
  *      depths it covers, so a half pixel on the edge of the gun or of the
@@ -793,6 +793,7 @@ static int half_image(RhiFormat format, unsigned w, unsigned h, unsigned n, RhiI
     d.samples = 1;
     d.usage = RHI_USAGE_DEFAULT;
     d.bind = RHI_BIND_SAMPLED | RHI_BIND_RENDER_TARGET;
+    d.whole = 1;                        /* never foveated: see half_draw */
     if (!(*img = rhi_image_create(&d, NULL)))
         return 0;
     for (i = 0; i < n; i++) {
@@ -880,10 +881,14 @@ static int half_images(RhiImage *scene, int layers, int glows)
  * eye at a time, the right eye alone into the second layer, the Quest 3
  * showed the right eye torn into lines and patches that did not match the
  * picture, starting seconds after the pools came back (Siberia's interior).
- * An eye at a time is kept where the headset is foveated, since the density
- * map is made for a layered pass's size and the half images' would have it
- * made again twice a frame; RECOMP_D3D8_LIGHTS_HALF_EYES=1 asks for it
- * anyway (research). */
+ * Foveated too: the half images are never drawn with the density map
+ * (RhiImageDesc.whole), which is made for the eyes' size and would be made
+ * again twice a frame for theirs; a quarter of the pixels needs no
+ * foveating. They used to be drawn an eye at a time there, and that cost
+ * more than foveation saved: with the glows at half too, five passes and
+ * about 2 ms of the GPU a title frame against one pass and 0.2-0.5 ms
+ * whole (the ice arena, Quest 3, foveation medium).
+ * RECOMP_D3D8_LIGHTS_HALF_EYES=1 asks for an eye at a time (research). */
 static int half_draw(const LightConstants *full, RhiView *depth, unsigned w, unsigned h, int count,
                      int pools, int ao, int glows)
 {
@@ -899,8 +904,7 @@ static int half_draw(const LightConstants *full, RhiView *depth, unsigned w, uns
         const char *v = getenv("RECOMP_D3D8_LIGHTS_HALF_EYES");     /* research */
         hf.eyes = v && *v && strcmp(v, "0") != 0;
     }
-    both = hf.layers > 1 && hf.depth_all && hf.light_all && (!glows || hf.glow_all) && !hf.eyes &&
-           !xbox_vr_foveated();
+    both = hf.layers > 1 && hf.depth_all && hf.light_all && (!glows || hf.glow_all) && !hf.eyes;
     if (both) {
         passes = 1;
         depth_rt[0] = hf.depth_all;
@@ -917,11 +921,11 @@ static int half_draw(const LightConstants *full, RhiView *depth, unsigned w, uns
     if (hf.said != (both ? 2 : 1)) {
         hf.said = both ? 2 : 1;
         if (hf.layers > 1)
-            fprintf(stderr, "[D3D8] lights: half resolution drawn %s\n",
+            fprintf(stderr, "[D3D8] lights: half resolution drawn %s%s\n",
                     both ? "for both eyes at once" :
                     hf.eyes ? "an eye at a time (RECOMP_D3D8_LIGHTS_HALF_EYES)" :
-                    !hf.depth_all || !hf.light_all || (glows && !hf.glow_all) ?
-                    "an eye at a time (no layered target)" : "an eye at a time (foveated)");
+                    "an eye at a time (no layered target)",
+                    both && xbox_vr_foveated() ? ", not foveated (the eyes' scene is)" : "");
     }
 
     vp.x = vp.y = 0.0f;
@@ -1385,8 +1389,15 @@ static float glow_cover(const LightConstants *c, int count, int eyes)
 static void glow_cover_count(const LightConstants *c, int count, int eyes)
 {
     static struct { unsigned long n, lights, half; double sum, most; } gc;
-    float cover = glow_cover(c, count, eyes);
+    static float followed;
+    float cover = count > 0 ? glow_cover(c, count, eyes) : 0.0f;
 
+    /* Followed over about a second of passes, for the governor: whether
+     * drawing the glows at half the size would pay (vr_core_shed_next). */
+    followed += (cover - followed) * (1.0f / 60.0f);
+    xbox_vr_set_glow_cover(followed);
+    if (count <= 0)
+        return;
     gc.n++;
     gc.lights += (unsigned long)count;
     gc.sum += cover;
@@ -1518,8 +1529,7 @@ int d3d8_lights_draw(const float view_rv[16], const float proj_rv[16], const flo
             fprintf(stderr, "[D3D8] lights: drawn late; depths under %.6f (the world's at 1.02 times its "
                     "near plane) are left alone%s\n", (double)zcut, show ? ", shown magenta" : "");
     }
-    if (count > 0)
-        glow_cover_count(&c, count, layers > 1 ? 2 : 1);
+    glow_cover_count(&c, count, layers > 1 ? 2 : 1);
     memcpy(&q.c, &c, sizeof c);
     q.count = count;
     q.ao = ao;
