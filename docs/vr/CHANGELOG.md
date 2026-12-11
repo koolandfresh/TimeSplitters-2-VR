@@ -3,6 +3,11 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.1
+
+- Security cameras and the security guns turn by the stick only; turning
+  them by pointing at the picture is off until it is reworked.
+
 ## 1.1.0
 
 **Looks**

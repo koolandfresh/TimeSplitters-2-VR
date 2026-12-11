@@ -82,12 +82,10 @@ other hand's stick is the d-pad there: left and right change the category
 (Tile, Item, Light ...), up and down move through lists, held it repeats.
 
 Looking through a camera (Siberia's security consoles, the security guns),
-point the gun hand at something on its picture (the screen in front of
-you, fixed in the room) and the camera turns towards it, faster the
-further it is from the middle, and stops once it reaches the middle (keep
-pointing at it). There is no dot and nothing to switch on. Point away from
-the picture to leave the camera still. The trigger fires, and the stick
-still turns it.
+its picture is on a screen in front of you, fixed in the room. The stick
+turns the camera, as on the console, and the trigger fires. (Turning it by
+pointing the gun hand at the picture is off for now while it is reworked;
+`RECOMP_TS2_VR_CAM_POINT=1` turns it back on.)
 
 The GUN page also has LASER SIGHT (off by default): a red beam from the gun's
 muzzle along its aim. Shots kick each hand by the gun's size, and being hit

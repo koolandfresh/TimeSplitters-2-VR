@@ -12174,6 +12174,22 @@ static int ts2_vr_cam_test_on(void)
     return g_ts2_cam_test;
 }
 
+/* A camera view by the pointer: off unless RECOMP_TS2_VR_CAM_POINT=1.
+ * Turning security cameras and guns by the pointer was unreliable, so they
+ * turn by the stick alone, as on the console, until it is reworked. */
+static int ts2_vr_cam_point_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TS2_VR_CAM_POINT");
+        on = v && *v && strcmp(v, "1") == 0;
+        fprintf(stderr, "[TS2-VR] camera views: turned by %s\n", on ?
+                "the pointer and the stick (RECOMP_TS2_VR_CAM_POINT=1)" :
+                "the stick alone (RECOMP_TS2_VR_CAM_POINT=1 adds the pointer)");
+    }
+    return on;
+}
+
 /* From read_sticks (below), before process_look: the camera turned towards
  * the pointer. */
 static void ts2_vr_cam_point(uint32_t player)
@@ -12189,12 +12205,15 @@ static void ts2_vr_cam_point(uint32_t player)
     }
     if (g_ts2_cam_view_said != rec) {
         g_ts2_cam_view_said = rec;
-        fprintf(stderr, "[TS2-VR] camera view: turned by the gun hand (record %08X%s: yaw %.1f in "
-                "%.1f..%.1f, pitch %.1f in %.1f..%.1f)\n", rec, gun ? ", a gun" : "",
+        fprintf(stderr, "[TS2-VR] camera view: turned by %s (record %08X%s: yaw %.1f in "
+                "%.1f..%.1f, pitch %.1f in %.1f..%.1f)\n",
+                !ts2_vr_cam_point_on() ? "the stick" : "the gun hand", rec, gun ? ", a gun" : "",
                 (double)TS2_MEMF(rec + 0x20), (double)TS2_MEMF(rec + 0x38),
                 (double)TS2_MEMF(rec + 0x3C), (double)TS2_MEMF(rec + 0x18),
                 (double)TS2_MEMF(rec + 0x30), (double)TS2_MEMF(rec + 0x34));
     }
+    if (!test && !ts2_vr_cam_point_on())
+        return;
     if (test) {
         u = g_ts2_cam_test_u;
         v = g_ts2_cam_test_v;
