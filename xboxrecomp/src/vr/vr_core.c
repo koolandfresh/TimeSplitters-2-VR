@@ -5080,12 +5080,18 @@ void vr_core_menu_aim(const VrPose *panel, float w, float h, float radius, const
  * RECENTRE's "the panel back ahead" (vr_core_menu_place_reset). */
 static const unsigned char *g_menu_icon;
 static int g_menu_icon_size;
+static const char *g_menu_link;           /* xbox_vr_menu_link */
 static int g_menu_place_reset;
 
 void xbox_vr_menu_icon(const unsigned char *rgba, int size)
 {
     g_menu_icon = size > 0 ? rgba : NULL;
     g_menu_icon_size = rgba ? size : 0;
+}
+
+void xbox_vr_menu_link(const char *text)
+{
+    g_menu_link = text && *text ? text : NULL;
 }
 
 int vr_core_menu_moving(void)
@@ -5960,6 +5966,7 @@ void vr_core_menu_view(VrMenuView *out)
     }
     out->icon = g_menu_icon;
     out->icon_size = g_menu_icon_size;
+    out->link = g_menu_link;
     out->scroll_set = S.menu_open && g_mp.sdrag >= 0 && !g_mp.sbar ? g_mp.sfrac : -1.0f;
     out->tab_scroll_set = S.menu_open && g_mp.sdrag >= 0 && g_mp.sbar ? g_mp.sfrac : -1.0f;
     snprintf(out->help[0], sizeof out->help[0], "Grips|page  Trigger or A|select  Stick|move, change");

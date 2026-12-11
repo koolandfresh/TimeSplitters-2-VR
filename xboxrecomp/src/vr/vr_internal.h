@@ -258,6 +258,9 @@ typedef struct VrMenuView {
     int      handle;
     const unsigned char *icon;
     int      icon_size;
+    /* The title's line in the middle of the foot (xbox_vr_menu_link), or
+     * NULL. */
+    const char *link;
     /* The scroll bar held by a hand (trigger or grip): where, 0..1 of the
      * page's scroll (-1: not held). Let go, the rows stay where it left
      * them until the stick moves the highlight. */

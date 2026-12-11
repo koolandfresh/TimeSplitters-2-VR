@@ -372,6 +372,10 @@ void  xbox_vr_level_name(const char *name);
  * square image, size x size RGBA with the colour multiplied by alpha, kept
  * by the caller for the run. Without one, the toolkit's clock is drawn. */
 void  xbox_vr_menu_icon(const unsigned char *rgba, int size);
+/* A line in the middle of the VR menu's foot, between the controls (where
+ * the project lives, say), kept by the caller for the run; drawn only
+ * where it fits. NULL or "" for none. */
+void  xbox_vr_menu_link(const char *text);
 /* Where the player is now (the feet, in the title's units), for the
  * summary's worst moment: called each frame the title knows it. */
 void  xbox_vr_note_pos(float x, float y, float z);

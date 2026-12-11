@@ -2407,10 +2407,20 @@ static void menu_layout(const VrMenuView *mv)
         fill_box(2, cx0, FOOT_Y0 - 20.0f, cx1, FOOT_Y0 - 12.0f, 4.0f, C_WELL, 1.0f);
         fill_box(2, cx0, FOOT_Y0 - 20.0f, cx0 + (cx1 - cx0) * mv->hold, FOOT_Y0 - 12.0f, 4.0f, C_ACCENT, 1.0f);
     }
-    /* The controls along the foot. */
-    menu_hints(2, mv->help[0], P_X0 + 22.0f, (FOOT_Y0 + P_Y1) * 0.5f, 0);
-    if (mv->help[1][0])
-        menu_hints(2, mv->help[1], P_X1 - 22.0f, (FOOT_Y0 + P_Y1) * 0.5f, 1);
+    /* The controls along the foot, and the title's line in the gap between
+     * them, centred there, where it clears both by 30. */
+    {
+        float cy = (FOOT_Y0 + P_Y1) * 0.5f, lw, rw = 0.0f;
+        lw = menu_hints(2, mv->help[0], P_X0 + 22.0f, cy, 0);
+        if (mv->help[1][0])
+            rw = menu_hints(2, mv->help[1], P_X1 - 22.0f, cy, 1);
+        if (mv->link) {
+            float tw = text_w(F_HINT, mv->link, 0.0f);
+            float g0 = P_X0 + 22.0f + lw + 30.0f, g1 = P_X1 - 22.0f - (rw > 0.0f ? rw + 30.0f : 0.0f);
+            if (tw <= g1 - g0)
+                text(2, F_HINT, (g0 + g1 - tw) * 0.5f, mid(F_HINT, cy), C_DIM, 1.0f, mv->link, 0.0f);
+        }
+    }
     if (mv->ptr_on) {
         /* The pointer's dot, as on the title's menus: white, a dark ring. */
         float px = mv->ptr_x, py = mv->ptr_y;

@@ -3947,6 +3947,7 @@ static int ts2_steady_world(void)
             g_ts2_frame_rate = (float)(*s - '0');
         if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {  /* ... or to see the row without a headset */
             xbox_vr_menu_icon(k_ts2_menu_icon, TS2_MENU_ICON_SIZE);   /* the top bar's mark */
+            xbox_vr_menu_link("github.com/koolandfresh/TimeSplitters-2-VR");  /* the project's home, in the foot */
             xbox_vr_menu_choice("FRAME RATE", &g_ts2_frame_rate, k_ts2_rate_names, 3);
             xbox_vr_menu_rate_choice(&g_ts2_frame_rate, (float)TS2_RATE_STEADY, (float)TS2_RATE_FULL,
                                      (float)TS2_RATE_AUTO);
