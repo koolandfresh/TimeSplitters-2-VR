@@ -17,7 +17,7 @@ recompilation of the Xbox game.
 - Stereo 3D in-game on Quest 3 and Quest 2
 - Motion control for guns, including dual wielding and gun melee
 - Head tracking and room-scale movement
-- Support for 120hz at full speed with many customisation options
+- Support for 120hz at full speed on a Quest 3, with many customisation options to get the performance and look you want
 - Online multiplayer via IP (system link)
 - Dynamic resolution
 - 3D binaural audio
