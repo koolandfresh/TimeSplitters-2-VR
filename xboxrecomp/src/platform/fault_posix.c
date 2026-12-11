@@ -128,6 +128,8 @@ static void on_signal(int sig, siginfo_t *si, void *ucv)
         crash(&f);
     fflush(stdout);
     fflush(stderr);
+    if (f.kind != RECOMP_FAULT_BREAKPOINT)
+        recomp_fault_after_crash();
 
     /* The default action, as if no handler were installed: it is delivered
      * as this handler returns (the signal is blocked while it runs). */

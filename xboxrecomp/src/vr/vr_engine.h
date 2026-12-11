@@ -28,6 +28,10 @@ void xbox_vr_rumble(unsigned port, uint16_t left, uint16_t right);
 /* Android: decide whether this run is a VR one and set the renderer's
  * defaults for it (no window frame cap, no widescreen, the eyes' scale). */
 void xbox_vr_android_early(void *jni_env, void *activity);
+/* Where the game was, for a crash's report: "level 34 (Notre Dame)", or
+ * "no level yet". Reads only what is kept; safe in a signal handler as far
+ * as snprintf is. */
+void xbox_vr_crash_where(char *out, size_t n);
 int  xbox_vr_enabled(void);
 int  xbox_vr_active(void);
 

@@ -109,8 +109,8 @@ static PFN_xrSetColorSpaceFB            p_xrSetColorSpaceFB;
 
 /* ── state ────────────────────────────────────────────────────────────── */
 
-/* SC_MENU: the VR menu's panel, twice as wide as tall (for a wider view; it
- * had shared the wheel's square images). SC_LAYER: the HUD's own layer in
+/* SC_MENU: the VR menu's panel, 1.6 times as wide as tall (VR_MENU_W x
+ * VR_MENU_H; it had shared the wheel's square images). SC_LAYER: the HUD's own layer in
  * single pass (hud_layer_next), made the first time it is wanted; SC_HUD is
  * the replay's HUD panel. SC_BUTTON: the VR menu's button beside the virtual
  * screen (vr_core_screen_button), drawn again only when it lights or goes
@@ -271,6 +271,13 @@ static struct {
     int         menu_live;              /* the menu's panel is one of this title frame's pictures:
                                          * open over a game that goes on (menu_live_begin) */
     int         menu_placed;            /* ... and menu_at is set for this opening */
+    /* Where the grab bar left the panel, from the head (along its right,
+     * up, along its facing, level): each opening puts it there again, until
+     * RECENTRE. menu_move's hand and how far along its ray it holds the bar. */
+    int         menu_off_set;
+    VrV3        menu_off;
+    int         move_hand;
+    double      move_d;
     XrTime      last_display;           /* the last headset frame's predicted display time */
     XrDuration  period;
     XrTime      predicted;              /* the time the next title frame was located for */
@@ -999,7 +1006,7 @@ static int create_session(void)
         !make_chain(&X.chain[SC_SCREEN], 1280, 960) ||
         !make_chain(&X.chain[SC_WHEEL], 1024, 1024) ||
         !make_chain(&X.chain[SC_LENS], 512, 512) ||
-        !make_chain(&X.chain[SC_MENU], 2048, 1024))
+        !make_chain(&X.chain[SC_MENU], 2048, 1280))
         return 0;
     /* The screen's VR menu button (SB_TALL in vr_core.c is its height over
      * its width): without it there is only the two sticks, as before. */
@@ -3468,7 +3475,7 @@ static void present_title_frame(int stereo, const VrWheelView *wv, int dumping)
             continue;
         }
         if (c[i] == &X.chain[SC_BUTTON]) {
-            vr_draw_screen_button(dst[i], cw[i], ch[i], X.chain[SC_MENU].h, X.button_lit);
+            vr_draw_screen_button(dst[i], cw[i], ch[i], vr_draw_menu_scale_size(X.chain[SC_MENU].h), X.button_lit);
             continue;
         }
         if (!straight[i]) {
@@ -4361,12 +4368,150 @@ static void single_pass_frame(int frames)
  * Quest's own menu does, so the app closes the usual way (STOPPING, then
  * EXITING, then the title's frame ends the process, vr_rt_title_frame);
  * ended here if the runtime refuses, or has not answered in 3 s. */
+/* ── the frame rate, a level at a time ───────────────────────────────
+ *
+ * For a test round (scripts/perf_table.py makes a table of it): each
+ * level's title frames in stereo with the menu shut, as a histogram of
+ * their times (a quarter of a millisecond a bucket, to 100 ms), the GPU's
+ * work, the frames that missed the headset's slot (half a slot late or
+ * more: 12.5 ms at 120 Hz), and the worst second (the fewest frames) with
+ * where the player was then. fps is the frames over the time they took
+ * (played), not over the level's time, which counts the menu and the
+ * headset put down too. Written as one [PERF]
+ * line when the level changes, when the headset is put down or the game
+ * quits, and every minute (each line the level so far: the last one
+ * counts). vr_level_stats 0 turns it off. */
+#define LS_BUCKETS 400                  /* 0.25 ms each */
+static struct {
+    int      on, started;
+    unsigned level;                     /* vr_core_levels' last */
+    unsigned levels;                    /* its count, as last seen */
+    double   t0, last_line;             /* the level's start; the last line, s */
+    double   played;                    /* the frames counted: their time, s */
+    char     name[32];                  /* the level's name, as last seen while it was played */
+    unsigned frames, slow;              /* frames counted; those that missed the slot */
+    unsigned hist[LS_BUCKETS + 1];      /* the last: 100 ms or more */
+    double   worst_ms, gpu_sum;
+    float    gpu_max;
+    /* The second now, and the worst whole one: its frames, when, where. */
+    double   sec_t0;
+    unsigned sec_frames;
+    unsigned worst_sec;                 /* frames; 0: none whole yet */
+    double   worst_sec_at;
+    float    worst_pos[3];
+    int      worst_pos_set;
+} LS;
+
+static double ls_pct(double p)
+{
+    unsigned want = (unsigned)(p * (double)LS.frames), n = 0;
+    int k;
+
+    if (!LS.frames)
+        return 0.0;
+    for (k = 0; k <= LS_BUCKETS; k++) {
+        n += LS.hist[k];
+        if (n > want)
+            return (k + 0.5) * 0.25;
+    }
+    return LS_BUCKETS * 0.25;
+}
+
+static void ls_line(const char *why)
+{
+    double secs = now_s() - LS.t0;
+    double slot_ms = X.refresh > 0.0f ? 1000.0 / X.refresh : 1000.0 / 72.0;
+    char where[64] = "";
+
+    if (!LS.on || !LS.started || !LS.frames)
+        return;
+    if (LS.worst_pos_set)
+        snprintf(where, sizeof where, " pos=(%.1f,%.1f,%.1f)", (double)LS.worst_pos[0],
+                 (double)LS.worst_pos[1], (double)LS.worst_pos[2]);
+    LOGF("[PERF] level=%u name=\"%s\" why=%s build=\"%s\" preset=\"%s\" hz=%.0f slot_ms=%.2f secs=%.0f "
+         "played=%.1f frames=%u fps=%.1f p50=%.2f p95=%.2f p99=%.2f worst=%.1f gpu_avg=%.2f gpu_max=%.1f "
+         "slow=%u worst_sec=%u worst_at=%.0f%s\n",
+         LS.level, LS.name, why, recomp_build_name(), vr_core_preset_name(), (double)X.refresh, slot_ms, secs,
+         LS.played, LS.frames, LS.played > 0.0 ? LS.frames / LS.played : 0.0, ls_pct(0.50), ls_pct(0.95),
+         ls_pct(0.99), LS.worst_ms, LS.gpu_sum / LS.frames, (double)LS.gpu_max, LS.slow, LS.worst_sec,
+         LS.worst_sec_at, where);
+    LS.last_line = now_s();
+}
+
+static void ls_start(unsigned level, unsigned levels)
+{
+    int on = LS.on;
+
+    memset(&LS, 0, sizeof LS);
+    LS.on = on;
+    LS.started = 1;
+    LS.level = level;
+    LS.levels = levels;
+    LS.t0 = LS.last_line = LS.sec_t0 = now_s();
+}
+
+/* Each title frame, after its time is known (X.title_dt). */
+static void ls_frame(void)
+{
+    static int read;
+    unsigned last, levels;
+    double now = now_s(), ms;
+    int k;
+
+    if (!read) {
+        read = 1;
+        LS.on = recomp_config_bool("RECOMP_VR_LEVEL_STATS", "vr_level_stats", 1);
+    }
+    if (!LS.on)
+        return;
+    levels = vr_core_levels(&last);
+    if (!LS.started || levels != LS.levels) {
+        ls_line("level");
+        ls_start(last, levels);
+        return;
+    }
+    if (!X.last_stereo || vr_core_menu_open() || X.title_dt <= 0.0 || X.title_dt > 1.0) {
+        LS.sec_t0 = now;                /* a second with the menu up is not a slow second */
+        LS.sec_frames = 0;
+        return;
+    }
+    ms = X.title_dt * 1000.0;
+    k = (int)(ms * 4.0);
+    LS.hist[k < 0 ? 0 : k > LS_BUCKETS ? LS_BUCKETS : k]++;
+    LS.frames++;
+    LS.played += X.title_dt;
+    if (ms > 1.5 * (X.refresh > 0.0f ? 1000.0 / X.refresh : 1000.0 / 72.0))
+        LS.slow++;
+    /* The name while this level is the one played: the next level's is set
+     * before its count changes, so it is not read at the line. */
+    if (last == LS.level && vr_core_level_name()[0])
+        snprintf(LS.name, sizeof LS.name, "%s", vr_core_level_name());
+    if (ms > LS.worst_ms)
+        LS.worst_ms = ms;
+    LS.gpu_sum += X.last_gpu_ms;
+    if (X.last_gpu_ms > LS.gpu_max)
+        LS.gpu_max = X.last_gpu_ms;
+    LS.sec_frames++;
+    if (now - LS.sec_t0 >= 1.0) {
+        if (!LS.worst_sec || LS.sec_frames < LS.worst_sec) {
+            LS.worst_sec = LS.sec_frames;
+            LS.worst_sec_at = LS.sec_t0 - LS.t0;
+            LS.worst_pos_set = vr_core_pos(LS.worst_pos);
+        }
+        LS.sec_t0 = now;
+        LS.sec_frames = 0;
+    }
+    if (now - LS.last_line >= 60.0)
+        ls_line("minute");
+}
+
 static void quit_check(void)
 {
     if (!vr_core_menu_quit())
         return;
     if (X.quit_at <= 0.0) {
         X.quit_at = now_s();
+        ls_line("quit");
         LOGF("[VR] quit game (the VR menu): the session's end asked for\n");
         if (!X.session || XR_FAILED(p_xrRequestExitSession(X.session))) {
             LOGF("[VR] quit game: refused by the runtime; the app ends now\n");
@@ -4392,6 +4537,109 @@ static void quit_check(void)
  * (end_frame), the repeats of a title held to 60 included. The sound plays
  * on. Not seen in a headset when written. */
 
+/* The panel's place: menu_at is the head (or, moved, where the panel's
+ * middle is less `dist` towards the head), level, facing the panel. Flat or
+ * curved, the panel's middle is `dist` along its -z. */
+static void menu_face(VrV3 mid, VrV3 head)
+{
+    float w, h, dist;
+    int curved;
+    VrV3 f = v3_sub(mid, head);
+
+    menu_panel(&w, &h, &dist, &curved);
+    f.y = 0;
+    if (v3_len(f) < 1e-3)
+        f = v3(0, 0, -1);
+    f = v3_norm(f);
+    X.menu_at.p = v3_sub(mid, v3_scale(f, dist));
+    X.menu_at.q = facing(X.menu_at.p, v3_sub(X.menu_at.p, f));
+}
+
+/* As the menu opens: ahead of where the head looks, level; or, once the
+ * grab bar has moved it, where it was left from the head. */
+static void menu_place(VrPose head)
+{
+    VrV3 fwd = q_rotate(head.q, v3(0, 0, -1)), right, mid;
+
+    fwd.y = 0;
+    if (v3_len(fwd) < 1e-3)
+        fwd = v3(0, 0, -1);
+    fwd = v3_norm(fwd);
+    if (!X.menu_off_set) {
+        X.menu_at.p = head.p;
+        X.menu_at.q = facing(head.p, v3_sub(head.p, fwd));
+        return;
+    }
+    right = v3(-fwd.z, 0, fwd.x);
+    mid = v3_add(head.p, v3_add(v3_scale(right, X.menu_off.x),
+                                 v3_add(v3(0, X.menu_off.y, 0), v3_scale(fwd, X.menu_off.z))));
+    menu_face(mid, head.p);
+}
+
+/* Each headset frame the menu shows: the grab bar held (vr_core.c), the
+ * panel goes with the hand -- the bar stays where its ray met it, as far
+ * along the ray, and the panel turns to face the head (level). Let go, its
+ * place from the head is kept for the next opening. RECENTRE puts it back
+ * ahead. */
+static void menu_move(XrTime t)
+{
+    int hand = vr_core_menu_moving();
+    VrPose aim, head;
+    VrV3 dir, mid, grab, fwd, right, rel;
+    float w, h, dist;
+    double below;
+    int curved;
+
+    if (vr_core_menu_place_reset() && X.menu_off_set) {
+        X.menu_off_set = 0;
+        if (locate(X.view, t, &head))
+            menu_place(head);
+        LOGF("[VR] menu: back ahead (recentred)\n");
+    }
+    if (hand < 0 || hand > 1) {
+        X.move_hand = -1;
+        return;
+    }
+    if (!locate(X.aim_space[hand], t, &aim) || !locate(X.view, t, &head))
+        return;
+    menu_panel(&w, &h, &dist, &curved);
+    below = h * (VR_MENU_HANDLE_Y / VR_MENU_H - 0.5);      /* the bar under the middle, m */
+    dir = q_rotate(aim.q, v3(0, 0, -1));
+    if (X.move_hand != hand) {
+        mid = pose_apply(X.menu_at, v3(0, 0, -dist));
+        grab = v3_sub(mid, v3(0, below, 0));
+        X.move_d = v3_len(v3_sub(grab, aim.p));
+        if (X.move_d < 0.2)
+            X.move_d = 0.2;
+        X.move_hand = hand;
+    }
+    grab = v3_add(aim.p, v3_scale(dir, X.move_d));
+    mid = v3_add(grab, v3(0, below, 0));
+    {
+        /* Not nearer the head than 35 cm (level). */
+        VrV3 flat = v3_sub(mid, head.p);
+        double r;
+        flat.y = 0;
+        r = v3_len(flat);
+        if (r < 0.35) {
+            flat = r < 1e-3 ? q_rotate(head.q, v3(0, 0, -1)) : flat;
+            flat.y = 0;
+            flat = v3_scale(v3_norm(flat), 0.35);
+            mid = v3(head.p.x + flat.x, mid.y, head.p.z + flat.z);
+        }
+    }
+    menu_face(mid, head.p);
+    fwd = q_rotate(head.q, v3(0, 0, -1));
+    fwd.y = 0;
+    if (v3_len(fwd) < 1e-3)
+        fwd = v3(0, 0, -1);
+    fwd = v3_norm(fwd);
+    right = v3(-fwd.z, 0, fwd.x);
+    rel = v3_sub(mid, head.p);
+    X.menu_off = v3(v3_dot(rel, right), rel.y, v3_dot(rel, fwd));
+    X.menu_off_set = 1;
+}
+
 /* Each title frame, before it is presented: whether the panel is one of its
  * pictures, and where it stands (as menu_pause places it: ahead of where the
  * head looked as it opened, level). */
@@ -4406,18 +4654,14 @@ static void menu_live_begin(void)
         VrPose head;
         XrTime t = X.predicted ? X.predicted : X.last_display;
         if (t && locate(X.view, t, &head)) {
-            VrV3 fwd = q_rotate(head.q, v3(0, 0, -1));
-            fwd.y = 0;
-            if (v3_len(fwd) < 1e-3)
-                fwd = v3(0, 0, -1);
-            fwd = v3_norm(fwd);
-            X.menu_at.p = head.p;
-            X.menu_at.q = facing(head.p, v3_sub(head.p, fwd));
+            menu_place(head);
             X.menu_placed = 1;
             LOGF("[VR] menu: over the running game, its panel a layer of each frame\n");
         }
     }
     X.menu_live = X.menu_placed;
+    if (X.menu_live)
+        menu_move(X.predicted ? X.predicted : X.last_display);
 }
 
 /* After the title frame was shown: the pointer for the next input, the
@@ -4507,16 +4751,12 @@ static void menu_pause(int stereo)
              * is put ahead of that (end_frame, menu_panel). */
             VrPose head;
             if (locate(X.view, fs.predictedDisplayTime, &head)) {
-                VrV3 fwd = q_rotate(head.q, v3(0, 0, -1));
-                fwd.y = 0;
-                if (v3_len(fwd) < 1e-3)
-                    fwd = v3(0, 0, -1);
-                fwd = v3_norm(fwd);
-                X.menu_at.p = head.p;
-                X.menu_at.q = facing(head.p, v3_sub(head.p, fwd));
+                menu_place(head);
                 placed = 1;
             }
         }
+        if (placed)
+            menu_move(fs.predictedDisplayTime);
         if (fs.shouldRender && placed) {
             VrMenuView mv;
             uint32_t idx;
@@ -4586,7 +4826,10 @@ void vr_rt_title_frame(int frame_whole)
     poll_events();
     quit_check();
     if (!X.running) {
-        /* Nothing paces the title while the headset is off. */
+        /* Nothing paces the title while the headset is off. The level so
+         * far is written once, in case the game is not taken up again. */
+        if (LS.started && LS.last_line < X.last_end)
+            ls_line("paused");
         usleep(16000);
         return;
     }
@@ -4603,6 +4846,7 @@ void vr_rt_title_frame(int frame_whole)
     menu_live_begin();                  /* the VR menu over a game that goes on, if it is open so */
     X.title_frames++;
     report();
+    ls_frame();
 
     if (xbox_vr_single_pass()) {
         /* The headset frames a title frame is shown for, as below -- but

@@ -506,6 +506,7 @@ static void pass_ended(const char *why, int store_c, int store_d);
 static int  begin_rendering(void);
 static int  fdm_ready(uint32_t w, uint32_t h, uint32_t full_w, uint32_t full_h, uint32_t layers);
 static uint32_t g_view_limit;           /* rhi_vulkan_set_view_limit; 0 none */
+static uint32_t g_fdm_n, g_fdm_whole;   /* two-eye passes foveated; left whole as they load (pass_frame) */
 static int      g_fdm_msaa;             /* rhi_vulkan_set_foveation_msaa */
 
 /* An OpenXR runtime making the instance and device (rhi_vulkan_xr.h). Kept
@@ -1584,6 +1585,30 @@ static void scope_close(const char *why)
  * depth, as before. */
 static int g_begin_writes = 1;          /* the draw beginning a scope writes depth or stencil; 1 for any other */
 
+/* Foveation on a pass that loads what is there: off unless
+ * RECOMP_VK_FDM_LOADS=1. The map is drawn into a target as big as the
+ * image (non-subsampled), so a foveated pass's coarse texels are spread
+ * back out to the whole picture as it stores, and a foveated pass that
+ * loads takes the whole picture in first. The scene's first pass clears
+ * and gains; the lights, the pass after them and a scene split by a change
+ * of target load colour and depth, and with the map on them as well the
+ * headset was slower with Foveation Low than Off (measured: at equal
+ * draws, 2 to 4 ms more GPU a title frame, "the lights" 0.2 -> 1.3 ms and
+ * "after the lights" 0.7 -> 1.4, the present 0.2 -> 1.1 ms on the game's
+ * thread). Those passes are drawn whole now. */
+static int fdm_on_loads(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_VK_FDM_LOADS");
+        on = v && *v && strcmp(v, "1") == 0;
+        fprintf(stderr, "[RHI] vulkan: foveation on %s\n", on ? "every two-eye pass, those that load too "
+                "(RECOMP_VK_FDM_LOADS=1)" : "the two-eye passes that begin with a clear; those that load "
+                "what is there are drawn whole (RECOMP_VK_FDM_LOADS=1 puts it on them too)");
+    }
+    return on;
+}
+
 static int depth_keep_on(void)
 {
     static int on = -1;
@@ -1794,10 +1819,17 @@ static int begin_rendering(void)
          * are pipeline state of their own (build_pipeline: the density
          * map's flag, the samples' info). */
         static VkRenderingFragmentDensityMapAttachmentInfoEXT fi;
+        /* ... and only on a pass that begins with a clear (fdm_on_loads):
+         * its colour cleared, or with no colour its depth. */
+        int starts = c ? clear_c : (clear_d & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         V.scope_fdm = 0;
         if (V.view_mask && (!V.scope_msaa || g_fdm_msaa) && !(c ? c->image : d->image)->desc.whole &&
+            V.fdm_want.level > 0 && V.feat_fdm && !starts && !fdm_on_loads()) {
+            g_fdm_whole++;
+        } else if (V.view_mask && (!V.scope_msaa || g_fdm_msaa) && !(c ? c->image : d->image)->desc.whole &&
             fdm_ready(w, h, c ? c->width : d->width, c ? c->height : d->height,
                       c ? c->layers : d->layers)) {
+            g_fdm_n++;
             memset(&fi, 0, sizeof fi);
             fi.sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_INFO_EXT;
             fi.imageView = V.fdm.view;
@@ -2284,11 +2316,11 @@ static void pass_frame(void)
     fprintf(stderr, "[RHI] vulkan passes a frame: %.1f (%.1f on big targets), %.0f draws "
             "(%.1f with no depth kept in a pass without it; not kept: %.1f testing depth, "
             "%.1f stencil, %.1f other views/size/samples, %.1f a clear waiting); "
-            "attachments loaded %.1f, cleared on load %.1f; %.1f MB loaded, %.1f MB stored. "
-            "Ended by: %s\n",
+            "attachments loaded %.1f, cleared on load %.1f; %.1f MB loaded, %.1f MB stored; "
+            "foveated %.1f, left whole as they load %.1f. Ended by: %s\n",
             PS.scopes / n, PS.big / n, PS.draws / n, PS.joined / n, PS.unjoined[0] / n,
             PS.unjoined[1] / n, PS.unjoined[2] / n, PS.unjoined[3] / n, PS.loads / n, PS.clears / n,
-            PS.mb_loaded / n, PS.mb_stored / n, o ? line : "nothing");
+            PS.mb_loaded / n, PS.mb_stored / n, g_fdm_n / n, g_fdm_whole / n, o ? line : "nothing");
     memset(PS.unjoined, 0, sizeof PS.unjoined);
     /* The depth kept (scope_close's notes): what it saved, how often a
      * kept pass had to end for a write, and what depth is still stored for
@@ -2333,6 +2365,7 @@ static void pass_frame(void)
     memset(PS.site, 0, sizeof PS.site);
     PS.nsite = 0;
     PS.scopes = PS.big = PS.loads = PS.clears = PS.draws = PS.joined = PS.frames = 0;
+    g_fdm_n = g_fdm_whole = 0;
     PS.mb_loaded = PS.mb_stored = 0.0;
 }
 

@@ -333,6 +333,7 @@ static struct VrCoreState {
     double  vis_bright, vis_contrast, vis_colour, vis_gamma, vis_warmth;
     double  vig;                        /* how much of it now, 0..1 (eased) */
     int     screen_dpad;                /* xbox_vr_set_screen_dpad: the off hand's stick is the d-pad on the screen */
+    int     title_menu;                 /* xbox_vr_set_title_menu: the title's menu over the stereo view */
     int     glow_ztest;                 /* glows hidden by what is in front of them, per eye */
     double  flick_pitch, flick_t, flick_next;
     double  flick_at;                   /* a flick seen, its reload waiting (FLICK_WAIT_S); 0 none */
@@ -870,7 +871,7 @@ int xbox_vr_take_punch(void)
     int h = S.punch_hand;
 
     S.punch_hand = 0;
-    if (!h || !S.punch || S.menu_open || S.now - S.punch_at > 0.25)
+    if (!h || !S.punch || S.menu_open || S.title_menu || S.now - S.punch_at > 0.25)
         return 0;
     return h;                           /* XBOX_VR_HAND_LEFT + 1 or XBOX_VR_HAND_RIGHT + 1 */
 }
@@ -880,7 +881,7 @@ int xbox_vr_take_swing(void)
     int h = S.swing_hand;
 
     S.swing_hand = 0;
-    if (!h || !S.punch || S.menu_open || S.now - S.swing_at > 0.25)
+    if (!h || !S.punch || S.menu_open || S.title_menu || S.now - S.swing_at > 0.25)
         return 0;
     return h;
 }
@@ -1106,6 +1107,8 @@ void vr_core_set_views(const VrViews *v)
 }
 
 static int bound(int control) { return S.bind[control]; }
+static int crouch_swapped(void);            /* SWAP CROUCH AND USE (below, with RESET CONTROLS) */
+static void crouch_swap_set(int on);
 
 /* X and Y (their defaults, not the player's) never press what A or B now
  * press for the title: a profile with the next weapon on the pad's B had
@@ -1419,33 +1422,65 @@ int vr_core_ring_pose(VrV3 *middle, VrV3 *head, float *size)
 
 /* P_TITLE2 to P_TITLE4 are more pages of the title's, each shown only
  * once the title names it (xbox_vr_title_page_at). The tabs go in this
- * order, in groups (a line between them on the rail): setting up VR, then
- * the game's own, then DEVELOPER (P_TESTS), shown only with vr_dev_menu=1.
- * For a release VISUALS went into GRAPHICS (the old PERFORMANCE) and the
- * CONTROLS page went: remapping is gone from the menu, its button test and
- * reset are on DEVELOPER. */
-enum { P_GAME, P_GUN, P_HUD, P_PERF, P_PLAY, P_TITLE, P_TITLE2, P_TITLE3, P_TITLE4, P_NET,
-       P_SAVES, P_ABOUT, P_TESTS, P_COUNT };
+ * order, in three groups (a heading on the rail above each): SETUP (setting
+ * up VR), GAME (the game's own pages) and INFO (ABOUT, and DEVELOPER
+ * (P_TESTS), shown only with vr_dev_menu=1). The old GENERAL page was split
+ * into COMFORT, CONTROLS, AUDIO and MENU & SCREEN; its RECENTRE, SCREENSHOT
+ * and QUIT, with RESUME, are on every page now, in the panel's bars. A
+ * page's lock is a bit by this order (vr_page_locks2; page_locks_from_old). */
+enum { P_GAME, P_CONTROLS, P_GUN, P_HUD, P_PERF, P_AUDIO, P_SCREEN, P_PLAY, P_TITLE, P_TITLE2, P_TITLE3,
+       P_TITLE4, P_NET, P_SAVES, P_ABOUT, P_TESTS, P_COUNT };
 static const char *const k_page_names[P_COUNT] = {
-    [P_GAME] = "General", [P_GUN] = "Gun", [P_HUD] = "HUD", [P_PERF] = "Graphics",
-    [P_PLAY] = "Gameplay", [P_TITLE] = "Extras", [P_TITLE2] = "Extras 2", [P_TITLE3] = "Extras 3",
+    [P_GAME] = "Comfort", [P_CONTROLS] = "Controls", [P_GUN] = "Weapons", [P_HUD] = "HUD",
+    [P_PERF] = "Graphics", [P_AUDIO] = "Audio", [P_SCREEN] = "Menu & screen",
+    [P_PLAY] = "Rules", [P_TITLE] = "Extras", [P_TITLE2] = "Extras 2", [P_TITLE3] = "Extras 3",
     [P_TITLE4] = "Extras 4", [P_NET] = "Network", [P_SAVES] = "Saves", [P_ABOUT] = "About",
     [P_TESTS] = "Developer"
 };
-/* What each page holds, beside its name. */
+/* What each page holds, under its name. */
 static const char *const k_page_about[P_COUNT] = {
-    [P_GAME] = "Movement, comfort, this menu", [P_GUN] = "Where it sits, handling, the scope",
-    [P_HUD] = "The game's own displays, on you", [P_PERF] = "Performance, sharpness, lighting, picture",
-    [P_PLAY] = "The game's own rules", [P_TITLE] = "The game's own extras",
-    [P_TITLE2] = "The game's own extras", [P_TITLE3] = "The game's own extras",
-    [P_TITLE4] = "The game's own extras", [P_NET] = "System Link with others",
-    [P_SAVES] = "On the headset: delete, back up", [P_ABOUT] = "This build",
-    [P_TESTS] = "Tests and measurements"
+    [P_GAME] = "How you turn, move and crouch. Pick what feels right before you play.",
+    [P_CONTROLS] = "Which hand holds the gun, what the buttons do, and how the controllers rumble.",
+    [P_GUN] = "Where the gun sits in your hand, how guns handle, and the scope.",
+    [P_HUD] = "The game's own displays, moved onto you: on the gun, on the wrist, and ahead.",
+    [P_PERF] = "How sharp the picture is against how hard the headset works. Start with a preset.",
+    [P_AUDIO] = "Volume, sound around you, and subtitles.",
+    [P_SCREEN] = "This menu's panel, and the big screen that menus, loading and cutscenes play on.",
+    [P_PLAY] = "The game's own rules.", [P_TITLE] = "The game's own extras.",
+    [P_TITLE2] = "The game's own extras.", [P_TITLE3] = "The game's own extras.",
+    [P_TITLE4] = "The game's own extras.", [P_NET] = "Play with others on your network.",
+    [P_SAVES] = "The game's saves on this headset: delete, restore, back up.",
+    [P_ABOUT] = "Which build this is, and when it was made.",
+    [P_TESTS] = "Tests, measurements and the renderer's experiments."
 };
-/* The group a page's tab is in: a line on the rail above the first of each. */
+static const char *const k_group_names[3] = { "SETUP", "GAME", "INFO" };
+/* The group a page's tab is in: a heading on the rail above the first of each. */
 static int page_group(int p)
 {
     return p == P_TESTS || p == P_ABOUT ? 2 : p >= P_PLAY ? 1 : 0;
+}
+
+/* The pages' locks as kept before the pages were split (vr_page_locks: a bit
+ * by the old order, GENERAL GUN HUD GRAPHICS GAMEPLAY EXTRAS x4 NETWORK
+ * SAVES ABOUT DEVELOPER) in this order: GENERAL's lock on each page it
+ * became. */
+static unsigned page_locks_from_old(unsigned old)
+{
+    static const int k_old[13][4] = {
+        { P_GAME, P_CONTROLS, P_AUDIO, P_SCREEN }, { P_GUN, -1, -1, -1 }, { P_HUD, -1, -1, -1 },
+        { P_PERF, -1, -1, -1 }, { P_PLAY, -1, -1, -1 }, { P_TITLE, -1, -1, -1 }, { P_TITLE2, -1, -1, -1 },
+        { P_TITLE3, -1, -1, -1 }, { P_TITLE4, -1, -1, -1 }, { P_NET, -1, -1, -1 }, { P_SAVES, -1, -1, -1 },
+        { P_ABOUT, -1, -1, -1 }, { P_TESTS, -1, -1, -1 }
+    };
+    unsigned out = 0;
+    int b, k;
+
+    for (b = 0; b < 13; b++)
+        if ((old >> b) & 1u)
+            for (k = 0; k < 4; k++)
+                if (k_old[b][k] >= 0)
+                    out |= 1u << k_old[b][k];
+    return out;
 }
 
 /* What this build is, in a line: the panel's foot, on every page. The
@@ -1480,7 +1515,7 @@ static void build_line(char *out, size_t n)
 /* ... and what it asks to be called (vr_core_set_net_hooks). */
 static void (*g_net_tick)(void), (*g_net_closed)(void), (*g_net_kept)(void);
 static int (*g_net_live)(void);
-static char g_title_page[TITLE_PAGES][14], g_title_page_about[TITLE_PAGES][48];
+static char g_title_page[TITLE_PAGES][14], g_title_page_about[TITLE_PAGES][120];
 
 static int title_page_of(int p)
 {
@@ -1500,11 +1535,12 @@ static const char *page_about(int p)
     return k >= 0 && g_title_page[k][0] ? g_title_page_about[k] : k_page_about[p];
 }
 
-/* Whether a page has a tab: the title's second to fourth only once named;
- * DEVELOPER only with vr_dev_menu=1. */
+/* Whether a page has a tab: the title's pages only once named; DEVELOPER
+ * only with vr_dev_menu=1. */
 static int page_shown(int p)
 {
-    return p >= 0 && p < P_COUNT && (p != P_TESTS || S.dev_menu) && (p != P_TITLE2 || g_title_page[1][0]) &&
+    return p >= 0 && p < P_COUNT && (p != P_TESTS || S.dev_menu) && (p != P_TITLE || g_title_page[0][0]) &&
+           (p != P_TITLE2 || g_title_page[1][0]) &&
            (p != P_TITLE3 || g_title_page[2][0]) && (p != P_TITLE4 || g_title_page[3][0]) &&
            (p != P_NET || g_title_page[VR_NET_PAGE][0]);
 }
@@ -1564,12 +1600,17 @@ enum {
     I_MENU_SHAPE, I_MENU_DIST, I_MENU_SIZE, I_STEPS, I_EARS, I_ROOM,
     I_HAND, I_SCREEN_DIST, I_SCREEN_SIZE, I_ADVANCED, I_ADV_MORE, I_SW_MODE, I_HUD_LAYER,
     I_PAGE_LOCK, I_PAGE_DEFAULTS,      /* the two buttons at the top of every page */
+    I_SWAP_CROUCH,                     /* SWAP CROUCH AND USE */
     I_TITLE = 100,                     /* + a title option, TITLE_OPTS of them */
     I_PERF_EYES = I_TITLE + TITLE_OPTS, I_PERF_TIME, I_PERF_RATE, I_PLAY_NONE,   /* shown, not picked */
     I_SAVE_INFO, I_SAVES_HINT,
     I_ABOUT_NAME, I_ABOUT_BY, I_ABOUT_VERSION, I_ABOUT_COMMIT, I_ABOUT_BUILT,   /* ABOUT: this build */
+    I_ABOUT_CRASH,                      /* ABOUT: the last run crashed (RECOMP_LAST_CRASH) */
     I_HEADER,
-    I_INFO                              /* + a Touch control */
+    I_INFO,                             /* + a Touch control */
+    I_SEC_MORE = I_INFO + 16,           /* + a section: its "Show N more" (page_items) */
+    I_SEC_MORE_END = I_SEC_MORE + 31,
+    I_COLLECT_LOGS                      /* ABOUT: the logs into one folder (vr_saves_collect_logs) */
 };
 
 /* The Touch controls, as the button test names them. */
@@ -1954,7 +1995,12 @@ static void menu_store_apply(void)
                                  30.0, 110.0);
     S.menu_adv = (int)menu_store_num("RECOMP_VR_MENU_ADVANCED", "vr_menu_advanced", S.menu_adv) ? 1 : 0;
     S.dev_menu = (int)menu_store_num("RECOMP_VR_DEV_MENU", "vr_dev_menu", S.dev_menu) ? 1 : 0;
-    S.page_locks = (unsigned)menu_store_num(NULL, "vr_page_locks", (double)S.page_locks);
+    /* By the pages' order now (vr_page_locks2), else as kept by the old
+     * order and moved over (page_locks_from_old). */
+    if (menu_store_get("vr_page_locks2"))
+        S.page_locks = (unsigned)menu_store_num(NULL, "vr_page_locks2", (double)S.page_locks);
+    else if (menu_store_get("vr_page_locks"))
+        S.page_locks = page_locks_from_old((unsigned)menu_store_num(NULL, "vr_page_locks", 0.0));
     /* The research switch (recomp_env.txt) wins over a stored choice, as
      * RECOMP_VR_SPACEWARP does; the menu still turns it off and on during
      * the session. */
@@ -2197,6 +2243,62 @@ void xbox_vr_heavy_level(unsigned level)
     g_levels++;
 }
 
+static char g_level_name[32];
+static float g_pos[3];
+static int g_pos_set;
+
+void xbox_vr_level_name(const char *name)
+{
+    snprintf(g_level_name, sizeof g_level_name, "%s", name ? name : "");
+}
+
+void xbox_vr_note_pos(float x, float y, float z)
+{
+    g_pos[0] = x;
+    g_pos[1] = y;
+    g_pos[2] = z;
+    g_pos_set = 1;
+}
+
+const char *vr_core_level_name(void)
+{
+    return g_level_name;
+}
+
+int vr_core_pos(float out[3])
+{
+    out[0] = g_pos[0];
+    out[1] = g_pos[1];
+    out[2] = g_pos[2];
+    return g_pos_set;
+}
+
+void xbox_vr_crash_where(char *out, size_t n)
+{
+    if (!g_levels)
+        snprintf(out, n, "no level yet");
+    else if (g_level_name[0])
+        snprintf(out, n, "level %u (%s)", g_level_last, g_level_name);
+    else
+        snprintf(out, n, "level %u", g_level_last);
+}
+
+/* The graphics preset in use, by name: a headset's or the player's own
+ * (a slot), else "custom". */
+const char *vr_core_preset_name(void)
+{
+    int at = perf_at(S.perf_preset);
+
+    if (at >= 0)
+        return k_perf[at].name;
+    if (S.perf_preset >= PERF_SLOT0 && S.perf_preset < PERF_CUSTOM) {
+        static char mine[24];
+        snprintf(mine, sizeof mine, "My preset %d", S.perf_preset - PERF_SLOT0 + 1);
+        return mine;
+    }
+    return "Custom";
+}
+
 unsigned vr_core_levels(unsigned *last)
 {
     if (last)
@@ -2373,7 +2475,7 @@ static void menu_store_save(const char *why)
             S.left_handed, (double)S.screen_dist, (double)S.screen_deg, S.menu_adv);
     if (S.dev_menu)
         fprintf(fp, "vr_dev_menu=1\n");     /* set by hand: kept while it is on */
-    fprintf(fp, "vr_page_locks=%u\n", S.page_locks);
+    fprintf(fp, "vr_page_locks2=%u\n", S.page_locks);
     fprintf(fp, "vr_spacewarp=%d\nvr_dynres=%d\n", S.spacewarp, S.dynres);
     fprintf(fp, "vr_haze=%d\nvr_lights_half=%d\n", S.haze, S.lights_half);
     fprintf(fp, "render_thread=%d\n", S.render_thread);
@@ -2442,6 +2544,10 @@ static int row_where(int page)
         return 2 + page;
     switch (page) {
     case XBOX_VR_PAGE_GENERAL:  return PLAY_AT + P_GAME;
+    case XBOX_VR_PAGE_CONTROLS: return PLAY_AT + P_CONTROLS;
+    case XBOX_VR_PAGE_WEAPONS:  return PLAY_AT + P_GUN;
+    case XBOX_VR_PAGE_AUDIO:    return PLAY_AT + P_AUDIO;
+    case XBOX_VR_PAGE_SCREEN:   return PLAY_AT + P_SCREEN;
     case XBOX_VR_PAGE_HUD:      return PLAY_AT + P_HUD;
     case XBOX_VR_PAGE_GAMEPLAY: return 1;
     case XBOX_VR_PAGE_SAVES:    return PLAY_AT + P_SAVES;
@@ -2684,6 +2790,40 @@ void xbox_vr_row_help(const char *label, const char *text)
         snprintf(g_row_help[i].label, sizeof g_row_help[i].label, "%s", label);
     }
     g_row_help[i].text = text;
+}
+
+/* What a row of the title's is called in the menu (xbox_vr_row_name): by
+ * label, asked for before or after the row is added; the label stays its
+ * key in vr_menu.conf. */
+static struct { char label[16]; const char *name; } g_row_name[TITLE_OPTS];
+static int g_row_names;
+
+void xbox_vr_row_name(const char *label, const char *name)
+{
+    int i;
+
+    if (!label)
+        return;
+    for (i = 0; i < g_row_names; i++)
+        if (!strcmp(g_row_name[i].label, label))
+            break;
+    if (i == g_row_names) {
+        if (g_row_names == TITLE_OPTS)
+            return;
+        g_row_names++;
+        snprintf(g_row_name[i].label, sizeof g_row_name[i].label, "%s", label);
+    }
+    g_row_name[i].name = name;
+}
+
+static const char *title_row_name(const char *label)
+{
+    int i;
+
+    for (i = 0; i < g_row_names; i++)
+        if (!strcmp(g_row_name[i].label, label) && g_row_name[i].name)
+            return g_row_name[i].name;
+    return label;
 }
 
 /* Rows out of use for now (xbox_vr_row_lock): by label, asked for before
@@ -2986,20 +3126,19 @@ static int touch_control(int q)
     }
 }
 
-/* Which rows are the finer ones, shown only with ADVANCED SETTINGS on (a
- * release's menu): what most players never need to touch, the presets and
- * the first rows of each card having set it already. */
+/* Which rows are the finer ones, folded under their section's "Show N
+ * more" (page_items): what most players never need to touch, the presets
+ * and the first rows of each section having set it already. A section is
+ * never all of them (MY PRESETS, PERFORMANCE NOW, BIG SCREEN show). */
 static int item_advanced(int item)
 {
     switch (item) {
-    case I_CROUCH_DEPTH: case I_MENU_DIST: case I_MENU_SHAPE: case I_SCREEN_DIST: case I_SCREEN_SIZE:
-    case I_SPREAD: case I_GUN_SWAY: case I_ARM_SWAY: case I_SCOPE_SIZE: case I_SCOPE_UP: case I_SCOPE_BACK:
+    case I_CROUCH_DEPTH:
+    case I_SPREAD: case I_GUN_SWAY: case I_ARM_SWAY:
     case I_WRIST_ALONG: case I_WRIST_OUT: case I_WRIST_SIDE:
     case I_DYNRES: case I_ANISO: case I_FOVEATION: case I_SUPERSAMPLE: case I_SHARPEN:
     case I_GLOWS: case I_LIGHT_POOLS: case I_LIGHT_SHADOWS: case I_AO:
     case I_VIS_CONTRAST: case I_VIS_COLOUR: case I_VIS_WARMTH: case I_HAZE:
-    case I_PERF_SLOT: case I_PERF_LOAD: case I_PERF_SAVE:
-    case I_PERF_EYES: case I_PERF_TIME: case I_PERF_RATE:
         return 1;
     default:
         return item >= I_TITLE && item < I_TITLE + g_title_opts && g_title_opt[item - I_TITLE].adv;
@@ -3007,20 +3146,37 @@ static int item_advanced(int item)
 }
 
 /* A page's rows as they are listed (page_items): the rows, the heading
- * above each, the heading the next row takes, and the advanced rows met --
- * all of them, and those left out with ADVANCED SETTINGS off. */
+ * above each, the heading the next row takes, and the advanced rows met.
+ * Each heading starts a section (numbered in the page's order, sec_k); a
+ * section's advanced rows are folded away until its "Show N more" button
+ * (I_SEC_MORE + sec_k, after its rows) opens it (g_sec_open). */
+#define SECTIONS_MAX 32
 typedef struct {
     int *it;
     const char **sec;
     int n;
     const char *head;
     int adv_rows, adv_hidden;
+    int page, sec_k;                    /* the section being listed */
+    int sec_adv;                        /* ... its advanced rows */
+    int all;                            /* every row, folded or not (PAGE DEFAULTS) */
 } RowList;
 static int g_page_adv_hidden;           /* the last page listed: its advanced rows left out */
+static unsigned g_sec_open[P_COUNT];    /* each page's sections opened by "Show N more", by bit */
+static int g_sec_adv[SECTIONS_MAX];     /* the last page listed: each section's advanced rows */
+static int g_list_all;                  /* page_items lists folded rows too */
+
+/* The rows a page can hold, less the three of the top bar after them. */
+#define ROWS_LISTED (VR_MENU_ROWS - 3)
+
+static int sec_folded(const RowList *r)
+{
+    return !r->all && r->sec_k < SECTIONS_MAX && !((g_sec_open[r->page] >> r->sec_k) & 1u);
+}
 
 static void rl_add(RowList *r, int item)
 {
-    if (r->n >= VR_MENU_ROWS - 1)
+    if (r->n >= ROWS_LISTED)
         return;
     if (item >= I_TITLE && item < I_TITLE + g_title_opts) {
         int t = item - I_TITLE;
@@ -3029,7 +3185,8 @@ static void rl_add(RowList *r, int item)
     }
     if (item_advanced(item)) {
         r->adv_rows++;
-        if (!S.menu_adv) {
+        r->sec_adv++;
+        if (sec_folded(r)) {
             r->adv_hidden++;
             return;                     /* the heading waits for the next row shown */
         }
@@ -3040,12 +3197,37 @@ static void rl_add(RowList *r, int item)
     r->it[r->n++] = item;
 }
 
+/* The section listed ends: its "Show N more" (or "Show fewer") button after
+ * its rows, if it has advanced rows -- under its heading when every row of
+ * it is folded away. */
+static void rl_end_section(RowList *r)
+{
+    if (r->sec_k < SECTIONS_MAX) {
+        g_sec_adv[r->sec_k] = r->sec_adv;
+        if (r->sec_adv && !r->all && r->n < ROWS_LISTED) {
+            if (r->sec)
+                r->sec[r->n] = r->head;
+            r->head = NULL;
+            r->it[r->n++] = I_SEC_MORE + r->sec_k;
+        }
+    }
+    r->sec_adv = 0;
+}
+
+/* A heading: the section before ends, and the next row shown starts this one. */
+static void rl_head(RowList *r, const char *h)
+{
+    rl_end_section(r);
+    r->sec_k++;
+    r->head = h;
+}
+
 static const char *title_head(int t)
 {
     return g_title_opt[t].heading ? g_title_opt[t].heading : "";
 }
 
-/* The title's rows at `where` under heading h, into the card being listed. */
+/* The title's rows at `where` under heading h, into the section being listed. */
 static void rl_title_in(RowList *r, int where, const char *h)
 {
     int t;
@@ -3054,9 +3236,9 @@ static void rl_title_in(RowList *r, int where, const char *h)
             rl_add(r, I_TITLE + t);
 }
 
-/* The title's rows at `where` as cards of their own, a card a heading, in
- * the order the headings first came; not those under a heading in `skip`
- * (NULL-terminated, or NULL), which the page has put in cards of its own. */
+/* The title's rows at `where` as sections of their own, a section a heading,
+ * in the order the headings first came; not those under a heading in `skip`
+ * (NULL-terminated, or NULL), which the page has put in sections of its own. */
 static void rl_title_cards(RowList *r, int where, const char *const *skip)
 {
     int t, u, k;
@@ -3065,13 +3247,13 @@ static void rl_title_cards(RowList *r, int where, const char *const *skip)
         int first = g_title_opt[t].play == where;
         for (u = 0; first && u < t; u++)
             if (g_title_opt[u].play == where && !strcmp(title_head(u), h))
-                first = 0;              /* this heading's card is listed */
+                first = 0;              /* this heading's section is listed */
         for (k = 0; first && skip && skip[k]; k++)
             if (!strcmp(skip[k], h))
                 first = 0;
         if (!first)
             continue;
-        r->head = h;
+        rl_head(r, h);
         rl_title_in(r, where, h);
     }
 }
@@ -3088,50 +3270,57 @@ static int title_rate_row(void)
 }
 
 /* A page's rows, in the order the stick walks them, and the heading above
- * each (sec, NULL where there is none). RESUME is last on every page: the
- * menu draws it at the foot of the rail of pages. With ADVANCED SETTINGS
- * off the finer rows are left out (item_advanced), and a page that has any
- * ends with the row that shows them. */
+ * each (sec, NULL where there is none): the rail of pages (I_PAGE); the bar
+ * of page actions, which stays put as the sections scroll (PAGE LOCK, PAGE
+ * DEFAULTS, QUIT GAME); the page's sections; and last the top bar's
+ * RECENTRE, SCREENSHOT and RESUME (where the menu opens). Every page has the
+ * bars' rows, so nothing is on one page alone that should be on all. */
 static int page_items(int page, int *it, const char **sec)
 {
-    RowList r = { it, sec, 0, NULL, 0, 0 };
+    RowList r;
     int t, top;
 
-#define HEAD(h) (r.head = (h))
+    memset(&r, 0, sizeof r);
+    r.it = it;
+    r.sec = sec;
+    r.page = page >= 0 && page < P_COUNT ? page : 0;
+    r.all = g_list_all;
+#define HEAD(h) rl_head(&r, (h))
 #define ADD(i) rl_add(&r, (i))
     ADD(I_PAGE);
-    /* PAGE LOCK and PAGE DEFAULTS, side by side above the page's own rows
-     * (so that a row is not changed by accident). */
-    HEAD("");
-    ADD(I_PAGE_LOCK); ADD(I_PAGE_DEFAULTS);
+    ADD(I_PAGE_LOCK); ADD(I_PAGE_DEFAULTS); ADD(I_QUIT);
     top = r.n;
     switch (page) {
     case P_GAME: {
-        static const char *const own[] = { "MOVEMENT & COMFORT", "SOUND", NULL };
-        HEAD("MOVEMENT & COMFORT");
-        ADD(I_SNAP); ADD(I_TURN_SPEED); ADD(I_VIGNETTE); ADD(I_STEPS); ADD(I_CROUCH);
-        rl_title_in(&r, PLAY_AT + P_GAME, "MOVEMENT & COMFORT");
+        static const char *const own[] = { "CROUCHING", NULL };
+        HEAD("TURNING");
+        ADD(I_SNAP); ADD(I_TURN_SPEED); ADD(I_VIGNETTE);
+        HEAD("MOVING");
+        ADD(I_STEPS);
+        HEAD("CROUCHING");              /* then the title's own crouching rows (its crouch button) */
+        ADD(I_CROUCH);
+        rl_title_in(&r, PLAY_AT + P_GAME, "CROUCHING");
         ADD(I_CROUCH_DEPTH);
+        rl_title_cards(&r, PLAY_AT + P_GAME, own);
+        break;
+    }
+    case P_CONTROLS: {
+        static const char *const own[] = { "HANDS", NULL };
         HEAD("HANDS");
-        ADD(I_HAND); ADD(I_HAPTICS);
-        HEAD("SOUND");                  /* 3D SOUND, ROOM ECHO, then the title's own sound rows */
-        ADD(I_EARS); ADD(I_ROOM);
-        rl_title_in(&r, PLAY_AT + P_GAME, "SOUND");
-        rl_title_cards(&r, PLAY_AT + P_GAME, own);      /* the title's own other cards */
-        HEAD("MENU PANEL");
-        ADD(I_MENU_SIZE); ADD(I_MENU_DIST); ADD(I_MENU_SHAPE);
-        HEAD("VIRTUAL SCREEN");
-        ADD(I_SCREEN_DIST); ADD(I_SCREEN_SIZE);
-        HEAD("");
-        ADD(I_ADVANCED); ADD(I_RECENTRE); ADD(I_SHOT); ADD(I_QUIT);
+        ADD(I_HAND); ADD(I_SWAP_CROUCH); ADD(I_HAPTICS);
+        rl_title_in(&r, PLAY_AT + P_CONTROLS, "HANDS");
+        rl_title_cards(&r, PLAY_AT + P_CONTROLS, own);
+        HEAD("BUTTONS");
+        ADD(I_BUTTON_TEST); ADD(I_RESET_BINDS);
         break;
     }
     case P_GUN:
-        HEAD("POSITION");
+        HEAD("POSITION IN HAND");
         ADD(I_GUN_SCALE); ADD(I_GUN_FWD); ADD(I_GUN_UP); ADD(I_GUN_RIGHT);
         HEAD("HANDLING");
         ADD(I_TWO_HAND); ADD(I_BREATH); ADD(I_LASER); ADD(I_FLICK); ADD(I_PUNCH); ADD(I_GUN_MELEE);
         ADD(I_SPREAD); ADD(I_GUN_SWAY); ADD(I_ARM_SWAY);
+        rl_title_cards(&r, PLAY_AT + P_GUN, NULL);     /* the title's own: throwing, reloading */
         HEAD("SCOPE");
         ADD(I_SCOPE_SIZE); ADD(I_SCOPE_UP); ADD(I_SCOPE_BACK);
         break;
@@ -3139,7 +3328,7 @@ static int page_items(int page, int *it, const char **sec)
         static const char *const own[] = { "AHEAD", NULL };
         /* The title's own HUD where it is wanted: each hand's ammo counter
          * on its gun, the rest on a plane ahead. */
-        HEAD("ON THE GUNS");
+        HEAD("ON THE GUN");
         ADD(I_GUN_AMMO); ADD(I_AMMO_SIZE);
         if (S.wrist_slot[0].on || S.wrist_slot[1].on) {
             /* Only when the title puts something there. */
@@ -3155,7 +3344,7 @@ static int page_items(int page, int *it, const char **sec)
                 ADD(I_WRIST_HAND1);
             ADD(I_WRIST_LOWERED); ADD(I_WRIST_ALONG); ADD(I_WRIST_OUT); ADD(I_WRIST_SIDE);
         }
-        HEAD("AHEAD");
+        HEAD("AHEAD OF YOU");
         ADD(I_HUD_DIST);
         rl_title_in(&r, PLAY_AT + P_HUD, "AHEAD");
         rl_title_cards(&r, PLAY_AT + P_HUD, own);
@@ -3180,8 +3369,24 @@ static int page_items(int page, int *it, const char **sec)
         ADD(I_VIS_WARMTH); ADD(I_HAZE);
         HEAD("MY PRESETS");
         ADD(I_PERF_SLOT); ADD(I_PERF_LOAD); ADD(I_PERF_SAVE);
-        HEAD("NOW");
+        HEAD("PERFORMANCE NOW");
         ADD(I_PERF_EYES); ADD(I_PERF_TIME); ADD(I_PERF_RATE);
+        break;
+    case P_AUDIO: {
+        static const char *const own[] = { "VOLUME", NULL };
+        HEAD("VOLUME");                 /* the title's own volumes */
+        rl_title_in(&r, PLAY_AT + P_AUDIO, "VOLUME");
+        HEAD("SOUND AROUND YOU");
+        ADD(I_EARS); ADD(I_ROOM);
+        rl_title_cards(&r, PLAY_AT + P_AUDIO, own);    /* its other sound rows: subtitles */
+        break;
+    }
+    case P_SCREEN:
+        HEAD("THIS MENU");
+        ADD(I_MENU_SIZE); ADD(I_MENU_DIST); ADD(I_MENU_SHAPE);
+        HEAD("BIG SCREEN");
+        ADD(I_SCREEN_DIST); ADD(I_SCREEN_SIZE);
+        rl_title_cards(&r, PLAY_AT + P_SCREEN, NULL);
         break;
     case P_PLAY:
     case P_TITLE:
@@ -3196,9 +3401,9 @@ static int page_items(int page, int *it, const char **sec)
         }
         break;
     case P_SAVES:
-        HEAD("ON THE HEADSET");
+        HEAD("SAVES ON THIS HEADSET");
         ADD(I_SAVE_PICK); ADD(I_SAVE_INFO); ADD(I_SAVE_DELETE);
-        HEAD("DELETED");
+        HEAD("DELETED SAVES");
         ADD(I_TRASH_PICK); ADD(I_TRASH_RESTORE);
         HEAD("BACKUPS");
         ADD(I_BACKUP_NOW); ADD(I_BACKUP_PICK); ADD(I_BACKUP_RESTORE);
@@ -3212,12 +3417,16 @@ static int page_items(int page, int *it, const char **sec)
         if (recomp_build_by()[0])
             ADD(I_ABOUT_BY);
         ADD(I_ABOUT_VERSION); ADD(I_ABOUT_COMMIT); ADD(I_ABOUT_BUILT);
+        HEAD("IF SOMETHING GOES WRONG");
+        if (getenv("RECOMP_LAST_CRASH"))
+            ADD(I_ABOUT_CRASH);
+        ADD(I_COLLECT_LOGS);
         break;
     case P_TESTS:
-        /* DEVELOPER (vr_dev_menu=1): the old TESTS page, the CONTROLS
-         * page's button test and reset, and SpaceWarp's motion modes. */
+        /* DEVELOPER (vr_dev_menu=1): the old TESTS page and SpaceWarp's
+         * motion modes. */
         HEAD("TOOLS");
-        ADD(I_BUTTON_TEST); ADD(I_RESET_BINDS); ADD(I_PERF_MEASURE);
+        ADD(I_PERF_MEASURE);
         HEAD("THE GAME'S TESTS");
         for (t = 0; t < g_title_opts; t++)
             if (!g_title_opt[t].play && t != title_rate_row())
@@ -3233,19 +3442,39 @@ static int page_items(int page, int *it, const char **sec)
         ADD(I_CPU); ADD(I_GPU);
         break;
     }
+    rl_end_section(&r);
     g_page_adv_hidden = r.adv_hidden;
-    if (r.adv_rows && page != P_GAME) {
-        /* The page's own way to the rows left out (GENERAL has the switch
-         * itself). */
-        HEAD("");
-        ADD(I_ADV_MORE);
-    }
 #undef ADD
 #undef HEAD
-    if (sec)
-        sec[r.n] = NULL;
-    it[r.n++] = I_RESUME;
+    {
+        static const int bar[3] = { I_RECENTRE, I_SHOT, I_RESUME };
+        int k;
+        for (k = 0; k < 3; k++) {
+            if (sec)
+                sec[r.n] = NULL;
+            it[r.n++] = bar[k];
+        }
+    }
     return r.n;
+}
+
+/* A section's "Show N more" pressed: its rows unfolded, or folded again,
+ * about the button, which stays highlighted. */
+static void sec_more_toggle(int k)
+{
+    int it[VR_MENU_ROWS], n, j;
+
+    if (k < 0 || k >= SECTIONS_MAX || S.menu_page < 0 || S.menu_page >= P_COUNT)
+        return;
+    g_sec_open[S.menu_page] ^= 1u << k;
+    n = page_items(S.menu_page, it, NULL);
+    for (j = 0; j < n; j++)
+        if (it[j] == I_SEC_MORE + k)
+            S.menu_sel = j;
+    if (S.menu_sel >= n)
+        S.menu_sel = n - 1;
+    fprintf(stderr, "[VR] menu: page %s, section %d %s\n", page_name(S.menu_page), k,
+            (g_sec_open[S.menu_page] >> k) & 1u ? "opened" : "folded");
 }
 
 /* How many of this page's rows ADVANCED SETTINGS leaves out now. */
@@ -3277,6 +3506,8 @@ static void menu_adv_set(int on)
 
 static int item_picks(int item)
 {
+    if ((item >= I_SEC_MORE && item <= I_SEC_MORE_END) || item == I_COLLECT_LOGS)
+        return 1;                       /* a section's "Show N more"; COLLECT LOGS */
     if (item >= I_TITLE && item < I_TITLE + g_title_opts &&
         (g_title_opt[item - I_TITLE].kind == 2 || g_title_opt[item - I_TITLE].kind == 4))
         return 0;                       /* a line of the title's text, or its progress bar */
@@ -3288,6 +3519,8 @@ static int item_picks(int item)
 /* A row: its label (left), its value (right; empty for an action) and a
  * note between them (a control's action in the game). */
 static char g_note[16];
+static char g_collect_said[VR_MENU_VALUE + 1];   /* COLLECT LOGS: what its last press did */
+static double g_collect_at;
 
 /* The SAVES page's lists, read again when stale; each one's place kept
  * inside it. */
@@ -3394,15 +3627,15 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
     switch (item) {
     case I_PAGE:        L("%s", page_name(S.menu_page)); break;
     case I_RESUME:      L("Resume"); break;
-    case I_PAGE_LOCK:   L("Page Lock"); ONOFF(page_locked()); break;
+    case I_PAGE_LOCK:   L("%s", page_locked() ? "Unlock page" : "Lock page"); break;
     case I_PAGE_DEFAULTS:
-        L("Page Defaults");
+        L("Page defaults");
         if (page_locked())
             V("Locked");
         else if (g_defaults_page == S.menu_page && S.now - g_defaults_at < 4.0)
             V("%d changed", g_defaults_n);
         break;
-    case I_RECENTRE:    L("Recentre view"); break;
+    case I_RECENTRE:    L("Recentre"); break;
     case I_GUN_SCALE:   L("Gun size"); V("%.2f", S.gun_scale); break;
     case I_GUN_FWD:     L("Gun back"); V("%+.0f cm", S.gun_offset[2] * 100.0); break;
     case I_GUN_UP:      L("Gun up"); V("%+.0f cm", S.gun_offset[1] * 100.0); break;
@@ -3440,7 +3673,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         V("%s", k_wrist_hands[S.wrist_hand[k] >= 0 && S.wrist_hand[k] <= 2 ? S.wrist_hand[k] : 0]);
         break;
     }
-    case I_TWO_HAND:    L("Two hands"); ONOFF(S.two_hand); break;
+    case I_TWO_HAND:    L("Two-handed aim"); ONOFF(S.two_hand); break;
     case I_BREATH:      L("Hold breath"); V("%s", k_breath_names[breath_index()]); break;
     case I_LASER:       L("Laser sight"); ONOFF(S.laser); break;
     case I_FLICK:       L("Flick reload"); ONOFF(S.flick); break;
@@ -3454,20 +3687,36 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         break;
     case I_GUN_SWAY:    L("Gun sway"); ONOFF(S.gun_sway); break;
     case I_ARM_SWAY:    L("Arm sway"); ONOFF(S.arm_sway); break;
-    case I_MENU_SHAPE:  L("Shape"); V("%s", S.menu_curved ? "Curved" : "Flat");
+    case I_MENU_SHAPE:  L("Menu shape"); V("%s", S.menu_curved ? "Curved" : "Flat");
                         if (S.menu_curved && !vr_rt_menu_curves())
                             snprintf(g_note, sizeof g_note, "not supported");
                         break;
-    case I_MENU_DIST:   L("Distance"); V("%.2f m", S.menu_dist); break;
-    case I_MENU_SIZE:   L("Size"); V("%.0f%%", S.menu_scale * 100.0); break;
-    case I_CROUCH:      L("Crouch by crouching"); ONOFF(S.crouch_head); break;
-    case I_STEPS:       L("Steps move you"); ONOFF(S.steps); break;
-    case I_EARS:        L("3D sound"); V("%s", k_ears_names[ears_index()]); break;
+    case I_MENU_DIST:   L("Menu distance"); V("%.2f m", S.menu_dist); break;
+    case I_MENU_SIZE:   L("Menu size"); V("%.0f%%", S.menu_scale * 100.0); break;
+    case I_CROUCH:      L("Crouch in real life"); ONOFF(S.crouch_head); break;
+    case I_STEPS:       L("Walk in your room to move"); ONOFF(S.steps); break;
+    case I_EARS:        L("Sound around you"); V("%s", k_ears_names[ears_index()]); break;
     case I_ROOM:        L("Room echo"); ONOFF(S.room); break;
     case I_HAND:        L("Gun hand"); V("%s", S.left_handed ? "Left" : "Right"); break;
+    case I_SWAP_CROUCH: L("Swap crouch and use"); ONOFF(crouch_swapped()); break;
     case I_SCREEN_DIST: L("Screen distance"); V("%.1f m", (double)S.screen_dist); break;
     case I_SCREEN_SIZE: L("Screen size"); V("%.0f\xB0", (double)S.screen_deg); break;
     case I_ADVANCED:    L("Advanced settings"); V("%s", S.menu_adv ? "Shown" : "Hidden"); break;
+    case I_SEC_MORE: case I_SEC_MORE + 1: case I_SEC_MORE + 2: case I_SEC_MORE + 3:
+    case I_SEC_MORE + 4: case I_SEC_MORE + 5: case I_SEC_MORE + 6: case I_SEC_MORE + 7:
+    case I_SEC_MORE + 8: case I_SEC_MORE + 9: case I_SEC_MORE + 10: case I_SEC_MORE + 11:
+    case I_SEC_MORE + 12: case I_SEC_MORE + 13: case I_SEC_MORE + 14: case I_SEC_MORE + 15:
+    case I_SEC_MORE + 16: case I_SEC_MORE + 17: case I_SEC_MORE + 18: case I_SEC_MORE + 19:
+    case I_SEC_MORE + 20: case I_SEC_MORE + 21: case I_SEC_MORE + 22: case I_SEC_MORE + 23:
+    case I_SEC_MORE + 24: case I_SEC_MORE + 25: case I_SEC_MORE + 26: case I_SEC_MORE + 27:
+    case I_SEC_MORE + 28: case I_SEC_MORE + 29: case I_SEC_MORE + 30: case I_SEC_MORE_END: {
+        int k = item - I_SEC_MORE;
+        if (S.menu_page >= 0 && S.menu_page < P_COUNT && ((g_sec_open[S.menu_page] >> k) & 1u))
+            L("Show fewer");
+        else
+            L("Show %d more", g_sec_adv[k]);
+        break;
+    }
     case I_ADV_MORE: {
         int n = adv_hidden_here();
         if (S.menu_adv)
@@ -3476,7 +3725,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
             L("Show %d advanced setting%s", n, n == 1 ? "" : "s");
         break;
     }
-    case I_HAPTICS:     L("Haptics"); V("%s", k_haptic_names[S.haptics & 3]); break;
+    case I_HAPTICS:     L("Controller rumble"); V("%s", k_haptic_names[S.haptics & 3]); break;
     case I_CROUCH_DEPTH:
         L("Crouch depth"); V("%.0f cm", S.crouch_depth * 100.0);
         if (S.stand_set && S.v.valid)
@@ -3526,7 +3775,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
             V("%s", S.meas.step >= 0 ? "measuring" : "on closing");
         break;
     case I_RESET_BINDS: L("Reset controls"); break;
-    case I_SHOT:        L("Save screenshot");
+    case I_SHOT:        L("Screenshot");
                         if (g_menu_shots) V("%d saved", g_menu_shots);
                         break;
     case I_QUIT:        L("Quit game");
@@ -3725,6 +3974,14 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
     case I_ABOUT_BUILT:
         L("Built"); V("%s", recomp_build_date()[0] ? recomp_build_date() : "-");
         break;
+    case I_ABOUT_CRASH:
+        L("Last run"); V("Crashed");
+        break;
+    case I_COLLECT_LOGS:
+        L("Collect logs");
+        if (g_collect_said[0] && S.now - g_collect_at < 8.0)
+            V("%s", g_collect_said);
+        break;
     case I_PERF_RATE: {
         /* What the frames were doing when the menu opened: at the
          * headset's rate, or held (the title's FRAME RATE choice, and
@@ -3748,7 +4005,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         } else if (item >= I_TITLE && item < I_TITLE + g_title_opts) {
             int t = item - I_TITLE;
             float v = *g_title_opt[t].value;
-            L("%s", g_title_opt[t].label);
+            L("%s", title_row_name(g_title_opt[t].label));
             if (title_opt_locked(t))
                 V("%s", title_opt_locked(t));
             else if (g_title_opt[t].kind)
@@ -3769,9 +4026,15 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
 
 /* What each page is for, shown when the rail of pages is highlighted. */
 static const char *const k_page_help[P_COUNT] = {
-    [P_GAME] = "How you move and turn, which hand holds the gun, this menu's panel, and the screen the "
-               "game's menus are shown on.",
+    [P_GAME] = "How you turn, move about the room and crouch: snap or smooth turning, the vignette that "
+               "eases motion sickness, and crouching for real or with a button.",
+    [P_CONTROLS] = "Which hand holds the gun, the crouch and use buttons, how strongly the controllers "
+                   "rumble, and a test that names what each button does.",
     [P_GUN] = "Where the gun sits in your hand, how the guns handle, and the scope's picture.",
+    [P_AUDIO] = "How loud the music and the sound are, sound that comes from around you, and the "
+                "subtitles.",
+    [P_SCREEN] = "The size, distance and shape of this menu's panel, and of the big screen that the game's "
+                 "menus, loading and cutscenes are shown on.",
     [P_HUD] = "The game's own displays, moved onto you: the ammo count on the gun, a part of the HUD on the "
               "wrist, the rest on a plane ahead.",
     [P_PERF] = "How sharp the picture is against how hard the headset works: a preset, the frames, "
@@ -3781,8 +4044,8 @@ static const char *const k_page_help[P_COUNT] = {
     [P_TITLE3] = "The game's own extras.", [P_TITLE4] = "The game's own extras.",
     [P_NET] = "Playing with others over the network: host here, or join a host by its address.",
     [P_SAVES] = "The game's saves on this headset: delete one (it can be restored), or back them all up.",
-    [P_ABOUT] = "Which build this is: its version, the change it was made from and when. The same is at "
-                "the foot of every page.",
+    [P_ABOUT] = "Which build this is: its version, the change it was made from and when. The same is "
+                "under the help on every page.",
     [P_TESTS] = "Tools for finding out what costs what, the game's tests and the renderer's experiments. "
                 "Shown with vr_dev_menu=1 in vr_menu.conf.",
 };
@@ -3792,14 +4055,15 @@ static const char *item_help(int item)
 {
     switch (item) {
     case I_RESUME:      return "Closes the menu and goes back to the game, where it stopped. B does the same.";
-    case I_PAGE_LOCK:   return "Stops this page's settings being changed by accident. While it is locked (red) "
+    case I_PAGE_LOCK:   return "Stops this page's settings being changed by accident. While it is locked (amber) "
                                "nothing on the page changes and its buttons do nothing, but you can still turn "
                                "the page, show more rows, recentre, take a screenshot or quit. Select it again "
                                "to unlock. Each page has its own lock, kept from one session to the next.";
     case I_PAGE_DEFAULTS: return "Puts every setting on this page back to its default: as the game starts with "
-                                 "nothing changed in this menu (the headset's own preset on GRAPHICS). Hidden "
+                                 "nothing changed in this menu (the headset's own preset on GRAPHICS). Folded "
                                  "rows too. Nothing happens while the page is locked.";
-    case I_RECENTRE:    return "Turns the game to face the way you face now.";
+    case I_RECENTRE:    return "Turns the game to face the way you face now, and puts this menu back in front of you "
+                               "if it was moved.";
     case I_SNAP:        return "The right stick turns you in steps instead of smoothly. Steps are easier on the "
                                "stomach; smooth turning, at the turn speed, feels more natural once you are used to it.";
     case I_TURN_SPEED:  return "How fast the right stick turns you when snap turn is off.";
@@ -3820,7 +4084,8 @@ static const char *item_help(int item)
                                "shows how far down it is now.";
     case I_HAPTICS:     return "How strongly the controllers rumble.";
     case I_SHOT:        return "Saves the paused picture, as the left eye sees it, beside the game.";
-    case I_QUIT:        return "Ends the game. Press it twice within four seconds.";
+    case I_QUIT:        return "Ends the game. Press it twice within four seconds: progress since the last "
+                               "save is lost, as when a console is switched off.";
     case I_MENU_SHAPE:  return "Flat, or curved round you so every part of the panel is as far away as its "
                                "middle. Takes effect when the menu next opens.";
     case I_MENU_DIST:   return "How far ahead of you the panel opens. Its text stays the same size: Size "
@@ -3881,6 +4146,7 @@ static const char *item_help(int item)
                                "picture itself, so the game draws half as many.";
     case I_SW_MODE:     return "SpaceWarp with its motion-vector modes, kept for testing. Motion also tells the "
                                "headset how each pixel moves; Motion B has the vectors' up and down the other way.";
+    case I_SWAP_CROUCH: return "Crouch on X and use on the left stick's click, instead of the other way round.";
     case I_HAND:        return "Which hand holds the gun. The buttons swap with it, so the gun hand always has "
                                "the same ones.";
     case I_SCREEN_DIST: return "How far away the screen is that the game's menus and cutscenes are shown on.";
@@ -3916,6 +4182,16 @@ static const char *item_help(int item)
     case I_PERF_EYES: case I_PERF_TIME: case I_PERF_RATE:
                         return "What the headset is doing now: its eyes' pictures, the time a game frame takes, "
                                "and how the frames are paced.";
+    case I_SEC_MORE: case I_SEC_MORE + 1: case I_SEC_MORE + 2: case I_SEC_MORE + 3:
+    case I_SEC_MORE + 4: case I_SEC_MORE + 5: case I_SEC_MORE + 6: case I_SEC_MORE + 7:
+    case I_SEC_MORE + 8: case I_SEC_MORE + 9: case I_SEC_MORE + 10: case I_SEC_MORE + 11:
+    case I_SEC_MORE + 12: case I_SEC_MORE + 13: case I_SEC_MORE + 14: case I_SEC_MORE + 15:
+    case I_SEC_MORE + 16: case I_SEC_MORE + 17: case I_SEC_MORE + 18: case I_SEC_MORE + 19:
+    case I_SEC_MORE + 20: case I_SEC_MORE + 21: case I_SEC_MORE + 22: case I_SEC_MORE + 23:
+    case I_SEC_MORE + 24: case I_SEC_MORE + 25: case I_SEC_MORE + 26: case I_SEC_MORE + 27:
+    case I_SEC_MORE + 28: case I_SEC_MORE + 29: case I_SEC_MORE + 30: case I_SEC_MORE_END:
+                        return "Shows this section's finer settings, which most players never need to touch. "
+                               "Select it again to fold them away.";
     case I_BUTTON_TEST: return "Shows what each Touch control presses in the game as you press it. Hold any "
                                "control to leave.";
     case I_RESET_BINDS: return "Forgets any controls remapped in the VR menu's own settings: each goes back to "
@@ -3935,6 +4211,17 @@ static const char *item_help(int item)
     case I_ABOUT_COMMIT: return "The change in the project's history this build was made from: quote it when "
                                 "reporting a problem.";
     case I_ABOUT_BUILT: return "When this build was made.";
+    case I_ABOUT_CRASH: {
+        static char t[256];
+        snprintf(t, sizeof t, "The last time the game ran, it crashed. Its report, %s, and that run's log, "
+                 "xboxrecomp.1.log, are in the app's files folder (Android/data/org.ts2vr.timesplitters2/files). "
+                 "Collect logs copies them into one folder to send.", getenv("RECOMP_LAST_CRASH"));
+        return t;
+    }
+    case I_COLLECT_LOGS:
+        return "Copies the game's logs, crash reports and settings into one new folder, reports/<date and time>, "
+               "in the app's files folder, to copy off the headset and send with a report of a problem. "
+               "Nothing is sent from the headset.";
     case I_LOOSE_2D:    return "Where the game's other flat pictures are drawn: flat on the scene, or on the "
                                "HUD's plane.";
     case I_GLOW_DIST:   return "How far away lights still glow.";
@@ -3998,19 +4285,29 @@ static void item_ctl(int item, VrMenuView *out, int i)
 #define SLIDE(x, a, b) do { v = (x); lo = (a); hi = (b); out->ctl[i] = VR_CTL_SLIDER; } while (0)
 #define SWITCH(x) do { out->on[i] = !!(x); out->ctl[i] = VR_CTL_TOGGLE; } while (0)
     out->ctl[i] = VR_CTL_TEXT;
+    if (item >= I_SEC_MORE && item <= I_SEC_MORE_END) {
+        out->ctl[i] = VR_CTL_BUTTON;    /* a section's "Show N more" */
+        return;
+    }
     switch (item) {
     case I_PAGE:        out->ctl[i] = VR_CTL_PAGE; break;
     case I_RESUME:      out->ctl[i] = VR_CTL_RESUME; break;
     case I_RECENTRE: case I_SHOT: case I_QUIT: case I_BUTTON_TEST: case I_RESET_BINDS: case I_ADV_MORE:
+    case I_COLLECT_LOGS:
     case I_PERF_LOAD: case I_PERF_SAVE: case I_PERF_MEASURE:
     case I_SAVE_DELETE: case I_TRASH_RESTORE: case I_BACKUP_NOW: case I_BACKUP_RESTORE:
         out->ctl[i] = VR_CTL_BUTTON;
+        if (item == I_QUIT || item == I_SAVE_DELETE)
+            out->tint[i] = 0xE0464Fu;   /* red: it ends something */
+        break;
+    case I_ABOUT_CRASH:
+        out->rgb[i] = 0xF0A040u;        /* amber: worth a look */
         break;
     case I_PAGE_LOCK:
         out->ctl[i] = VR_CTL_BUTTON;
         out->on[i] = page_locked();
         if (out->on[i])
-            out->tint[i] = 0xE0464Fu;   /* red while locked */
+            out->tint[i] = 0xF0A040u;   /* amber while locked */
         break;
     case I_PAGE_DEFAULTS:
         out->ctl[i] = VR_CTL_BUTTON;
@@ -4116,6 +4413,7 @@ static void item_ctl(int item, VrMenuView *out, int i)
     case I_ROOM:        SWITCH(S.room); break;
     case I_SPACEWARP:   OPTS(k_sw_modes, 2, S.spacewarp ? 1 : 0); break;
     case I_SW_MODE:     OPTS(k_sw_modes, 4, S.spacewarp >= 0 && S.spacewarp <= 3 ? S.spacewarp : 0); break;
+    case I_SWAP_CROUCH: SWITCH(crouch_swapped()); break;
     case I_HAND: {
         static const char *const n[2] = { "Right", "Left" };
         OPTS(n, 2, S.left_handed ? 1 : 0);
@@ -4247,6 +4545,38 @@ static void menu_page(int dir)
 
 /* The controls back to the title's (or the settings file's): what the
  * CONTROLS page of earlier builds changed is forgotten. */
+/* SWAP CROUCH AND USE: the left controller's X and the left stick's click
+ * trade what they press (by default use and crouch). On while each presses
+ * what the other does when nothing is remapped; turned on or off, the two
+ * are remapped like any control (kept as vr_bind_x and vr_bind_lclick, and
+ * forgotten by RESET CONTROLS). */
+static int bind_default(int c)
+{
+    return S.config_set[c] ? S.config_bind[c] : S.title_bind[c] >= 0 ? S.title_bind[c] : k_controls[c].def;
+}
+
+static int crouch_swapped(void)
+{
+    return S.bind[C_X] == bind_default(C_LCLICK) && S.bind[C_LCLICK] == bind_default(C_X) &&
+           bind_default(C_X) != bind_default(C_LCLICK);
+}
+
+static void crouch_swap_set(int on)
+{
+    static const int c[2] = { C_X, C_LCLICK };
+    int i;
+
+    if (on == crouch_swapped())
+        return;
+    for (i = 0; i < 2; i++) {
+        S.bind[c[i]] = bind_default(on ? c[1 - i] : c[i]);
+        S.bind_set[c[i]] = 1;
+        S.bind_menu[c[i]] = 1;
+    }
+    S.menu_dirty = 1;
+    fprintf(stderr, "[VR] menu: crouch and use %s\n", on ? "swapped" : "as they were");
+}
+
 static void binds_reset(void)
 {
     int i;
@@ -4273,8 +4603,8 @@ static void binds_reset(void)
  * SAVE, the game's own buttons. */
 static int lock_lets(int item)
 {
-    if (!page_locked())
-        return 1;
+    if (!page_locked() || (item >= I_SEC_MORE && item <= I_SEC_MORE_END))
+        return 1;                       /* showing a section's rows changes nothing */
     switch (item) {
     case I_PAGE: case I_RESUME: case I_PAGE_LOCK: case I_ADV_MORE:
     case I_RECENTRE: case I_SHOT: case I_QUIT:
@@ -4353,6 +4683,7 @@ static int item_default(int item)
     case I_SPACEWARP:
     case I_SW_MODE:       S.spacewarp = d->spacewarp; break;
     case I_HAND:          S.left_handed = d->left_handed; break;
+    case I_SWAP_CROUCH:   crouch_swap_set(0); break;
     case I_SCREEN_DIST:   S.screen_dist = d->screen_dist; break;
     case I_SCREEN_SIZE:   S.screen_deg = d->screen_deg; break;
     case I_DYNRES:        S.dynres = d->dynres; break;
@@ -4413,12 +4744,12 @@ static void page_defaults(void)
     static const int wrist[] = { I_WRIST_MODE, I_WRIST_SIZE0, I_WRIST_SIZE1, I_WRIST_HAND0, I_WRIST_HAND1,
                                  I_WRIST_LOWERED, I_WRIST_ALONG, I_WRIST_OUT, I_WRIST_SIDE };
     static unsigned char seen[I_INFO + Q_COUNT];
-    int it[VR_MENU_ROWS], n, k, t, where, changed = 0, adv = S.menu_adv;
+    int it[VR_MENU_ROWS], n, k, t, where, changed = 0;
 
     memset(seen, 0, sizeof seen);
-    S.menu_adv = 1;
+    g_list_all = 1;
     n = page_items(S.menu_page, it, NULL);
-    S.menu_adv = adv;
+    g_list_all = 0;
 #define ONE(i) do { int i_ = (i); if (i_ >= 0 && i_ < (int)sizeof seen && !seen[i_]) { \
         seen[i_] = 1; changed += item_default(i_); } } while (0)
     for (k = 0; k < n; k++)
@@ -4428,9 +4759,10 @@ static void page_defaults(void)
             ONE(wrist[k]);
     switch (S.menu_page) {
     case P_PLAY:  where = 1; break;
-    case P_GAME: case P_HUD: case P_SAVES: where = PLAY_AT + S.menu_page; break;
     case P_TESTS: where = 0; break;
-    default:      where = title_page_of(S.menu_page) >= 0 ? 2 + title_page_of(S.menu_page) : -1; break;
+    case P_PERF: case P_ABOUT: where = -1; break;
+    default:      where = title_page_of(S.menu_page) >= 0 ? 2 + title_page_of(S.menu_page)
+                        : PLAY_AT + S.menu_page; break;
     }
     for (t = 0; where >= 0 && t < g_title_opts; t++)
         if (g_title_opt[t].play == where && (where || t != title_rate_row()))
@@ -4540,6 +4872,7 @@ static void menu_change(int dir)
     case I_SPACEWARP:  S.spacewarp = !S.spacewarp; break;
     case I_SW_MODE:    S.spacewarp = (S.spacewarp + dir + 4) % 4; break;
     case I_HAND:       S.left_handed = !S.left_handed; break;
+    case I_SWAP_CROUCH: crouch_swap_set(!crouch_swapped()); break;
     case I_SCREEN_DIST: S.screen_dist = (float)clampd(S.screen_dist + 0.1 * dir, 1.0, 6.0); break;
     case I_SCREEN_SIZE: S.screen_deg = (float)clampd(S.screen_deg + 5.0 * dir, 30.0, 110.0); break;
     case I_ADVANCED:   menu_adv_set(!S.menu_adv); break;
@@ -4683,6 +5016,8 @@ static struct {
     float  soff, st0, st1;              /* the thumb's middle less the hand; its travel */
     float  sfrac;                       /* where it is held, 0..1 of the scroll */
     int    grip_took;                   /* this frame's grip pull grabbed the bar */
+    int    mdrag;                       /* the hand holding the grab bar (the panel moves); -1 none */
+    int    mgrip;                       /* ... by its grip (0: its trigger) */
     /* A slider's step button held by the trigger: its row and its steps (0:
      * none), how many times it has gone again, and when it next does. */
     int    rep_row, rep_arg, rep_n;
@@ -4713,6 +5048,7 @@ static void menu_ptr_reset(void)
     g_mp.have = g_mp.on = g_mp.sel = 0;
     g_mp.drag = -1;
     g_mp.sdrag = -1;
+    g_mp.mdrag = -1;
     g_mp.rep_arg = 0;
     g_mp.hand = S.left_handed ? 0 : 1;
     g_mp.trig_was[0] = g_mp.trig_was[1] = 1;    /* a trigger held as it opens is not a pull */
@@ -4740,13 +5076,37 @@ void vr_core_menu_aim(const VrPose *panel, float w, float h, float radius, const
     g_mp.have = w > 0.0f && h > 0.0f;
 }
 
+/* The title's mark (xbox_vr_menu_icon); the grab bar (vr_core_menu_moving);
+ * RECENTRE's "the panel back ahead" (vr_core_menu_place_reset). */
+static const unsigned char *g_menu_icon;
+static int g_menu_icon_size;
+static int g_menu_place_reset;
+
+void xbox_vr_menu_icon(const unsigned char *rgba, int size)
+{
+    g_menu_icon = size > 0 ? rgba : NULL;
+    g_menu_icon_size = rgba ? size : 0;
+}
+
+int vr_core_menu_moving(void)
+{
+    return S.menu_open ? g_mp.mdrag : -1;
+}
+
+int vr_core_menu_place_reset(void)
+{
+    int r = g_menu_place_reset;
+    g_menu_place_reset = 0;
+    return r;
+}
+
 void vr_core_menu_panel(float *w, float *h, float *dist, int *curved)
 {
     double d = clampd(S.menu_dist, 0.6, 1.6), across = 1.555 * d * clampd(S.menu_scale, 0.7, 1.3);
 
     *dist = (float)d;
     *w = (float)across;
-    *h = (float)(across * 0.5);
+    *h = (float)(across * VR_MENU_H / VR_MENU_W);
     *curved = S.menu_curved;
 }
 
@@ -4961,6 +5321,23 @@ static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
         }
         g_mp.sdrag = -1;
     }
+    if (g_mp.mdrag >= 0) {
+        /* The grab bar held: the runtime moves the panel with the hand
+         * until what took it is let go. */
+        h = g_mp.mdrag;
+        if (g_mp.mgrip ? c->squeeze[h] > 0.6f : c->trigger[h] > 0.6f) {
+            g_mp.hand = h;
+            g_mp.on = sees[h];
+            if (sees[h]) {
+                g_mp.x = g_mp.hx = x[h];
+                g_mp.y = g_mp.hy = y[h];
+            }
+            return edge[h] ? 1 : 0;
+        }
+        g_mp.mdrag = -1;
+        haptic(h, 0.20f, 0.015f, 0.0f);
+        fprintf(stderr, "[VR] menu: moved\n");
+    }
     if (!sees[g_mp.hand] && sees[g_mp.hand ^ 1] && g_mp.drag < 0)
         g_mp.hand ^= 1;
     h = g_mp.hand;
@@ -4987,6 +5364,14 @@ static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
     }
 
     vr_draw_menu_hit(g_mp.x, g_mp.y, &hit);
+    if (hit.kind == VR_HIT_MOVE && (edge[h] || gedge[h])) {
+        /* The grab bar taken: by the trigger or the grip, held to move. */
+        g_mp.mdrag = h;
+        g_mp.mgrip = !edge[h];
+        g_mp.grip_took = gedge[h];
+        haptic(h, 0.30f, 0.02f, 0.0f);
+        return 1;
+    }
     if ((hit.kind == VR_HIT_SCROLL || hit.kind == VR_HIT_THUMB || hit.kind == VR_HIT_TAB_SCROLL ||
          hit.kind == VR_HIT_TAB_THUMB) && (edge[h] || gedge[h])) {
         /* A scroll bar taken: the rows' or the rail's. */
@@ -5215,7 +5600,7 @@ static void menu_input(const VrControls *c, double now_s)
      * after the menu opened). */
     int settling = g_menu_opened_at >= 0.0 && S.now - g_menu_opened_at < 0.5;
 
-    if (!g_mp.grip_took && g_mp.sdrag < 0) {
+    if (!g_mp.grip_took && g_mp.sdrag < 0 && g_mp.mdrag < 0) {
         /* The grips turn the page, unless one took the scroll bar. */
         if (c->squeeze[0] > 0.6f && S.prev.squeeze[0] <= 0.6f) { menu_page(-1); S.menu_sel = 0; return; }
         if (c->squeeze[1] > 0.6f && S.prev.squeeze[1] <= 0.6f) { menu_page(+1); S.menu_sel = 0; return; }
@@ -5268,6 +5653,7 @@ static void menu_input(const VrControls *c, double now_s)
         menu_set_open(0);
     else if (item == I_RECENTRE) {
         vr_core_recenter();
+        g_menu_place_reset = 1;         /* the panel back ahead too, if it was moved */
         fprintf(stderr, "[VR] menu: recentred\n");
     } else if (item == I_SHOT) {
         g_menu_shot = 1;
@@ -5288,6 +5674,16 @@ static void menu_input(const VrControls *c, double now_s)
         }
     } else if (item == I_RESET_BINDS) {
         binds_reset();
+    } else if (item >= I_SEC_MORE && item <= I_SEC_MORE_END) {
+        sec_more_toggle(item - I_SEC_MORE);
+    } else if (item == I_COLLECT_LOGS) {
+        char dir[160];
+        int n = vr_saves_collect_logs(dir, sizeof dir);
+        if (n > 0)
+            snprintf(g_collect_said, sizeof g_collect_said, "%d files: %s", n, dir);
+        else
+            snprintf(g_collect_said, sizeof g_collect_said, "Failed");
+        g_collect_at = S.now;
     } else if (item == I_ADV_MORE) {
         menu_adv_set(!S.menu_adv);
     } else if (item == I_SAVE_DELETE || item == I_TRASH_RESTORE || item == I_BACKUP_NOW ||
@@ -5495,6 +5891,9 @@ void vr_core_menu_view(VrMenuView *out)
     out->open = S.menu_open;
     out->live = S.menu_open && S.menu_live;
     build_line(out->build, sizeof out->build);
+    snprintf(out->brand, sizeof out->brand, "%s", recomp_build_name()[0] ? recomp_build_name() : "VR menu");
+    for (i = 0; i < 3; i++)
+        snprintf(out->group_name[i], sizeof out->group_name[0], "%s", k_group_names[i]);
     if (S.test_on) {
         test_view(out);
         return;
@@ -5524,6 +5923,9 @@ void vr_core_menu_view(VrMenuView *out)
             snprintf(out->section[i], sizeof out->section[0], "%s", sec[i][0] ? sec[i] : " ");
         out->kind[i] = it[i] == I_PAGE ? VR_ROW_TABS : item_picks(it[i]) ? VR_ROW_ITEM
                      : it[i] >= I_INFO ? VR_ROW_FIXED : VR_ROW_INFO;
+        out->place[i] = it[i] == I_RECENTRE || it[i] == I_SHOT || it[i] == I_RESUME ? VR_PLACE_TOP
+                      : it[i] == I_PAGE_LOCK || it[i] == I_PAGE_DEFAULTS || it[i] == I_QUIT ? VR_PLACE_ACTIONS
+                      : it[i] >= I_SEC_MORE && it[i] <= I_SEC_MORE_END ? VR_PLACE_MORE : VR_PLACE_SECTION;
         if (out->kind[i] == VR_ROW_FIXED)
             out->rgb[i] = 0x9AA0A8;
         item_ctl(it[i], out, i);
@@ -5548,10 +5950,20 @@ void vr_core_menu_view(VrMenuView *out)
     out->ptr_sel = g_mp.sel;
     out->ptr_x = g_mp.x;
     out->ptr_y = g_mp.y;
+    out->handle = 0;
+    if (S.menu_open && g_mp.mdrag >= 0) {
+        out->handle = 2;
+    } else if (S.menu_open && g_mp.on) {
+        VrMenuHit at;
+        if (vr_draw_menu_hit(g_mp.x, g_mp.y, &at) && at.kind == VR_HIT_MOVE)
+            out->handle = 1;
+    }
+    out->icon = g_menu_icon;
+    out->icon_size = g_menu_icon_size;
     out->scroll_set = S.menu_open && g_mp.sdrag >= 0 && !g_mp.sbar ? g_mp.sfrac : -1.0f;
     out->tab_scroll_set = S.menu_open && g_mp.sdrag >= 0 && g_mp.sbar ? g_mp.sfrac : -1.0f;
-    snprintf(out->help[0], sizeof out->help[0], "Point|highlight  Trigger or A|select");
-    snprintf(out->help[1], sizeof out->help[1], "Stick|change  Grips|page  B|close");
+    snprintf(out->help[0], sizeof out->help[0], "Grips|page  Trigger or A|select  Stick|move, change");
+    snprintf(out->help[1], sizeof out->help[1], "B|close");
 }
 
 /* The menu as it is on page `page` with row `sel` highlighted, for a
@@ -5813,6 +6225,16 @@ static int pointer_update(const VrControls *c, int gun, double now)
 void xbox_vr_set_screen_dpad(int on)
 {
     S.screen_dpad = on ? 1 : 0;
+}
+
+void xbox_vr_set_title_menu(int on)
+{
+    on = on ? 1 : 0;
+    if (on != S.title_menu)
+        fprintf(stderr, "[VR] the title's menu over the stereo view %s: the controllers %s\n",
+                on ? "up" : "gone", on ? "are the plain pad, the guns where the title puts them"
+                                       : "and guns are the player's again");
+    S.title_menu = on;
 }
 
 int xbox_vr_screen_cursor(float *x, float *y)
@@ -6113,20 +6535,31 @@ void vr_core_set_controls(const VrControls *in, double now_s)
      * Back now. That grip is the off hand's own again: TWO HANDS, or with
      * two guns its gun's second fire.) */
 
-    if (S.mode != XBOX_VR_MODE_STEREO) {
+    if (S.mode != XBOX_VR_MODE_STEREO || S.title_menu) {
         /* The virtual screen: the Touch controllers are the pad, and the
          * gun hand the menu pointer where the title shows a highlight. The
          * VR menu's button beside it first: opened by it, nothing else this
-         * frame, as with both sticks. */
-        int pointing;
-        if (screen_button_update(&c))
-            return;
-        pointing = pointer_update(&c, gun, now_s);
+         * frame, as with both sticks.
+         *
+         * And the title's own menu over the stereo view
+         * (xbox_vr_set_title_menu): the same pad, with no screen to point
+         * at, so no pointer and no screen button. In play, A tapped is the
+         * next weapon (TimeSplitters 2: the d-pad's right, its menu's next
+         * page) and the title's A is on X, so a menu over a running game
+         * could not be chosen from with A. The triggers, grips and stick
+         * clicks are left out: they fire, and the hands are not the
+         * player's while it is up. */
+        int pointing = 0, menu = S.mode == XBOX_VR_MODE_STEREO;
+        if (!menu) {
+            if (screen_button_update(&c))
+                return;
+            pointing = pointer_update(&c, gun, now_s);
+        }
         S.sticks[0] = axis(c.stick_x[0]);
         S.sticks[1] = axis(c.stick_y[0]);
         S.sticks[2] = axis(c.stick_x[1]);
         S.sticks[3] = axis(c.stick_y[1]);
-        if (g_ptr.cursor_screen > 0 || S.screen_dpad) {
+        if (g_ptr.cursor_screen > 0 || S.screen_dpad || menu) {
             /* The off hand's stick is the d-pad on the virtual screen
              * (xbox_vr_set_screen_dpad), and while a title's cursor is on
              * the hand (xbox_vr_screen_cursor) -- pushed it presses once,
@@ -6159,13 +6592,24 @@ void vr_core_set_controls(const VrControls *in, double now_s)
         if (c.b) press(B_B);
         if (c.x) press(B_X);
         if (c.y) press(B_Y);
-        S.analog[6] = trig(c.trigger[0]);
-        S.analog[7] = trig(c.trigger[1]);
-        if (c.squeeze[0] > 0.6f) press(B_WHITE);
-        if (c.squeeze[1] > 0.6f) press(B_BLACK);
         if (c.menu) press(B_START);
-        if (c.stick_click[0]) press(B_LTHUMB);
-        if (c.stick_click[1]) press(B_RTHUMB);
+        if (menu) {
+            /* Leaving it: fire waits for both triggers to be let go (as
+             * after the wheel), the A held as it went is not a tap of the
+             * next weapon when let go, and no turn's vignette is left on. */
+            S.fire_lock = 1;
+            if (a)
+                S.a_consumed = 1;
+            S.vig = 0.0;
+            g_ptr.aim = 0;
+        } else {
+            S.analog[6] = trig(c.trigger[0]);
+            S.analog[7] = trig(c.trigger[1]);
+            if (c.squeeze[0] > 0.6f) press(B_WHITE);
+            if (c.squeeze[1] > 0.6f) press(B_BLACK);
+            if (c.stick_click[0]) press(B_LTHUMB);
+            if (c.stick_click[1]) press(B_RTHUMB);
+        }
         if (g_ptr.aim > 0) {
             /* A view steered by the pointer (xbox_vr_screen_aim): the gun
              * hand's trigger is the right trigger, as in play, also
@@ -6485,7 +6929,13 @@ static VrM4 gun_matrix(int hand)
     VrM4 h, t, r;
     double k = S.recoil[hand];
 
-    if (!S.v.hand_valid[hand])
+    /* A hand not tracked, or the title's menu up over the stereo view
+     * (xbox_vr_set_title_menu): the gun where the title put it, in front
+     * of its camera. Whatever else the near-plane rule takes for the gun
+     * goes there too: TimeSplitters 2's menu draws its bars in 3D through
+     * a near plane far nearer than the world's, and they went to the hand,
+     * turning as the gun was turned. */
+    if (!S.v.hand_valid[hand] || S.title_menu)
         return m4_ident();
     /* The aim ray's direction, at the grip: a gun held as one is. */
     g.q = S.v.aim[hand].q;
@@ -7710,7 +8160,7 @@ int vr_core_laser(int beam, VrV3 *from, VrV3 *to)
     /* Only from the muzzle the title gave (xbox_vr_set_scope_muzzle): from
      * a guess it ran beside the gun or along its stock. */
     if (!S.laser || S.laser_barred || !S.active || S.mode != XBOX_VR_MODE_STEREO || S.menu_open || S.open ||
-        !S.v.valid || !S.v.hand_valid[hand] || !S.anchor_fresh_any || !S.muzzle_set ||
+        S.title_menu || !S.v.valid || !S.v.hand_valid[hand] || !S.anchor_fresh_any || !S.muzzle_set ||
         (beam && !S.two_guns_prev))
         return 0;
     f = q_rotate(S.v.aim[hand].q, v3(0, 0, -1));
@@ -8482,7 +8932,8 @@ int xbox_vr_control_down(const char *control)
     const VrControls *c = &S.c;
     int i, lh = S.left_handed;
 
-    if (!control || !S.active || S.mode != XBOX_VR_MODE_STEREO || S.menu_open || S.open)
+    if (!control || !S.active || S.mode != XBOX_VR_MODE_STEREO || S.menu_open || S.open ||
+        S.title_menu)
         return 0;
     for (i = 0; i < C_COUNT; i++)
         if (!strcmp(k_controls[i].key, control))
@@ -8505,7 +8956,7 @@ int xbox_vr_control_down(const char *control)
 float xbox_vr_hand_trigger(int hand)
 {
     if (hand < 0 || hand > 1 || !S.active || S.mode != XBOX_VR_MODE_STEREO || S.open ||
-        S.fire_lock)
+        S.fire_lock || S.title_menu)
         return 0.0f;
     return (float)S.c.trigger[hand];
 }

@@ -1,7 +1,7 @@
 [
  {
   "start": "0x0005B2A0",
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x001B8670",
@@ -13,15 +13,15 @@
  },
  {
   "start": "0x002142A4",
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x00214BAB",
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x00031280",
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x0016A870",
@@ -33,15 +33,25 @@
  },
  {
   "start": "0x00073CE0",
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x000D0BB0",
   "observed": true,
-  "note": "Indirect-call target observed at runtime; decodes as a function body."
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
  },
  {
   "start": "0x0009D4F0",
   "note": "System Link's menu screen (the counterpart of PAL 0x0009D530): its address is stored at 0x002BCAF0 in the front end's table of screens in .data, the one entry of that table discovery had not found, and nothing calls it directly; it builds the rows whose actions (0x0009D2C0, 0x0009D310) call sub_00127560, which installs the network driver; found statically; decodes as a function body."
+ },
+ {
+  "start": "0x001584E0",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime, called from 0x0015415E (a character's update, reached from the room draw 0x00022144) for the Splitters, the flying bugs of Planet X and the space station: unlifted, the call was skipped, so the bugs never flew; they hung in the air and every few seconds jumped in one frame to where the player had been. Decodes as a function body."
+ },
+ {
+  "start": "0x000734F0",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime, called from 0x0005D925 (the characters' AI, reached from the level update 0x00069700) with a character (its arms at +0x124, then +0x1428): unlifted, the call was skipped, so some enemies ran in circles and never took notice of the player (Chicago, by the bar; the attackers in Return to Planet X). Starts right after the ret of 0x000734B0 and decodes as a function body."
  }
 ]

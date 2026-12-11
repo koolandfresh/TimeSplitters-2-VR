@@ -132,6 +132,162 @@ static int create(void)
     return 1;
 }
 
+/* One pass of the copy shader: from `source` into `rtv`, over `vp`. */
+static void copy_pass(RhiView *rtv, const RhiViewport *vp, const ScreenCopyConstants *c,
+                      RhiView *source)
+{
+    float blend_factor[4] = { 1, 1, 1, 1 };
+    void *mapped;
+
+    if ((mapped = rhi_buffer_map(g.cb, RHI_MAP_WRITE_DISCARD)) != NULL) {
+        memcpy(mapped, c, sizeof *c);
+        rhi_buffer_unmap(g.cb);
+    }
+    rhi_set_render_target(rtv, NULL);
+    rhi_set_viewports(1, vp);
+    rhi_set_vertex_layout(NULL);
+    rhi_set_topology(RHI_TOPOLOGY_TRIANGLES);
+    rhi_set_shader(RHI_STAGE_VERTEX, g.vs);
+    rhi_set_shader(RHI_STAGE_PIXEL, g.ps);
+    rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &g.cb);
+    rhi_set_textures(9, 1, &source);
+    rhi_set_blend_state(g.blend, blend_factor, 0xFFFFFFFF);
+    rhi_set_depth_state(g.depth, 0);
+    rhi_set_raster_state(g.raster);
+    rhi_draw(3, 0);
+    {
+        RhiView *none = NULL;
+        rhi_set_textures(9, 1, &none);
+    }
+}
+
+/* Sharp copies (D3D8Texture.sharp): RECOMP_D3D8_SHARP_COPIES=0 turns them
+ * off. Only for a single-level colour texture, and only while the frame is
+ * drawn at least a quarter larger than the title's. */
+static int sharp_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_D3D8_SHARP_COPIES");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+
+void d3d8_texture_sharp_drop(D3D8Texture *tex)
+{
+    static unsigned long drops;
+
+    if (!tex || !tex->plain_srv)
+        return;
+    tex->srv = tex->plain_srv;
+    tex->plain_srv = NULL;
+    d3d8_texture_view_changed((IDirect3DBaseTexture8 *)tex);
+    if (++drops <= 4 || drops % 1000 == 0)
+        fprintf(stderr, "D3D8 screen copy: a texture copied into sharply is written another "
+                "way; sampled at its own %ux%u again (%lu so far)\n",
+                tex->width, tex->height, drops);
+}
+
+/* The rectangle again into the texture's sharp image, at the frame's
+ * resolution: `src` and `ax, ay, w, h` (where it lands, already clipped to
+ * the texture) in the title's pixels, kx and ky frame pixels to one. */
+static void sharp_copy(D3D8Texture *tex, const RECT *src, LONG ax, LONG ay, LONG w, LONG h,
+                       float kx, float ky)
+{
+    UINT sw = (UINT)((float)tex->width * kx + 0.5f), sh = (UINT)((float)tex->height * ky + 0.5f);
+    ScreenCopyConstants c;
+    RhiViewport vp;
+
+    float ix, iy;
+
+    /* The image is kept while the frame's size stays within a quarter of
+     * what it was made for: dynamic resolution moves the eyes' size every
+     * few seconds, and the copy is scaled into the image as it is. */
+    if (!tex->sharp || sw * 4u > tex->sharp_w * 5u || sw * 5u < tex->sharp_w * 4u ||
+        sh * 4u > tex->sharp_h * 5u || sh * 5u < tex->sharp_h * 4u) {
+        static unsigned long made;
+        RhiImageDesc d;
+        RhiViewDesc vd;
+
+        d3d8_texture_sharp_drop(tex);
+        rhi_view_destroy(tex->sharp_srv);
+        rhi_view_destroy(tex->sharp_rtv);
+        rhi_image_destroy(tex->sharp);
+        tex->sharp = NULL;
+        tex->sharp_srv = tex->sharp_rtv = NULL;
+        tex->sharp_w = tex->sharp_h = 0;
+        if (sw > 4096 || sh > 4096)
+            return;
+        rhi_image_get_desc(tex->image, &d);
+        d.width = sw;
+        d.height = sh;
+        d.mip_levels = 1;
+        d.bind = RHI_BIND_SAMPLED | RHI_BIND_RENDER_TARGET;
+        d.render_samples = 0;
+        d.whole = 1;
+        tex->sharp = rhi_image_create(&d, NULL);
+        if (tex->sharp) {
+            memset(&vd, 0, sizeof vd);
+            vd.format = tex->host_format;
+            vd.dim = RHI_VIEW_DIM_2D;
+            vd.mip_count = 1;
+            tex->sharp_srv = rhi_view_create(tex->sharp, RHI_VIEW_SAMPLED, &vd);
+            memset(&vd, 0, sizeof vd);
+            vd.format = tex->host_format;
+            vd.dim = RHI_VIEW_DIM_2D;
+            tex->sharp_rtv = rhi_view_create(tex->sharp, RHI_VIEW_RENDER_TARGET, &vd);
+        }
+        if (!tex->sharp || !tex->sharp_srv || !tex->sharp_rtv) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, "D3D8 screen copy: no %ux%u image to keep a copy sharp in; "
+                        "copies stay at the texture's own size\n", sw, sh);
+            rhi_view_destroy(tex->sharp_srv);
+            rhi_view_destroy(tex->sharp_rtv);
+            rhi_image_destroy(tex->sharp);
+            tex->sharp = NULL;
+            tex->sharp_srv = tex->sharp_rtv = NULL;
+            return;
+        }
+        tex->sharp_w = sw;
+        tex->sharp_h = sh;
+        if (++made <= 4 || made % 100 == 0)
+            fprintf(stderr, "D3D8 screen copy: part of the screen copied into a %ux%u texture is "
+                    "kept at the frame's resolution, %ux%u (%lu made)\n", tex->width, tex->height,
+                    sw, sh, made);
+    }
+    ix = (float)tex->sharp_w / (float)tex->width;   /* image pixels to one of the title's */
+    iy = (float)tex->sharp_h / (float)tex->height;
+    sw = tex->sharp_w;
+    sh = tex->sharp_h;
+    vp.min_depth = 0.0f;
+    vp.max_depth = 1.0f;
+    if (!tex->plain_srv) {
+        /* Starting sharp: what the texture held, enlarged, so the parts no
+         * copy covers stay as they were. */
+        vp.x = vp.y = 0.0f;
+        vp.width = (float)sw;
+        vp.height = (float)sh;
+        c.scale_x = (float)tex->width / (float)sw;
+        c.scale_y = (float)tex->height / (float)sh;
+        c.off_x = c.off_y = 0.0f;
+        copy_pass(tex->sharp_rtv, &vp, &c, tex->srv);
+        tex->plain_srv = tex->srv;
+        tex->srv = tex->sharp_srv;
+        d3d8_texture_view_changed((IDirect3DBaseTexture8 *)tex);
+    }
+    vp.x = (float)ax * ix;
+    vp.y = (float)ay * iy;
+    vp.width = (float)w * ix;
+    vp.height = (float)h * iy;
+    c.scale_x = kx / ix;
+    c.scale_y = ky / iy;
+    c.off_x = (float)(src->left - ax) * kx;
+    c.off_y = (float)(src->top - ay) * ky;
+    copy_pass(tex->sharp_rtv, &vp, &c, g.back_srv);
+}
+
 /* RECOMP_D3D8_SCREENCOPY_PROBE=n: what the source holds at the moment of the
  * first n copies, and whether drawing was going to the scene target at all.
  * The texture layer's own probe reads the destination; when that says "not
@@ -284,6 +440,11 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
     float blend_factor[4] = { 1, 1, 1, 1 };
     UINT back_w = d3d8_GetBackBufferWidth(), back_h = d3d8_GetBackBufferHeight();
     void *mapped;
+    int sharp = 0;                      /* also into tex->sharp (sharp_copy) */
+    LONG sharp_at[4] = { 0, 0, 0, 0 };
+    float sharp_k[2] = { 1.0f, 1.0f };
+    RECT whole;
+    const RECT *src_sharp = src;
 
     if (!rhi_device_ready() || !tex || !tex->image || !back_w || !back_h)
         return E_INVALIDARG;
@@ -356,6 +517,36 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
         c.scale_y = ky;
         c.off_x = (float)src->left * kx - (float)ax * kx;
         c.off_y = (float)src->top * ky - (float)ay * ky;
+        /* Part of a frame drawn larger than the title's: kept at the
+         * frame's resolution as well (D3D8Texture.sharp). */
+        sharp = sharp_on() && tex->levels == 1 && (kx >= 1.25f || ky >= 1.25f) &&
+                !d3d8_format_is_depth(tex->d3d8_format) &&
+                (((UINT)(src->right - src->left) * 4u < guest_w * 3u &&
+                  (UINT)(src->bottom - src->top) * 4u < guest_h * 3u) || d3d8_screen_inset_on());
+        sharp_at[0] = ax; sharp_at[1] = ay; sharp_at[2] = w; sharp_at[3] = h;
+        sharp_k[0] = kx; sharp_k[1] = ky;
+    } else if (sharp_on() && d3d8_screen_inset_on() && tex->levels == 1 &&
+               !d3d8_format_is_depth(tex->d3d8_format) &&
+               tex->width == d3d8_GetGuestWidth() && tex->height == d3d8_GetGuestHeight()) {
+        /* The whole screen into a texture of the title's screen size, while
+         * the title paints a picture into its screen to copy out (the
+         * screen's inset): TimeSplitters 2's handheld draws its map, copies
+         * the whole screen, and shrinks the map from that copy into the
+         * corner it copies onto the handheld. Kept at the frame's resolution
+         * too, or the map loses it there. Other whole-screen copies (glows,
+         * a soften) stay as they were. */
+        UINT guest_w = tex->width, guest_h = tex->height;
+        float kx = (float)back_w / (float)guest_w, ky = (float)back_h / (float)guest_h;
+
+        if (kx >= 1.25f || ky >= 1.25f) {
+            sharp = 1;
+            whole.left = whole.top = 0;
+            whole.right = (LONG)guest_w;
+            whole.bottom = (LONG)guest_h;
+            src_sharp = &whole;
+            sharp_at[0] = 0; sharp_at[1] = 0; sharp_at[2] = (LONG)guest_w; sharp_at[3] = (LONG)guest_h;
+            sharp_k[0] = kx; sharp_k[1] = ky;
+        }
     }
     if ((mapped = rhi_buffer_map(g.cb, RHI_MAP_WRITE_DISCARD)) != NULL) {
         memcpy(mapped, &c, sizeof c);
@@ -378,6 +569,11 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
     rhi_set_depth_state(g.depth, 0);
     rhi_set_raster_state(g.raster);
     rhi_draw(3, 0);
+    if (sharp)
+        sharp_copy(tex, src_sharp, sharp_at[0], sharp_at[1], sharp_at[2], sharp_at[3],
+                   sharp_k[0], sharp_k[1]);
+    else
+        d3d8_texture_sharp_drop(tex);   /* the whole screen, or not larger: the texture's own */
     tex->vr_sbs_ok = FALSE;
     if (d3d8_vr_eyes_layered() &&
         (!src || ((UINT)(src->right - src->left) >= back_w * 3u / 4u &&

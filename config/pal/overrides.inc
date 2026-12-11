@@ -301,6 +301,9 @@ const Ts2Cheats k_ts2_cheats = { 0, 0 };
 /* The network game's flag: not found in this release (USA's 0x0039A798);
  * the card's own traffic says whether one is on (xbox_NetGameActive). */
 const Ts2Net k_ts2_net = { 0 };
+/* Every character's arms record by slot (USA's 0x00356668): not found in
+ * this release; the drone log follows spawns only. */
+const uint32_t k_ts2_arms_pool[3] = { 0, 0, 0 };
 /* The OPTIONS page: not found in this release (USA's settings, profiles and
  * menu items); its tab is not shown and the game's own screens stay. */
 const Ts2Options k_ts2_options = { { 0 }, { 0 }, 0, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0 };
@@ -364,3 +367,6 @@ const uint32_t k_ts2_vr_seccam[] = {
 /* VR research hooks: not found in this release yet (src/recomp_manual.c,
  * docs/vr/ts2-game-hooks.md has the USA addresses). */
 const Ts2Vr k_ts2_vr = { 0 };
+
+/* VR: the death camera's skip query (ts2_vr_dead_skip): not found in this release. */
+const uint32_t k_ts2_dead_skip = 0;

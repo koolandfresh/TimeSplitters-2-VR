@@ -208,7 +208,27 @@ typedef struct D3D8Texture {
      * (d3d8_screencopy.c): made at every copy, each one waited for the
      * render thread, once a frame in levels that copy the screen. */
     RhiView                *copy_rtv;
+    /* A part of the screen copied in while the frame is drawn larger than
+     * the title's (RECOMP_RES_SCALE, VR's eyes) is kept at the frame's
+     * resolution too, in `sharp` (d3d8_screencopy.c), and sampled from there:
+     * a title's 128x128 handheld screen keeps the detail its corner of the
+     * frame had. `srv` is then sharp_srv and `plain_srv` the texture's own,
+     * which every copy still fills; d3d8_texture_sharp_drop puts it back
+     * when anything else writes the texture. */
+    RhiImage               *sharp;
+    RhiView                *sharp_srv, *sharp_rtv, *plain_srv;
+    UINT                    sharp_w, sharp_h;
 } D3D8Texture;
+
+/* d3d8_screencopy.c: the texture is written some other way (locked, or a
+ * surface of it taken to draw into): sampled from its own image again. */
+void d3d8_texture_sharp_drop(D3D8Texture *tex);
+/* d3d8_device.c: a texture's sampled view changed; a stage holding it binds
+ * the new one. */
+void d3d8_texture_view_changed(IDirect3DBaseTexture8 *texture);
+/* d3d8_device.c: whether the title is painting a picture into a corner of
+ * its screen to copy out (xbox_D3D8SetScreenInset). */
+int d3d8_screen_inset_on(void);
 
 /* d3d8_device.c: in VR, whether a copy of the whole screen into the
  * texture can be left out (nothing drawn has read it lately). */

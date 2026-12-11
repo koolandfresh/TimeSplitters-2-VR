@@ -99,6 +99,11 @@ const Ts2Cheats k_ts2_cheats = { 0x004AD690, 0x004AD694 };
  * 1 as a host's lobby opens and as a joiner picks Join Game, through the
  * lobby and the match, and 0 again when the host cancels its lobby. */
 const Ts2Net k_ts2_net = { 0x0039A798 };
+/* Every character's arms record, by slot: the table's pointer at
+ * 0x00356668, 0x1580 bytes a slot, 90 slots (the radar sub_000BF8F0 walks
+ * it; +4 the character's id, +0x13D0 the character, 0 for a free slot).
+ * Read by the drone log (RECOMP_TS2_DRONE_LOG, research). */
+const uint32_t k_ts2_arms_pool[3] = { 0x00356668u, 0x1580u, 90u };
 extern void sub_000A9900_gen(void);
 void sub_000A9900(void) { ts2_cheats_unlocked(sub_000A9900_gen); }
 
@@ -135,6 +140,13 @@ void sub_000F0EC0(void) { ts2_options_item(sub_000F0EC0_gen); }
  * evenly over its row (ts2_options_pause, ts2_options_restack). */
 extern void sub_000D6FB0_gen(void);
 void sub_000D6FB0(void) { ts2_options_pause(sub_000D6FB0_gen); }
+/* The pause menu's ring of health and armour arcs, sub_000D1DD0: called by
+ * every one of its pages (sub_000D27F0, sub_000D3C20 and eleven more, all in
+ * 0x000D27F0-0x000D92D0) each frame it is shown, and by nothing else. VR
+ * takes it as the sign that the menu is up (ts2_pause_ring), for a network
+ * game, where the menu does not pause the game. */
+extern void sub_000D1DD0_gen(void);
+void sub_000D1DD0(void) { ts2_pause_ring(sub_000D1DD0_gen); }
 /* The menus' layout, sub_000F1160 (its one argument the window): each
  * slab's middle and each item's place worked out from the slabs' tops and
  * bottoms, once. The pause page's builder calls it last (0x000D7438), so
@@ -194,7 +206,7 @@ void sub_001B5E80(void) { ts2_ui_enter(); sub_001B5E80_gen(); ts2_ui_leave(); }
 extern void sub_001B6210_gen(void);   /* PAL 0x001B6620, -0x410 */
 void sub_001B6210(void) { ts2_ui_enter(); sub_001B6210_gen(); ts2_ui_leave(); }
 extern void sub_001C0F18_gen(void);   /* PAL 0x001C1328, -0x410 */
-void sub_001C0F18(void) { ts2_ui_enter(); sub_001C0F18_gen(); ts2_ui_leave(); }
+void sub_001C0F18(void) { ts2_vr_lock_mark_tint(0xC, 0); ts2_ui_enter(); sub_001C0F18_gen(); ts2_ui_leave(); }
 extern void sub_001B5A70_gen(void);   /* PAL 0x001B5E80, -0x410 */
 void sub_001B5A70(void) { ts2_ui_enter(); sub_001B5A70_gen(); ts2_ui_leave(); }
 extern void sub_001B54D0_gen(void);   /* PAL 0x001B58E0, -0x410 */
@@ -214,7 +226,7 @@ void sub_001B3AC0(void) { ts2_ui_enter(); sub_001B3AC0_gen(); ts2_ui_leave(); }
 extern void sub_000C4F10_gen(void);   /* PAL 0x000C4F80, -0x70 */
 void sub_000C4F10(void) { ts2_ui_enter(); sub_000C4F10_gen(); ts2_ui_leave(); }
 extern void sub_001B75A0_gen(void);   /* PAL 0x001B79B0, -0x410 */
-void sub_001B75A0(void) { ts2_ui_enter(); ts2_pad_buttons_upright(); sub_001B75A0_gen(); ts2_ui_leave(); }
+void sub_001B75A0(void) { ts2_vr_lock_mark_tint(0x24, 1); ts2_ui_enter(); ts2_pad_buttons_upright(); sub_001B75A0_gen(); ts2_ui_leave(); }
 /* The pause menu's face buttons from the buttons atlas (ts2_pad_buttons_upright):
  * sub_000AA360(x0, y0, x1, y1, button, alpha) binds the atlas ([0x2BF44C]),
  * picks the button's texels (button 0 B, 1 A, 2 Y, 3 X, from the top row;
@@ -708,6 +720,9 @@ extern void sub_000DA2D0_gen(void);
 void sub_000DA2D0(void) { ts2_vr_pad_held(sub_000DA2D0_gen); }
 extern void sub_000DA280_gen(void);
 void sub_000DA280(void) { ts2_vr_pad_pressed(sub_000DA280_gen); }
+/* VR: the death camera's skip (ts2_vr_dead_skip): the held query in the
+ * dead state's update sub_00145E10, called at 0x00145FE1 for action 2. */
+const uint32_t k_ts2_dead_skip = 0x00145FE6u;
 /* VR: MapMaker's cursor moved by the stick, once a frame (k_ts2_vr_cursor). */
 extern void sub_00086E80_gen(void);
 void sub_00086E80(void) { ts2_vr_cursor_move(sub_00086E80_gen); }
@@ -813,6 +828,30 @@ void sub_000C2A20(void) { ts2_vr_scope_overlay(sub_000C2A20_gen); }
  * copied onto the gun, left out in VR (ts2_vr_sbp90_screen). */
 extern void sub_000AD750_gen(void);
 void sub_000AD750(void) { ts2_vr_sbp90_screen(sub_000AD750_gen); }
+/* Props' screens painted into the screen's corner and copied out, the same
+ * way (ts2_vr_screen_to_texture), each reached only through the draw
+ * callback a prop registers with sub_0014A400: sub_001776E0 and
+ * sub_00177160 (callback 9, registered at 0x00178F01 and 0x00178F4F),
+ * sub_00187480 (at 0x00189DC9 and 0x00189EAF) and sub_0016AE30 (at
+ * 0x0016EFF9). Every other caller of the copy is handled already: camera
+ * views (sub_00033220), a monitor's static (sub_00034A30), the handheld's
+ * map (sub_000E60C0), the SBP90, and the camera effects pass's
+ * full-screen copy (sub_000CA330). */
+extern void sub_001776E0_gen(void);
+void sub_001776E0(void) { ts2_vr_screen_to_texture(sub_001776E0_gen, 0x001776E0u); }
+extern void sub_00177160_gen(void);
+void sub_00177160(void) { ts2_vr_screen_to_texture(sub_00177160_gen, 0x00177160u); }
+extern void sub_00187480_gen(void);
+void sub_00187480(void) { ts2_vr_screen_to_texture(sub_00187480_gen, 0x00187480u); }
+extern void sub_0016AE30_gen(void);
+void sub_0016AE30(void) { ts2_vr_screen_to_texture(sub_0016AE30_gen, 0x0016AE30u); }
+/* The handheld's whole map pass the same way (sub_000E60C0, which draws the
+ * map into the corner and copies it, returning to 0x000E640D): its sites listed above
+ * kept their pixels, but anything else it draws there (the targeting
+ * reticle in Space Station) was placed by no site and went onto the HUD's
+ * plane. */
+extern void sub_000E60C0_gen(void);
+void sub_000E60C0(void) { ts2_vr_screen_to_texture(sub_000E60C0_gen, 0x000E60C0u); }
 
 /* The game's aim mode, sub_00140B00 (action 4, called once by the player
  * update at 0x001468FC): kept off out of camera views in VR (ts2_vr_aim_mode). */
@@ -861,3 +900,10 @@ extern void sub_000AC220_gen(void);
 void sub_000AC220(void) { ts2_vr_muzzle_now(sub_000AC220_gen); }
 extern void sub_0012A5F0_gen(void);
 void sub_0012A5F0(void) { ts2_vr_instance_draw(sub_0012A5F0_gen, sub_001C98AF); }
+
+/* VR: the Homing Launcher's lock-on markers, sub_000C3E60 (called by the
+ * HUD's crosshair routine sub_000C83B0 at 0x000C8844 while weapon 14 is
+ * held, and at 0x000C7EA5): drawn at each target in the world
+ * (ts2_vr_lock_marks). */
+extern void sub_000C3E60_gen(void);
+void sub_000C3E60(void) { ts2_vr_lock_marks(sub_000C3E60_gen); }

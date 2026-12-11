@@ -37,7 +37,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <time.h>
 #include "recomp_config.h"
+#include "platform/recomp_fault.h"
 #include "hle_settings.h"
 #include "touch_controls.h"
 #include "platform/host_main.h"
@@ -53,6 +57,26 @@ extern int recomp_title_main(int argc, char **argv);
 #endif
 
 static FILE *g_log_file;
+static int g_log_read = -1;             /* the pipe's end log_pump reads */
+
+/* The log's last LOG_TAIL bytes, for a crash's report (crash_last.txt):
+ * written by log_pump alone, read by the crash handler. */
+#define LOG_TAIL 16384
+static char g_tail[LOG_TAIL];
+static volatile size_t g_tail_at;       /* the next byte's place */
+static volatile int g_tail_full;
+static volatile int g_pump_busy;        /* between a read and its write to the file */
+
+static void tail_add(const char *p, size_t n)
+{
+    while (n--) {
+        g_tail[g_tail_at] = *p++;
+        if (++g_tail_at == LOG_TAIL) {
+            g_tail_at = 0;
+            g_tail_full = 1;
+        }
+    }
+}
 
 /* Copies the pipe to logcat, a line at a time, and to the log file. */
 static void *log_pump(void *arg)
@@ -64,10 +88,13 @@ static void *log_pump(void *arg)
 
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         ssize_t i;
+        g_pump_busy = 1;
         if (g_log_file) {
             fwrite(buf, 1, (size_t)n, g_log_file);
             fflush(g_log_file);
         }
+        tail_add(buf, (size_t)n);
+        g_pump_busy = 0;
         for (i = 0; i < n; i++) {
             if (buf[i] == '\n' || used == sizeof line - 1) {
                 line[used] = '\0';
@@ -124,8 +151,85 @@ static void start_output(const char *files)
     close(fds[1]);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    g_log_read = fds[0];
     if (pthread_create(&thread, NULL, log_pump, (void *)(intptr_t)fds[0]) == 0)
         pthread_detach(thread);
+}
+
+static void put(int fd, const char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0) {
+        ssize_t w = write(fd, s, n);
+        if (w <= 0)
+            return;
+        s += w;
+        n -= (size_t)w;
+    }
+}
+
+/* After a crash's report (recomp_fault_set_after_crash), before the process
+ * dies. The report went into the pipe, and the process would die before
+ * log_pump had written it to the log file: it is given half a second to
+ * catch up. Then crash_last.txt in the files folder (the working folder):
+ * the build, where the game was, and the log's last lines. The next start
+ * keeps it as crash_<when>.txt (keep_crash). In a signal handler, so
+ * open/write, not stdio, for the file. */
+static void after_crash(void)
+{
+    char head[768], where[96];
+    struct timespec ten_ms = { 0, 10 * 1000 * 1000 };
+    int k, fd;
+
+    for (k = 0; k < 50 && g_log_read >= 0; k++) {
+        int left = 0;
+        if ((ioctl(g_log_read, FIONREAD, &left) != 0 || left <= 0) && !g_pump_busy)
+            break;
+        nanosleep(&ten_ms, NULL);
+    }
+    nanosleep(&ten_ms, NULL);
+    fd = open("crash_last.txt", O_WRONLY | O_CREAT | O_TRUNC, 0660);
+    if (fd < 0)
+        return;
+    xbox_vr_crash_where(where, sizeof where);
+    snprintf(head, sizeof head,
+             "The game crashed.\n\nBuild: %s %s (%s, %s)\nWhere: %s\n\n"
+             "The log's last lines follow. The whole log is xboxrecomp.log until the game is started "
+             "again, then xboxrecomp.1.log.\n\n",
+             recomp_build_name()[0] ? recomp_build_name() : "not stamped", recomp_build_version(),
+             recomp_build_commit()[0] ? recomp_build_commit() : "no commit", recomp_build_date(), where);
+    put(fd, head);
+    {
+        size_t at = g_tail_at;
+        ssize_t w;
+        if (g_tail_full)
+            w = write(fd, g_tail + at, LOG_TAIL - at);
+        w = write(fd, g_tail, at);
+        (void)w;
+    }
+    close(fd);
+}
+
+/* The last run's crash_last.txt, if it crashed, kept as crash_<when>.txt
+ * (when it crashed), and named to the VR menu (RECOMP_LAST_CRASH: ABOUT). */
+static void keep_crash(const char *files)
+{
+    char from[1024], to[1024], name[64];
+    struct stat st;
+    struct tm tm;
+    time_t t;
+
+    snprintf(from, sizeof from, "%s/crash_last.txt", files);
+    if (stat(from, &st) != 0)
+        return;
+    t = st.st_mtime;
+    localtime_r(&t, &tm);
+    strftime(name, sizeof name, "crash_%Y-%m-%d_%H%M%S.txt", &tm);
+    snprintf(to, sizeof to, "%s/%s", files, name);
+    if (rename(from, to) != 0)
+        return;
+    setenv("RECOMP_LAST_CRASH", name, 1);
+    fprintf(stderr, "[ANDROID] the last run crashed: its report is %s, its log xboxrecomp.1.log\n", name);
 }
 
 static char *trim(char *s)
@@ -274,6 +378,8 @@ int SDL_main(int argc, char *argv[])
     mkdir(files, 0770);
     start_output(files);
     fprintf(stderr, "[ANDROID] files folder %s\n", files);
+    keep_crash(files);
+    recomp_fault_set_after_crash(after_crash);
     read_switches(files);
     /* A Meta Quest: VR, before anything reads the renderer's settings. */
     xbox_vr_android_early(SDL_GetAndroidJNIEnv(), SDL_GetAndroidActivity());

@@ -909,7 +909,8 @@ static const char kMenu[] =
      * radii; fill: its colour; aux: the edge's colour, or a glyph's cell in
      * the atlas, or a wedge's middle angle (clockwise from up) and half its
      * span, radians; shape: radius, edge width, kind (0 box, 1 glyph,
-     * 2 capsule, 3 wedge), softness (pixels). */
+     * 2 capsule, 3 wedge, 4 the title's mark: its whole image, premultiplied,
+     * aux the atlas's size so the uv is 0..1), softness (pixels). */
     "VSOut vs_main(uint id : SV_VertexID) {\n"
     "    uint k = id / 6u, v = id - k * 6u;\n"
     "    uint c = v < 3u ? v : (v == 3u ? 2u : (v == 4u ? 1u : 3u));\n"
@@ -917,8 +918,8 @@ static const char kMenu[] =
     "    float4 r = q[k * 4u], s = q[k * 4u + 3u];\n"
     "    float2 lo = r.xy, hi = r.zw;\n"
     "    if (s.z > 1.5) { lo = min(r.xy, r.zw) - s.x; hi = max(r.xy, r.zw) + s.x; }\n"
-    "    if (s.z > 2.5) { lo = r.xy - r.w; hi = r.xy + r.w; }\n"
-    "    float grow = s.z > 0.5 && s.z < 1.5 ? 0.0 : max(s.w, 1.0) + 1.0;\n"
+    "    if (s.z > 2.5 && s.z < 3.5) { lo = r.xy - r.w; hi = r.xy + r.w; }\n"
+    "    float grow = (s.z > 0.5 && s.z < 1.5) || s.z > 3.5 ? 0.0 : max(s.w, 1.0) + 1.0;\n"
     "    float2 p = lerp(lo - grow, hi + grow, t);\n"
     "    VSOut o;\n"
     "    o.pos = float4(p / info.zw * float2(2, -2) + float2(-1, 1), 0, 1);\n"
@@ -928,10 +929,12 @@ static const char kMenu[] =
     "    return o;\n"
     "}\n"
     "Texture2D<float4> atlas : register(t8);\n"
+    "Texture2D<float4> image : register(t9);\n"
     "SamplerState smp : register(s8);\n"
     "float4 ps_main(VSOut i) : SV_Target {\n"
     "    float4 col = i.fill;\n"
     "    float sd;\n"
+    "    if (i.shape.z > 3.5) return image.Sample(smp, i.uv) * col.a;\n"
     "    if (i.shape.z > 0.5 && i.shape.z < 1.5) {\n"
     "        float a = atlas.Sample(smp, i.uv).r * col.a;\n"
     "        return float4(col.rgb * a, a);\n"
@@ -958,11 +961,17 @@ static const char kMenu[] =
 
 /* The faces the menu uses: their size in design units and weight. */
 enum { F_LABEL, F_OPT, F_VALUE, F_SUB, F_HINT, F_HINT_B, F_SECTION, F_RAILHEAD, F_RAIL, F_TITLE,
-       F_BODY, F_ABOUT, F_COUNT };      /* BODY, ABOUT: the wide panel's right-hand column */
+       F_BODY, F_ABOUT, F_BRAND, F_BTN_B, F_GROUP, F_KEY, F_COUNT };
+/* BODY, ABOUT: the help column; BRAND: the game's name in the top bar;
+ * BTN_B: RESUME; GROUP: the rail's and the help column's small headings;
+ * KEY: a control's name in its box along the foot. */
 static const struct { float size; int bold; } k_faces[F_COUNT] = {
-    { 16, 0 }, { 13, 0 }, { 14, 0 }, { 13, 0 }, { 12, 0 }, { 12, 1 }, { 12, 1 }, { 13, 1 },
-    { 15, 0 }, { 30, 1 }, { 15, 0 }, { 22, 1 },
+    { 16, 0 }, { 13, 0 }, { 14, 0 }, { 14, 0 }, { 12, 0 }, { 12, 1 }, { 13, 1 }, { 13, 1 },
+    { 15, 0 }, { 30, 1 }, { 15, 0 }, { 22, 1 }, { 16, 1 }, { 15, 1 }, { 10, 1 }, { 10, 1 },
 };
+/* More faces than the platform's atlas takes and the menu falls back to the
+ * 8x8 font, scaled: blocky. */
+typedef char k_faces_fit_the_atlas[F_COUNT <= VR_FONT_FACES ? 1 : -1];
 
 static struct {
     int          tried, ok;
@@ -972,6 +981,9 @@ static struct {
     RhiRasterState *clip;
     RhiImage    *img;
     RhiView     *srv;
+    RhiImage    *icon_img;              /* the title's mark (xbox_vr_menu_icon), for t9 */
+    RhiView     *icon_srv;
+    const unsigned char *icon_of;
     VrFontAtlas  font;
     int          face_of[F_COUNT];      /* the atlas's face for each */
     float        scale_of[F_COUNT];     /* its glyphs' size, of their texels */
@@ -1359,71 +1371,102 @@ static void text_centre(int layer, int f, float cx, float base, uint32_t rgb, co
 
 /* ── the layout ── */
 
-/* The design's colours. */
-#define C_PANEL    0x121821u
-#define C_PANEL_ED 0x2A3544u
-#define C_RAIL     0x0D1219u
-#define C_RAIL_ED  0x222C39u
-#define C_CARD     0x18202Bu
-#define C_CARD_ED  0x253141u
-#define C_SEP      0x222D3Bu
-#define C_WELL     0x0F151Du
-#define C_BTN      0x16202Bu
-#define C_BTN_ED   0x2E3B4Cu
-#define C_TEXT     0xE8EDF2u
-#define C_TEXT2    0xC7D0DBu
-#define C_DIM      0x8B96A5u
-#define C_CYAN     0x4CC3FFu
-#define C_CYAN_TXT 0x04121Cu
-#define C_VALUE    0xA5E2FFu
-#define C_FOCUS    0x1F2C3Bu
-#define C_OFF      0x2A3544u
+/* The design's colours: a dark console, an orange for what is set or
+ * chosen (a switch on, the option picked, a slider's fill, the page shown),
+ * and cyan only for the highlight, where the hand or the stick is. */
+#define C_BAR      0x10141Bu            /* the top bar, the foot, the bar of page actions */
+#define C_PANEL    0x121720u            /* the page */
+#define C_PANEL_ED 0x2A3340u
+#define C_RAIL     0x0E1218u            /* the rail of pages and the help column */
+#define C_RAIL_ED  0x1E2530u
+#define C_CARD     0x1A212Bu
+#define C_SEP      0x1E2530u
+#define C_WELL     0x0D1117u
+#define C_WELL_ED  0x262E3Au
+#define C_BTN      0x1A212Bu
+#define C_BTN_ED   0x2E3845u
+#define C_KEY_ED   0x3A4553u
+#define C_TEXT     0xEEF2F6u
+#define C_TEXT2    0xC3CCD7u
+#define C_DIM      0x8D99A8u
+#define C_ACCENT   0xFF8A1Fu
+#define C_ACC_TXT  0x0B0E13u
+#define C_RING     0x3CC8F0u
+#define C_VALUE    0xF2F5F8u
+#define C_FOCUS    0x1A212Bu
+#define C_TAB_ON   0x1F2732u
+#define C_OFF      0x2A3340u
+#define C_LIVE     0xF0A040u
 
-/* The wide panel, VR_MENU_W x VR_MENU_H design units: the rail of pages
- * down the left; the page's cards in two columns, split between cards where
- * the taller column is shortest, scrolled together when they do not fit;
- * and a column at the right on the highlighted row (what it does, what it
- * is now), under the title's picture on a page that has one. */
+/* The wide panel, VR_MENU_W x VR_MENU_H design units: a bar across the top
+ * (the game's name, where you are, RECENTRE, SCREENSHOT, RESUME); the rail
+ * of pages down the left, in groups; the page between them, under a bar of
+ * its actions that stays put (PAGE LOCK, PAGE DEFAULTS, QUIT GAME), its
+ * sections in one column that scrolls; the help column at the right, on the
+ * highlighted row (under the title's picture on a page that has one); and
+ * the controls along the foot. */
 #define P_X0 24.0f
 #define P_Y0 24.0f
 #define P_X1 (VR_MENU_W - 24.0f)
-#define P_Y1 696.0f
-#define RAIL_X1 198.0f
-#define TAB_X0 32.0f                    /* a tab's place (its box 4 inside) */
+#define P_Y1 (VR_MENU_H - 40.0f)          /* under it, the grab bar (VR_MENU_HANDLE_Y) */
+#define TOP_Y1 84.0f                    /* the top bar: P_Y0 to here */
+#define FOOT_Y0 (P_Y1 - 52.0f)          /* the foot: here to P_Y1 */
+#define RAIL_X1 232.0f
+#define TAB_X0 32.0f                    /* a tab's place */
 #define TAB_X1 (RAIL_X1 - 8.0f)
-#define V_TOP 98.0f                     /* the scrolled area */
-#define V_BOT 646.0f
-#define ROW_H 46.0f
-#define COL_GAP 18.0f                   /* between the two columns of cards */
-/* The right-hand column: what the highlighted row does, and the title's
- * picture (xbox_vr_page_canvas), CANVAS_MAX of its shapes at most. */
-#define AB_W 316.0f
-#define AB_X1 (P_X1 - 24.0f)
+#define ACT_Y1 140.0f                   /* the bar of page actions: TOP_Y1 to here */
+#define V_TOP ACT_Y1                    /* the scrolled area */
+#define V_BOT FOOT_Y0
+#define ROW_H 52.0f
+/* The help column: what the highlighted row does, and the title's picture
+ * (xbox_vr_page_canvas), CANVAS_MAX of its shapes at most. */
+#define AB_W 320.0f
+#define AB_X1 P_X1
 #define AB_X0 (AB_X1 - AB_W)
 #define CANVAS_MAX 1600
 /* The scroll bar, wide enough to be grabbed: a pill this wide left of the
- * right-hand column, the cards ending SB_GAP short of it on a page that
- * scrolls; its thumb at least SB_MIN tall. */
-#define SB_X1 (AB_X0 - 14.0f)
-#define SB_W 28.0f
+ * help column, the rows ending SB_GAP short of it on a page that scrolls;
+ * its thumb at least SB_MIN tall. */
+#define SB_X1 (AB_X0 - 10.0f)
+#define SB_W 22.0f
 #define SB_GAP 14.0f
 #define SB_MIN 56.0f
 /* The rail of pages scrolls when there are more tabs than fit between
  * RV_TOP and RV_BOT: a scroll bar as the rows' beside the tabs, the rail
- * RB_ADD wider for it. Tabs TAB_H apart (13 fit). */
-#define RV_TOP 72.0f
-#define RV_BOT 622.0f
-#define TAB_H 42.0f
-#define RB_ADD 38.0f
+ * RB_ADD wider for it. Tabs TAB_H apart, a group's heading GROUP_H above
+ * its first. */
+#define RV_TOP (TOP_Y1 + 6.0f)
+#define RV_BOT (FOOT_Y0 - 6.0f)
+#define TAB_H 38.0f
+#define GROUP_H 32.0f
+#define RB_ADD 30.0f
 
-/* The rail's height with all its tabs, and whether it scrolls. */
-static float rail_height(const VrMenuView *mv) { return TAB_H * (float)mv->ntabs + 2.0f; }
+/* Where tab i is down the rail (its top, from the rail's), with a group's
+ * heading above the first tab of each group; the rail's height with all of
+ * them; and whether it scrolls. */
+static float tab_y(const VrMenuView *mv, int i)
+{
+    int k, g = 1;
+
+    for (k = 1; k <= i && k < mv->ntabs; k++)
+        if (mv->tab_group[k] != mv->tab_group[k - 1])
+            g++;
+    return TAB_H * (float)i + GROUP_H * (float)g;
+}
+static float rail_height(const VrMenuView *mv)
+{
+    return mv->ntabs > 0 ? tab_y(mv, mv->ntabs - 1) + TAB_H + 4.0f : 0.0f;
+}
 static int rail_scrolls(const VrMenuView *mv)
 {
     return mv->ntabs > 0 && rail_height(mv) > RV_BOT - RV_TOP;
 }
-/* Where the rail ends and the page begins. */
-static float rail_x1(const VrMenuView *mv) { return RAIL_X1 + (rail_scrolls(mv) ? RB_ADD : 0.0f); }
+/* Where the rail ends and the page begins, and where the page's rows go. */
+static float rail_x1(const VrMenuView *mv)
+{
+    return mv->ntabs > 0 ? RAIL_X1 + (rail_scrolls(mv) ? RB_ADD : 0.0f) : P_X0;
+}
+static float page_x0(const VrMenuView *mv) { return rail_x1(mv) + 28.0f; }
 
 /* Where the drawn panel's controls are, for the pointer (vr_draw_menu_hit):
  * made as the panel is laid out, the scrolled rows clipped to what shows.
@@ -1478,7 +1521,8 @@ int vr_draw_menu_hit(float x, float y, VrMenuHit *out)
 }
 
 /* Text wrapped at word breaks to `width`, from (x, base), a line every `lh`,
- * no line below `bottom`; the baseline after the last line back. */
+ * no line below `bottom`; the baseline after the last line back. Layer L
+ * below 0 measures only. */
 static float text_wrap(int L, int f, float x, float base, float width, float lh, float bottom,
                        uint32_t rgb, const char *t)
 {
@@ -1509,13 +1553,25 @@ static float text_wrap(int L, int f, float x, float base, float width, float lh,
             take = len < sizeof line ? len : sizeof line - 1;
         memcpy(line, t, take);
         line[take] = 0;
-        text(L, f, x, base, rgb, 1.0f, line, 0.0f);
+        if (L >= 0)
+            text(L, f, x, base, rgb, 1.0f, line, 0.0f);
         t += take;
         while (*t == ' ')
             t++;
         base += lh;
     }
     return base;
+}
+
+/* The same in capitals (a heading of the design's, from a name in any case). */
+static void upper(char *out, size_t n, const char *in)
+{
+    size_t k;
+
+    for (k = 0; k + 1 < n && in[k]; k++)
+        out[k] = (char)(in[k] >= 'a' && in[k] <= 'z' ? in[k] - 32 : in[k]);
+    if (n)
+        out[k < n ? k : n - 1] = 0;
 }
 
 /* A row's label, then its note dim after it; the end of them back. */
@@ -1545,15 +1601,19 @@ static void row_control(int L, const VrMenuView *mv, int i, float lend, float rx
     nice_case(v, sizeof v, mv->value[i]);
     switch (mv->ctl[i]) {
     case VR_CTL_TOGGLE: {
-        float x0 = rx - 46.0f;
-        /* The switch itself flips it (the row's name only picks the row
-         * out, vr_core.c menu_input): its box and a margin round it. */
+        /* The switch, its state named beside it. The switch itself flips it
+         * (the row's name only picks the row out, vr_core.c menu_input): its
+         * box and a margin round it. */
+        float x0 = rx - 48.0f;
+        int on = mv->on[i];
         hit_add(VR_HIT_RIGHT, i, 0, x0 - 10.0f, cy - 18.0f, rx + 6.0f, cy + 18.0f, 0, 0, 1);
-        fill_box(L, x0, cy - 13.0f, rx, cy + 13.0f, 13.0f, mv->on[i] ? C_CYAN : C_OFF, 1.0f);
-        if (mv->on[i])
-            fill_box(L, rx - 23.0f, cy - 10.0f, rx - 3.0f, cy + 10.0f, 10.0f, C_CYAN_TXT, 1.0f);
+        if (on)
+            fill_box(L, x0, cy - 13.0f, rx, cy + 13.0f, 13.0f, C_ACCENT, 1.0f);
         else
-            fill_box(L, x0 + 3.0f, cy - 10.0f, x0 + 23.0f, cy + 10.0f, 10.0f, C_DIM, 1.0f);
+            box(L, x0, cy - 13.0f, rx, cy + 13.0f, 13.0f, C_WELL, 1.0f, C_KEY_ED, 1.0f, 1.0f, 1.0f);
+        fill_box(L, on ? rx - 23.0f : x0 + 3.0f, cy - 10.0f, on ? rx - 3.0f : x0 + 23.0f, cy + 10.0f, 10.0f,
+                 on ? C_ACC_TXT : C_DIM, 1.0f);
+        text_right(L, F_VALUE, x0 - 12.0f, mid(F_VALUE, cy), on ? C_VALUE : C_TEXT2, on ? "On" : "Off");
         return;
     }
     case VR_CTL_CHOICE: {
@@ -1562,38 +1622,45 @@ static void row_control(int L, const VrMenuView *mv, int i, float lend, float rx
         for (k = 0; k < n; k++) {
             char o[16];
             nice_case(o, sizeof o, mv->opt[i][k]);
-            w[k] = text_w(F_OPT, o, 0.0f) + 22.0f;
+            w[k] = text_w(F_OPT, o, 0.0f) + 24.0f;
+            if (w[k] < 48.0f)
+                w[k] = 48.0f;
             total += w[k] + (k ? 4.0f : 0.0f);
         }
-        if (n > 0 && rx - total >= lend + 20.0f) {
-            /* The options side by side, the set one filled. */
+        if (n > 0 && n <= 4 && rx - total >= lend + 24.0f) {
+            /* A few short options side by side, the set one filled. */
             float x = rx - total + 4.0f;
-            fill_box(L, rx - total, cy - 18.0f, rx, cy + 18.0f, 10.0f, C_WELL, 1.0f);
+            box(L, rx - total, cy - 18.0f, rx, cy + 18.0f, 8.0f, C_WELL, 1.0f, C_WELL_ED, 1.0f, 1.0f, 1.0f);
             for (k = 0; k < n; k++) {
                 char o[16];
                 int cur = k == mv->cur[i];
                 nice_case(o, sizeof o, mv->opt[i][k]);
                 hit_add(VR_HIT_OPT, i, k, x - 2.0f, cy - 18.0f, x + w[k] + 2.0f, cy + 18.0f, 0, 0, 1);
                 if (cur)
-                    fill_box(L, x, cy - 14.0f, x + w[k], cy + 14.0f, 7.0f, C_CYAN, 1.0f);
-                text_centre(L, F_OPT, x + w[k] * 0.5f, mid(F_OPT, cy), cur ? C_CYAN_TXT : C_TEXT2, o);
+                    fill_box(L, x, cy - 14.0f, x + w[k], cy + 14.0f, 6.0f, C_ACCENT, 1.0f);
+                text_centre(L, F_OPT, x + w[k] * 0.5f, mid(F_OPT, cy), cur ? C_ACC_TXT : C_TEXT2, o);
                 x += w[k] + 4.0f;
             }
             return;
         }
         {
-            /* The value between arrows. */
-            float tw = text_w(F_VALUE, v, 0.0f), bw = tw + 64.0f;
-            uint32_t arrow = lit ? C_CYAN : C_DIM;
-            if (bw < 132.0f) bw = 132.0f;
-            if (bw > rx - lend - 12.0f && rx - lend - 12.0f > 132.0f)
-                bw = rx - lend - 12.0f;
-            hit_add(VR_HIT_LEFT, i, 0, rx - bw, cy - 18.0f, rx - bw * 0.5f, cy + 18.0f, 0, 0, 1);
-            hit_add(VR_HIT_RIGHT, i, 0, rx - bw * 0.5f, cy - 18.0f, rx, cy + 18.0f, 0, 0, 1);
-            fill_box(L, rx - bw, cy - 18.0f, rx, cy + 18.0f, 10.0f, C_WELL, 1.0f);
-            chevron(L, rx - bw + 16.0f, cy, -1, arrow);
-            chevron(L, rx - 16.0f, cy, 1, arrow);
-            text_centre(L, F_VALUE, rx - bw * 0.5f, mid(F_VALUE, cy), C_VALUE, v);
+            /* The value between arrows, each a button of its own. */
+            float tw = text_w(F_VALUE, v, 0.0f), bw = tw + 28.0f, ab = 34.0f;
+            uint32_t arrow = lit ? C_RING : C_TEXT2;
+            if (bw < 140.0f) bw = 140.0f;
+            if (bw + 2.0f * (ab + 6.0f) > rx - lend - 12.0f && rx - lend - 12.0f > 140.0f + 2.0f * (ab + 6.0f))
+                bw = rx - lend - 12.0f - 2.0f * (ab + 6.0f);
+            hit_add(VR_HIT_LEFT, i, 0, rx - bw - 2.0f * (ab + 6.0f), cy - 18.0f, rx - bw * 0.5f - ab - 6.0f,
+                    cy + 18.0f, 0, 0, 1);
+            hit_add(VR_HIT_RIGHT, i, 0, rx - bw * 0.5f - ab - 6.0f, cy - 18.0f, rx, cy + 18.0f, 0, 0, 1);
+            box(L, rx - ab, cy - 17.0f, rx, cy + 17.0f, 6.0f, C_BTN, 1.0f, C_BTN_ED, 1.0f, 1.0f, 1.0f);
+            chevron(L, rx - ab * 0.5f, cy, 1, arrow);
+            box(L, rx - ab - 6.0f - bw, cy - 17.0f, rx - ab - 6.0f, cy + 17.0f, 6.0f, C_WELL, 1.0f, C_WELL_ED,
+                1.0f, 1.0f, 1.0f);
+            text_centre(L, F_VALUE, rx - ab - 6.0f - bw * 0.5f, mid(F_VALUE, cy), C_VALUE, v);
+            box(L, rx - 2.0f * ab - 12.0f - bw, cy - 17.0f, rx - ab - 12.0f - bw, cy + 17.0f, 6.0f, C_BTN, 1.0f,
+                C_BTN_ED, 1.0f, 1.0f, 1.0f);
+            chevron(L, rx - 1.5f * ab - 12.0f - bw, cy, -1, arrow);
         }
         return;
     }
@@ -1601,17 +1668,17 @@ static void row_control(int L, const VrMenuView *mv, int i, float lend, float rx
         /* With arrows (the NETWORK page's address), the slider stays, with
          * a step button at each end of the track, STEP_SP from it: the bar
          * for the rough number, an arrow for the exact one. */
-#define STEP_BW 38.0f
-#define STEP_SP 16.0f
-        float x1 = rx - 72.0f - 12.0f, x0 = lend + 16.0f, fx, f0, grab = 14.0f;
-        if (x0 < rx - 260.0f) x0 = rx - 260.0f;         /* the tracks line up */
+#define STEP_BW 36.0f
+#define STEP_SP 14.0f
+        float x1 = rx - 76.0f - 12.0f, x0 = lend + 16.0f, fx, f0, grab = 14.0f;
+        if (x0 < rx - 300.0f) x0 = rx - 300.0f;         /* the tracks line up */
         if (mv->arrows[i]) {
             /* The number beside it is short, or the buttons would leave no
              * bar: its room is its own width (52 at least, so a number
              * growing a digit does not move the bar). */
             float vw = text_w(F_VALUE, v, 0.0f) + 14.0f, left = lend + 14.0f;
             if (vw < 52.0f) vw = 52.0f;
-            if (left < rx - 300.0f) left = rx - 300.0f;
+            if (left < rx - 320.0f) left = rx - 320.0f;
             x1 = rx - vw - STEP_BW - STEP_SP;
             x0 = left + STEP_BW + STEP_SP;
             grab = STEP_SP - 6.0f;      /* the track's place ends where a button's begins */
@@ -1634,156 +1701,195 @@ static void row_control(int L, const VrMenuView *mv, int i, float lend, float rx
                 int over = !end && mv->ptr_on && mv->ptr_x >= bx0 - 6.0f && mv->ptr_x <= bx1 + 6.0f &&
                            mv->ptr_y >= cy - 21.0f && mv->ptr_y <= cy + 21.0f &&
                            mv->ptr_y >= V_TOP && mv->ptr_y <= V_BOT;
-                uint32_t ink = end ? C_OFF : held ? C_CYAN_TXT : (lit || over) ? C_CYAN : C_TEXT2;
+                uint32_t ink = end ? C_OFF : held ? C_ACC_TXT : (lit || over) ? C_RING : C_TEXT2;
                 hit_add(VR_HIT_STEP, i, dir, bx0 - 6.0f, cy - 21.0f, bx1 + 6.0f, cy + 21.0f, 0, 0, 1);
-                box(L, bx0, cy - 17.0f, bx1, cy + 17.0f, 9.0f, held ? C_CYAN : over ? C_FOCUS : C_BTN, 1.0f,
-                    over || held ? C_CYAN : C_BTN_ED, 1.0f, over ? 2.0f : 1.0f, 1.0f);
+                box(L, bx0, cy - 17.0f, bx1, cy + 17.0f, 6.0f, held ? C_ACCENT : C_BTN, 1.0f,
+                    over ? C_RING : C_BTN_ED, 1.0f, over ? 2.0f : 1.0f, 1.0f);
                 arrow_head(L, (bx0 + bx1) * 0.5f, cy, dir, 7.0f, ink);
             }
         }
 #undef STEP_BW
 #undef STEP_SP
-        fill_box(L, x0, cy - 4.0f, x1, cy + 4.0f, 4.0f, C_WELL, 1.0f);
+        box(L, x0, cy - 5.0f, x1, cy + 5.0f, 5.0f, C_WELL, 1.0f, C_WELL_ED, 1.0f, 1.0f, 1.0f);
         if (fx > f0 + 0.5f)
-            fill_box(L, f0, cy - 4.0f, fx, cy + 4.0f, 4.0f, C_CYAN, 1.0f);
+            fill_box(L, f0, cy - 4.0f, fx, cy + 4.0f, 4.0f, C_ACCENT, 1.0f);
         else if (fx < f0 - 0.5f)
-            fill_box(L, fx, cy - 4.0f, f0, cy + 4.0f, 4.0f, C_CYAN, 1.0f);
+            fill_box(L, fx, cy - 4.0f, f0, cy + 4.0f, 4.0f, C_ACCENT, 1.0f);
         if (mv->frac0[i] > 0.0f)
-            fill_box(L, f0 - 1.0f, cy - 7.0f, f0 + 1.0f, cy + 7.0f, 1.0f, C_DIM, 1.0f);
-        box(L, fx - 10.0f, cy - 10.0f, fx + 10.0f, cy + 10.0f, 10.0f, C_TEXT, 1.0f, C_CYAN, 1.0f,
-            lit ? 4.0f : 3.0f, 1.0f);
+            fill_box(L, f0 - 1.0f, cy - 8.0f, f0 + 1.0f, cy + 8.0f, 1.0f, C_DIM, 1.0f);
+        box(L, fx - 10.0f, cy - 10.0f, fx + 10.0f, cy + 10.0f, 10.0f, C_TEXT, 1.0f, lit ? C_RING : C_ACCENT, 1.0f,
+            3.0f, 1.0f);
         text_right(L, F_VALUE, rx, mid(F_VALUE, cy), C_VALUE, v);
         return;
     }
     case VR_CTL_PROGRESS: {
-        /* A chunky bar filled to frac, the title's text after it. */
+        /* A bar filled to frac, the title's text after it. */
         float tw = v[0] ? text_w(F_VALUE, v, 0.0f) + 14.0f : 0.0f, x1 = rx - tw, x0 = lend + 16.0f;
         if (x1 - x0 < 90.0f)
             x0 = x1 - 90.0f;
-        fill_box(L, x0, cy - 9.0f, x1, cy + 9.0f, 9.0f, C_WELL, 1.0f);
+        box(L, x0, cy - 6.0f, x1, cy + 6.0f, 6.0f, C_WELL, 1.0f, C_WELL_ED, 1.0f, 1.0f, 1.0f);
         if (mv->frac[i] > 0.0f)
-            fill_box(L, x0, cy - 9.0f, x0 + (x1 - x0) * mv->frac[i], cy + 9.0f, 9.0f, C_CYAN, 1.0f);
+            fill_box(L, x0, cy - 6.0f, x0 + (x1 - x0) * mv->frac[i], cy + 6.0f, 6.0f, C_ACCENT, 1.0f);
         if (v[0])
-            text_right(L, F_VALUE, rx, mid(F_VALUE, cy), C_VALUE, v);
+            text_right(L, F_VALUE, rx, mid(F_VALUE, cy), C_TEXT2, v);
         return;
     }
     default:
         if (v[0])
             text_right(L, F_VALUE, rx, mid(F_VALUE, cy),
-                       mv->kind[i] == VR_ROW_FIXED ? C_TEXT2 : C_VALUE, v);
+                       mv->kind[i] == VR_ROW_FIXED ? C_TEXT2 : mv->kind[i] == VR_ROW_INFO ? C_TEXT2 : C_VALUE, v);
         return;
     }
 }
 
-/* Rows i0..i1 of the page, from y (content units, 0 at the top of the
- * scrolled area), drawn when `draw`; the height back, and where the
- * highlighted row is if it is among them (its top including a heading above
- * it, and its bottom; -1 when not). */
+/* A button of the panel's (its label, and what its last press did, dim,
+ * after it): from x, `h` tall from y0, `w` wide (0: as wide as its words);
+ * filled with the accent (`primary`), or with its row's own colour (a
+ * tint: PAGE LOCK while locked, QUIT GAME), else plain; the highlight a cyan
+ * edge. Scrolled (1) or not (0), for the pointer. Its width back. */
+static float panel_button(int L, const VrMenuView *mv, int i, float x, float y0, float h, float w,
+                          int primary, int scrolled, int f)
+{
+    char t[VR_MENU_CHARS + 1], val[VR_MENU_VALUE + 1];
+    int on = i == mv->sel;
+    float tw, vw = 0.0f, tx;
+    uint32_t fill = C_BTN, edge = C_BTN_ED, ink = mv->rgb[i] ? mv->rgb[i] : C_TEXT, ink2 = C_DIM;
+
+    nice_case(t, sizeof t, mv->label[i]);
+    nice_case(val, sizeof val, mv->value[i]);
+    tw = text_w(f, t, 0.0f);
+    if (val[0])
+        vw = 8.0f + text_w(F_OPT, val, 0.0f);
+    if (w <= 0.0f)
+        w = tw + vw + 36.0f;
+    else if (tw + vw > w - 20.0f)
+        vw = 0.0f;                      /* no room for what it did: the label alone */
+    if (primary) {
+        fill = edge = C_ACCENT;
+        ink = ink2 = C_ACC_TXT;
+    } else if (mv->tint[i]) {
+        fill = mix_rgb(C_BTN, mv->tint[i], 0.22f);
+        edge = mix_rgb(C_BTN_ED, mv->tint[i], 0.55f);
+        ink = mix_rgb(C_TEXT, mv->tint[i], 0.55f);
+        ink2 = mix_rgb(C_DIM, mv->tint[i], 0.45f);
+    }
+    if (on)
+        edge = C_RING;
+    hit_add(VR_HIT_ROW, i, 0, x, y0, x + w, y0 + h, 0, 0, scrolled);
+    box(L, x, y0, x + w, y0 + h, 7.0f, fill, 1.0f, edge, 1.0f, on ? 2.5f : 1.0f, 1.0f);
+    tx = x + (w - tw - vw) * 0.5f;
+    text(L, f, tx, mid(f, y0 + h * 0.5f), ink, 1.0f, t, 0.0f);
+    if (vw > 0.0f)
+        text(L, F_OPT, tx + tw + 8.0f, mid(f, y0 + h * 0.5f), ink2, 1.0f, val, 0.0f);
+    return w;
+}
+
+/* The page's rows i0..i1 in one column from cx0 to cx1, from y (content
+ * units, 0 at the top of what scrolls), drawn when `draw`, in sections
+ * under their headings; not the rows of the bars (VR_PLACE_TOP and
+ * _ACTIONS). The height back, and where the highlighted row is if it is
+ * among them (its top including a heading above it, and its bottom; -1 when
+ * not). */
 static float menu_rows(const VrMenuView *mv, int i0, int i1, float cx0, float cx1, float off, int draw,
                        float *sel_top, float *sel_bot)
 {
     const int L = 1;
-    float y = 0.0f, card_top = 0.0f;
-    MenuQuad *card = NULL;
-    int i, in_card = 0, first_row = 1;
-    float head_top = -1.0f;
+    float y = 0.0f, head_top = -1.0f;
+    int i, any = 0, row_before = 0;
 
-#define CLOSE_CARD() do { if (in_card) { y += 6.0f; \
-        if (card) { card->rect[3] = (y + off) * M.s; } in_card = 0; card = NULL; y += 14.0f; } } while (0)
     *sel_top = *sel_bot = -1.0f;
     for (i = i0; i < i1 && i < mv->n; i++) {
         int lit = i == mv->sel, ctl = mv->ctl[i];
         float cy;
 
-        if (ctl == VR_CTL_PAGE || ctl == VR_CTL_RESUME || mv->kind[i] == VR_ROW_TABS)
+        if (ctl == VR_CTL_PAGE || ctl == VR_CTL_RESUME || mv->kind[i] == VR_ROW_TABS ||
+            mv->place[i] == VR_PLACE_TOP || mv->place[i] == VR_PLACE_ACTIONS)
             continue;
         if (mv->section[i][0]) {
-            CLOSE_CARD();
+            if (any)
+                y += 22.0f;             /* between sections */
             head_top = y;
+            row_before = 0;
             if (mv->section[i][0] != ' ') {
-                if (draw)
-                    text(L, F_SECTION, cx0 + 2.0f, y + off + 11.0f, C_DIM, 1.0f, mv->section[i], 1.5f);
-                y += 15.0f + 10.0f;
+                if (draw) {
+                    float w = text(L, F_SECTION, cx0 + 2.0f, y + off + 16.0f, C_ACCENT, 1.0f, mv->section[i],
+                                   1.6f);
+                    fill_box(L, cx0 + w + 16.0f, y + off + 10.5f, cx1, y + off + 11.5f, 0.0f, C_PANEL_ED, 1.0f);
+                }
+                y += 30.0f;
             }
+        }
+        any = 1;
+        if (mv->place[i] == VR_PLACE_MORE) {
+            /* A section's "Show N more": small, under its rows, with an
+             * arrow down (or up, when the section is open). */
+            char t[VR_MENU_CHARS + 1];
+            int open = !strncmp(mv->label[i], "Show fewer", 10);
+            float w, bx = cx0 + 6.0f, by = y + 6.0f;
+            nice_case(t, sizeof t, mv->label[i]);
+            w = text_w(F_OPT, t, 0.0f) + 50.0f;
+            if (lit) {
+                *sel_top = head_top >= 0.0f ? head_top : y;
+                *sel_bot = y + 46.0f;
+            }
+            if (draw) {
+                float cy2 = by + off + 16.0f;
+                hit_add(VR_HIT_ROW, i, 0, bx, by + off, bx + w, by + off + 32.0f, 0, 0, 1);
+                box(L, bx, by + off, bx + w, by + off + 32.0f, 7.0f, lit ? C_FOCUS : C_PANEL, 1.0f,
+                    lit ? C_RING : C_KEY_ED, 1.0f, lit ? 2.5f : 1.0f, 1.0f);
+                capsule(L, bx + 14.0f, cy2 + (open ? 3.0f : -3.0f), bx + 20.0f, cy2 + (open ? -3.0f : 3.0f), 2.2f,
+                        C_TEXT2, 1.0f);
+                capsule(L, bx + 20.0f, cy2 + (open ? -3.0f : 3.0f), bx + 26.0f, cy2 + (open ? 3.0f : -3.0f), 2.2f,
+                        C_TEXT2, 1.0f);
+                text(L, F_OPT, bx + 36.0f, mid(F_OPT, cy2), C_TEXT2, 1.0f, t, 0.0f);
+            }
+            y += 46.0f;
+            head_top = -1.0f;
+            row_before = 0;
+            continue;
         }
         if (ctl == VR_CTL_BUTTON) {
             /* This button and the ones after it, side by side. */
             int k, nb = 1;
             float bw, x;
-            CLOSE_CARD();
+            if (row_before)
+                y += 6.0f;
             while (nb < 3 && i + nb < i1 && i + nb < mv->n && mv->ctl[i + nb] == VR_CTL_BUTTON &&
-                   !mv->section[i + nb][0])
+                   !mv->section[i + nb][0] && mv->place[i + nb] == VR_PLACE_SECTION)
                 nb++;
             bw = (cx1 - cx0 - 10.0f * (float)(nb - 1)) / (float)nb;
             for (k = 0, x = cx0; k < nb; k++, x += bw + 10.0f) {
-                int j = i + k, on = j == mv->sel;
-                if (on) {
+                if (i + k == mv->sel) {
                     *sel_top = head_top >= 0.0f ? head_top : y;
                     *sel_bot = y + 44.0f;
                 }
-                if (draw) {
-                    char t[VR_MENU_CHARS + 1], val[VR_MENU_VALUE + 1];
-                    float tw, vw = 0.0f, tx;
-                    uint32_t fill = on ? C_FOCUS : C_BTN, edge = on ? C_CYAN : C_BTN_ED;
-                    uint32_t ink = mv->rgb[j] ? mv->rgb[j] : C_TEXT, ink2 = C_DIM;
-                    if (mv->tint[j]) {
-                        /* A button of its own colour (PAGE LOCK on): filled with
-                         * it, darkened, and edged with it -- cyan still when
-                         * highlighted. */
-                        fill = mix_rgb(C_BTN, mv->tint[j], on ? 0.55f : 0.40f);
-                        if (!on)
-                            edge = mv->tint[j];
-                        ink2 = mix_rgb(C_TEXT, mv->tint[j], 0.35f);
-                    }
-                    hit_add(VR_HIT_ROW, j, 0, x, y + off, x + bw, y + off + 44.0f, 0, 0, 1);
-                    box(L, x, y + off, x + bw, y + off + 44.0f, 12.0f, fill, 1.0f, edge, 1.0f,
-                        on || mv->tint[j] ? 2.0f : 1.0f, 1.0f);
-                    nice_case(t, sizeof t, mv->label[j]);
-                    nice_case(val, sizeof val, mv->value[j]);
-                    tw = text_w(F_VALUE, t, 0.0f);
-                    if (val[0])
-                        vw = 8.0f + text_w(F_OPT, val, 0.0f);
-                    if (tw + vw > bw - 16.0f)
-                        vw = 0.0f;              /* no room for what it did: the label alone */
-                    tx = x + (bw - tw - vw) * 0.5f;
-                    text(L, F_VALUE, tx, mid(F_VALUE, y + off + 22.0f), ink, 1.0f, t, 0.0f);
-                    if (vw > 0.0f)
-                        text(L, F_OPT, tx + tw + 8.0f, mid(F_VALUE, y + off + 22.0f), ink2, 1.0f, val, 0.0f);
-                }
+                if (draw)
+                    panel_button(L, mv, i + k, x, y + off, 42.0f, bw, 0, 1, F_VALUE);
             }
-            y += 44.0f + 14.0f;
+            y += 42.0f + 10.0f;
             i += nb - 1;
             head_top = -1.0f;
+            row_before = 0;
             continue;
         }
         if (!mv->label[i][0] && !mv->value[i][0]) {
-            if (in_card)
-                y += 10.0f;                 /* a gap the view left */
+            y += 10.0f;                 /* a gap the view left */
             continue;
-        }
-        if (!in_card) {
-            in_card = 1;
-            first_row = 1;
-            card_top = y;
-            if (draw)
-                card = box(L, cx0, y + off, cx1, y + off + 100.0f, 16.0f, C_CARD, 1.0f, C_CARD_ED, 1.0f,
-                           1.0f, 1.0f);
-            y += 6.0f;
         }
         cy = y + ROW_H * 0.5f;
         if (lit) {
-            *sel_top = head_top >= 0.0f ? head_top : (first_row ? card_top : y);
-            *sel_bot = y + ROW_H + 6.0f;
+            *sel_top = head_top >= 0.0f ? head_top : y;
+            *sel_bot = y + ROW_H + 4.0f;
         }
         if (draw) {
-            float lx = cx0 + 16.0f, rx = cx1 - 16.0f, lend;
+            float lx = cx0 + 14.0f, rx = cx1 - 14.0f, lend;
             if (mv->kind[i] == VR_ROW_ITEM)
                 hit_add(VR_HIT_ROW, i, 0, cx0, y + off, cx1, y + off + ROW_H, 0, 0, 1);
-            if (!first_row && !lit && i > 0 && mv->sel != i - 1)
+            if (row_before && !lit && mv->sel != i - 1)
                 fill_box(L, lx, y + off - 0.5f, rx, y + off + 0.5f, 0.0f, C_SEP, 1.0f);
             if (lit)
-                box(L, cx0 + 5.0f, y + off + 1.0f, cx1 - 5.0f, y + off + ROW_H - 1.0f, 11.0f, C_FOCUS, 1.0f,
-                    C_CYAN, 1.0f, 2.0f, 1.0f);
+                box(L, cx0, y + off + 1.0f, cx1, y + off + ROW_H - 1.0f, 8.0f, C_FOCUS, 1.0f, C_RING, 1.0f, 2.5f,
+                    1.0f);
             if (mv->kind[i] == VR_ROW_INFO && !mv->value[i][0]) {
                 char t[VR_MENU_CHARS + 1];
                 nice_case(t, sizeof t, mv->label[i]);
@@ -1794,97 +1900,113 @@ static float menu_rows(const VrMenuView *mv, int i0, int i1, float cx0, float cx
             }
         }
         y += ROW_H;
-        first_row = 0;
+        row_before = 1;
         head_top = -1.0f;
     }
-    CLOSE_CARD();
-#undef CLOSE_CARD
-    return y > 14.0f ? y - 14.0f : y;
+    return y;
 }
 
-/* The page's cards in two columns between x0 and x1: the rows before
- * `split` on the left, the rest on the right, split at a card's heading
- * where the taller column is shortest (and the left one the fuller on a
- * tie). The taller column's height back, and where the highlighted row is. */
-static int g_split;
-
-static float menu_cols(const VrMenuView *mv, float x0, float x1, float off, int draw, float *st, float *sb)
+/* What scrolls: the page's name, the line on what it holds (wrapped), then
+ * its sections. Its height back, and where the highlighted row is. */
+static float menu_content(const VrMenuView *mv, float x0, float x1, float off, int draw, float *st, float *sb)
 {
-    float cw = (x1 - x0 - COL_GAP) * 0.5f, h1, h2, t0, t1, u0, u1;
+    char t[VR_MENU_CHARS + 1];
+    float y = 0.0f, h;
 
-    if (!draw) {
-        float best = 1e9f;
-        int i, was = g_hit_on;
-        g_hit_on = 0;
-        g_split = mv->n;
-        for (i = 1; i <= mv->n; i++) {
-            float a, b, m;
-            if (i < mv->n && !mv->section[i][0])
-                continue;
-            a = menu_rows(mv, 0, i, x0, x0 + cw, 0.0f, 0, &t0, &t1);
-            b = menu_rows(mv, i, mv->n, x0, x0 + cw, 0.0f, 0, &t0, &t1);
-            m = a > b ? a : b;
-            if (m <= best) {
-                best = m;
-                g_split = i;
-            }
-        }
-        g_hit_on = was;
+    upper(t, sizeof t, mv->title);
+    if (draw)
+        text(1, F_TITLE, x0, off + 44.0f, C_TEXT, 1.0f, t, 0.6f);
+    y = 54.0f;
+    if (mv->subtitle[0]) {
+        float after = text_wrap(draw ? 1 : -1, F_SUB, x0, off + y + 14.0f, x1 - x0, 20.0f, 1e9f, C_DIM,
+                                mv->subtitle);
+        y = after - off - 20.0f + 6.0f;
     }
-    h1 = menu_rows(mv, 0, g_split, x0, x0 + cw, off, draw, &t0, &t1);
-    h2 = menu_rows(mv, g_split, mv->n, x1 - cw, x1, off, draw, &u0, &u1);
-    *st = t0 >= 0.0f ? t0 : u0;
-    *sb = t0 >= 0.0f ? t1 : u1;
-    return h1 > h2 ? h1 : h2;
+    y += 22.0f;
+    h = menu_rows(mv, 0, mv->n, x0, x1, off + y, draw, st, sb);
+    if (*st >= 0.0f) {
+        *st += y;
+        *sb += y;
+    }
+    return y + h + 18.0f;
 }
 
-/* The hints along the foot: "key|what" pairs, two spaces apart. */
-static void menu_hints(int L, const VrMenuView *mv, float x, float base)
+/* The controls along the foot: "key|what" pairs, two spaces apart, each key
+ * in a box; from x, or ending at x when `right`. Their width back. */
+static float menu_hints(int L, const char *p, float x, float cy, int right)
 {
-    int h;
+    float w = 0.0f;
+    int pass;
 
-    for (h = 0; h < 2; h++) {
-        const char *p = mv->help[h];
-        while (*p) {
-            char key[24], what[32];
-            size_t k = 0, w = 0;
-            while (*p == ' ') p++;
-            if (!*p) break;
-            while (*p && *p != '|' && !(p[0] == ' ' && p[1] == ' ') && k + 1 < sizeof key)
-                key[k++] = *p++;
+    for (pass = right ? 0 : 1; pass < 2; pass++) {
+        const char *q = p;
+        float at = pass ? (right ? x - w : x) : 0.0f;
+        while (*q) {
+            char key[24], what[40], ku[24];
+            size_t k = 0, n = 0;
+            float kw;
+            while (*q == ' ') q++;
+            if (!*q) break;
+            while (*q && *q != '|' && !(q[0] == ' ' && q[1] == ' ') && k + 1 < sizeof key)
+                key[k++] = *q++;
             key[k] = 0;
-            if (*p == '|') {
-                p++;
-                while (*p && !(p[0] == ' ' && p[1] == ' ') && w + 1 < sizeof what)
-                    what[w++] = *p++;
+            if (*q == '|') {
+                q++;
+                while (*q && !(q[0] == ' ' && q[1] == ' ') && n + 1 < sizeof what)
+                    what[n++] = *q++;
             }
-            what[w] = 0;
-            x += text(L, F_HINT_B, x, base, C_TEXT, 1.0f, key, 0.0f);
-            if (what[0])
-                x += 5.0f + text(L, F_HINT, x + 5.0f, base, C_DIM, 1.0f, what, 0.0f);
-            x += 22.0f;
+            what[n] = 0;
+            upper(ku, sizeof ku, key);
+            kw = text_w(F_KEY, ku, 0.8f) + 14.0f;
+            if (pass) {
+                box(L, at, cy - 11.0f, at + kw, cy + 11.0f, 5.0f, C_WELL, 1.0f, C_KEY_ED, 1.0f, 1.0f, 1.0f);
+                text(L, F_KEY, at + 7.0f, mid(F_KEY, cy), C_TEXT, 1.0f, ku, 0.8f);
+            }
+            at += kw;
+            if (what[0]) {
+                if (pass)
+                    text(L, F_HINT, at + 8.0f, mid(F_HINT, cy), C_TEXT2, 1.0f, what, 0.0f);
+                at += 8.0f + text_w(F_HINT, what, 0.0f);
+            }
+            at += 26.0f;
         }
+        if (!pass)
+            w = at - 26.0f;
     }
+    return w;
 }
 
-/* The right-hand column: the title's picture when the page has one, then
- * the highlighted row (or the page): its name, what it does, what it is. */
+/* The help column: the title's picture when the page has one, then the
+ * highlighted row (or the page): its name, what it is now, what it does,
+ * the choices it has; at its foot, that changes are kept, and the build. */
 static void menu_about(const VrMenuView *mv, int page_lit)
 {
     const int L = 0;
-    float tx = AB_X0 + 18.0f, tw = AB_W - 36.0f, y, base;
+    float tx = AB_X0 + 22.0f, tw = AB_W - 44.0f, y, foot;
     char t[VR_MENU_CHARS + 1], now[VR_MENU_VALUE + 8];
+    int sel = mv->sel;
 
-    box(L, AB_X0, V_TOP, AB_X1, V_BOT, 16.0f, C_CARD, 1.0f, C_CARD_ED, 1.0f, 1.0f, 1.0f);
     nice_case(t, sizeof t, mv->about_title);
     nice_case(now, sizeof now, mv->about_now);
+    /* The foot first: what is under the help. */
+    foot = FOOT_Y0 - 16.0f;
+    if (mv->build[0])
+        foot -= 17.0f * (float)(int)((text_wrap(-1, F_HINT, tx, 0.0f, tw, 17.0f, 1e9f, 0, mv->build) + 0.5f) / 17.0f);
+    foot -= 17.0f * 2.0f + 12.0f;
+    fill_box(L, tx, foot, AB_X1 - 22.0f, foot + 1.0f, 0.0f, C_RAIL_ED, 1.0f);
+    {
+        float b = text_wrap(L, F_HINT, tx, foot + 22.0f, tw, 17.0f, FOOT_Y0, C_DIM,
+                            "Changes take effect at once and are kept for next time.");
+        if (mv->build[0])
+            text_wrap(L, F_HINT, tx, b, tw, 17.0f, FOOT_Y0, C_DIM, mv->build);
+    }
+    y = TOP_Y1 + 18.0f;
     if (mv->has_canvas) {
         /* The picture, square, the column's width; the row smaller below. */
-        float c0 = AB_X0 + 14.0f, c1 = AB_X1 - 14.0f, cs = c1 - c0, cy0 = V_TOP + 34.0f, cy1 = cy0 + cs;
+        float c0 = AB_X0 + 18.0f, c1 = AB_X1 - 18.0f, cs = c1 - c0, cy0 = y + 22.0f, cy1 = cy0 + cs;
         int k, n = mv->nshapes < CANVAS_MAX ? mv->nshapes : CANVAS_MAX;
-        text(L, F_SECTION, tx, V_TOP + 22.0f, C_DIM, 1.0f, mv->canvas_head[0] ? mv->canvas_head : "PREVIEW",
-             1.5f);
-        fill_box(L, c0, cy0, c1, cy1, 10.0f, C_WELL, 1.0f);
+        text(L, F_GROUP, tx, y + 10.0f, C_DIM, 1.0f, mv->canvas_head[0] ? mv->canvas_head : "PREVIEW", 2.0f);
+        box(L, c0, cy0, c1, cy1, 8.0f, C_WELL, 1.0f, C_WELL_ED, 1.0f, 1.0f, 1.0f);
         for (k = 0; k < n && mv->shapes; k++) {
             const XboxVrShape *sh = &mv->shapes[k];
             float a0 = c0 + sh->x0 * cs, b0 = cy0 + sh->y0 * cs, a1 = c0 + sh->x1 * cs, b1 = cy0 + sh->y1 * cs;
@@ -1894,58 +2016,212 @@ static void menu_about(const VrMenuView *mv, int page_lit)
         }
         if (mv->canvas_caption[0])
             text_wrap(L, F_OPT, tx, cy1 + 20.0f, tw, 17.0f, cy1 + 37.0f, C_TEXT2, mv->canvas_caption);
-        y = cy1 + 46.0f;
-        fill_box(L, tx, y, AB_X1 - 18.0f, y + 1.0f, 0.0f, C_SEP, 1.0f);
+        y = cy1 + 44.0f;
+        fill_box(L, tx, y, AB_X1 - 22.0f, y + 1.0f, 0.0f, C_RAIL_ED, 1.0f);
         if (t[0])
             text(L, F_LABEL, tx, mid(F_LABEL, y + 20.0f), C_TEXT, 1.0f, t, 0.0f);
-        base = text_wrap(L, F_OPT, tx, y + 50.0f, tw, 18.0f, V_BOT - (now[0] ? 40.0f : 14.0f), C_TEXT2,
-                         mv->about);
-        (void)base;
+        text_wrap(L, F_OPT, tx, y + 48.0f, tw, 18.0f, foot - 12.0f, C_TEXT2, mv->about);
+        return;
+    }
+    text(L, F_GROUP, tx, y + 10.0f, C_DIM, 1.0f, page_lit ? "ABOUT THIS PAGE" : "ABOUT THIS SETTING", 2.0f);
+    y = text_wrap(L, F_ABOUT, tx, y + 46.0f, tw, 28.0f, y + 46.0f + 28.0f, C_TEXT, t);
+    if (now[0] && !page_lit) {
+        /* What it is now, in a pill. */
+        float w = text(L, F_OPT, tx, y + 6.0f, C_DIM, 1.0f, "Now", 0.0f), pw = text_w(F_VALUE, now, 0.0f) + 20.0f;
+        box(L, tx + w + 10.0f, y - 12.0f, tx + w + 10.0f + pw, y + 13.0f, 6.0f, C_CARD, 1.0f, C_BTN_ED, 1.0f, 1.0f,
+            1.0f);
+        text(L, F_VALUE, tx + w + 20.0f, mid(F_VALUE, y + 0.5f), C_ACCENT, 1.0f, now, 0.0f);
+        y += 32.0f;
+    } else
+        y += 4.0f;
+    y = text_wrap(L, F_BODY, tx, y + 8.0f, tw, 23.0f, foot - 60.0f, C_TEXT2, mv->about);
+    if (!page_lit && sel >= 0 && sel < mv->n && mv->ctl[sel] == VR_CTL_CHOICE && mv->nopt[sel] > 1 &&
+        y + 40.0f < foot - 14.0f) {
+        /* Its choices, the one set filled. */
+        float x = tx;
+        int k;
+        y += 10.0f;
+        text(L, F_GROUP, tx, y, C_DIM, 1.0f, "CHOICES", 2.0f);
+        y += 12.0f;
+        for (k = 0; k < mv->nopt[sel]; k++) {
+            char o[16];
+            float w;
+            int cur = k == mv->cur[sel];
+            nice_case(o, sizeof o, mv->opt[sel][k]);
+            w = text_w(F_OPT, o, 0.0f) + 20.0f;
+            if (x + w > AB_X1 - 22.0f && x > tx) {
+                x = tx;
+                y += 32.0f;
+            }
+            if (y + 26.0f > foot - 12.0f)
+                break;
+            if (cur)
+                fill_box(L, x, y, x + w, y + 26.0f, 6.0f, C_ACCENT, 1.0f);
+            else
+                box(L, x, y, x + w, y + 26.0f, 6.0f, C_CARD, 1.0f, C_BTN_ED, 1.0f, 1.0f, 1.0f);
+            text_centre(L, F_OPT, x + w * 0.5f, mid(F_OPT, y + 13.0f), cur ? C_ACC_TXT : C_TEXT2, o);
+            x += w + 6.0f;
+        }
+    }
+}
+
+/* The grab bar under the panel: pointed at, it grows and lights; held (the
+ * trigger or the grip), it is the accent and the panel follows the hand
+ * (vr_core.c, vr_openxr.c menu_move). */
+static void menu_handle(const VrMenuView *mv)
+{
+    float cx = VR_MENU_W * 0.5f, y = VR_MENU_HANDLE_Y;
+    float half = mv->handle ? 130.0f : 110.0f, th = mv->handle ? 12.0f : 10.0f;
+    uint32_t rgb = mv->handle == 2 ? C_ACCENT : mv->handle == 1 ? C_TEXT : C_DIM;
+
+    capsule(2, cx - half, y, cx + half, y, th, rgb, mv->handle ? 1.0f : 0.85f);
+    hit_add(VR_HIT_MOVE, -1, 0, cx - 190.0f, P_Y1 + 3.0f, cx + 190.0f, VR_MENU_H, 0.0f, 0.0f, 0);
+}
+
+/* The top bar: the game's name, where you are (the page's group and name),
+ * and its buttons (VR_PLACE_TOP: RECENTRE, SCREENSHOT, RESUME, the last in
+ * the accent) at the right. */
+static void menu_top(const VrMenuView *mv)
+{
+    const int L = 2;
+    char b[40], t[VR_MENU_CHARS + 1];
+    float x, cy = (P_Y0 + TOP_Y1) * 0.5f;
+    int i, f = F_BRAND;
+
+    /* The mark: the title's (xbox_vr_menu_icon), or a clock face in an
+     * orange tile. */
+    if (mv->icon && M.icon_srv) {
+        MenuQuad *q = quad(L);
+        if (q) {
+            q->rect[0] = (P_X0 + 12.0f) * M.s; q->rect[1] = (cy - 20.0f) * M.s;
+            q->rect[2] = (P_X0 + 52.0f) * M.s; q->rect[3] = (cy + 20.0f) * M.s;
+            q->fill[0] = q->fill[1] = q->fill[2] = q->fill[3] = 1.0f;
+            q->aux[2] = (float)M.font.w;
+            q->aux[3] = (float)M.font.h;
+            q->shape[2] = 4.0f;
+            q->shape[3] = 1.0f;
+        }
     } else {
-        text(L, F_SECTION, tx, V_TOP + 26.0f, C_DIM, 1.0f, page_lit ? "ABOUT THIS PAGE" : "ABOUT THIS SETTING",
-             1.5f);
-        base = text_wrap(L, F_ABOUT, tx, V_TOP + 66.0f, tw, 28.0f, V_TOP + 66.0f + 28.0f, C_TEXT, t);
-        text_wrap(L, F_BODY, tx, base + 8.0f, tw, 23.0f, V_BOT - (now[0] ? 70.0f : 20.0f), C_TEXT2, mv->about);
+        fill_box(L, P_X0 + 16.0f, cy - 16.0f, P_X0 + 48.0f, cy + 16.0f, 7.0f, C_ACCENT, 1.0f);
+        ring(L, P_X0 + 22.0f, cy - 10.0f, P_X0 + 42.0f, cy + 10.0f, 10.0f, C_ACC_TXT, 2.4f);
+        capsule(L, P_X0 + 32.0f, cy, P_X0 + 32.0f, cy - 6.0f, 2.4f, C_ACC_TXT, 1.0f);
+        capsule(L, P_X0 + 32.0f, cy, P_X0 + 36.5f, cy + 3.0f, 2.4f, C_ACC_TXT, 1.0f);
     }
-    if (now[0]) {
+    upper(b, sizeof b, mv->brand[0] ? mv->brand : "VR menu");
+    if (text_w(f, b, 0.6f) > RAIL_X1 - P_X0 - 64.0f)
+        f = F_RAILHEAD;                 /* a long name, smaller */
+    x = P_X0 + 60.0f + text(L, f, P_X0 + 60.0f, cy - 1.0f, C_TEXT, 1.0f, b, 0.6f);
+    text(L, F_GROUP, P_X0 + 60.0f, cy + 15.0f, C_DIM, 1.0f, "SETTINGS", 2.4f);
+
+    /* Where you are: over the page, or after the name where that is longer. */
+    x = x + 32.0f > page_x0(mv) ? x + 32.0f : page_x0(mv);
+    if (mv->ntabs > 0 && mv->tab >= 0 && mv->tab < mv->ntabs) {
+        int g = mv->tab_group[mv->tab];
+        x += text(L, F_RAILHEAD, x, mid(F_RAILHEAD, cy), C_DIM, 1.0f, g >= 0 && g < 3 ? mv->group_name[g] : "",
+                  1.6f);
+        chevron(L, x + 14.0f, cy, 1, C_DIM);
+        x += 28.0f;
+    }
+    upper(t, sizeof t, mv->title);
+    x += text(L, F_RAILHEAD, x, mid(F_RAILHEAD, cy), C_TEXT, 1.0f, t, 1.6f);
+    if (mv->live) {
+        /* Over a game that goes on (a network game): the player is not
+         * safe behind this menu. */
+        float w = text_w(F_KEY, "GAME RUNNING", 1.0f) + 18.0f;
+        x += 18.0f;
+        box(L, x, cy - 12.0f, x + w, cy + 12.0f, 6.0f, mix_rgb(C_BAR, C_LIVE, 0.2f), 1.0f, C_LIVE, 1.0f, 1.0f, 1.0f);
+        text(L, F_KEY, x + 9.0f, mid(F_KEY, cy), C_LIVE, 1.0f, "GAME RUNNING", 1.0f);
+    }
+
+    /* The buttons, right to left. */
+    x = P_X1 - 18.0f;
+    for (i = mv->n - 1; i >= 0; i--) {
         float w;
-        fill_box(L, tx, V_BOT - 46.0f, AB_X1 - 18.0f, V_BOT - 45.0f, 0.0f, C_SEP, 1.0f);
-        w = text(L, F_OPT, tx, V_BOT - 18.0f, C_DIM, 1.0f, "Now", 0.0f);
-        text(L, F_VALUE, tx + w + 10.0f, V_BOT - 18.0f, C_VALUE, 1.0f, now, 0.0f);
+        int primary;
+        if (mv->place[i] != VR_PLACE_TOP)
+            continue;
+        primary = mv->ctl[i] == VR_CTL_RESUME;
+        {
+            char tt[VR_MENU_CHARS + 1], vv[VR_MENU_VALUE + 1];
+            nice_case(tt, sizeof tt, mv->label[i]);
+            nice_case(vv, sizeof vv, mv->value[i]);
+            w = text_w(primary ? F_BTN_B : F_VALUE, tt, 0.0f) + (vv[0] ? 8.0f + text_w(F_OPT, vv, 0.0f) : 0.0f) +
+                (primary ? 48.0f : 36.0f);
+        }
+        x -= w;
+        panel_button(L, mv, i, x, cy - 18.0f, 36.0f, w, primary, 0, primary ? F_BTN_B : F_VALUE);
+        x -= 10.0f;
     }
+}
+
+/* The bar of page actions over the page (VR_PLACE_ACTIONS), which does not
+ * scroll: PAGE LOCK and PAGE DEFAULTS at its left, then a word while the
+ * page is locked; the last of them (QUIT GAME) at its right. */
+static void menu_actions(const VrMenuView *mv)
+{
+    const int L = 2;
+    float x0 = rail_x1(mv) + 1.0f, x = page_x0(mv), cy = (TOP_Y1 + ACT_Y1) * 0.5f;
+    int i, last = -1, locked = 0;
+
+    for (i = 0; i < mv->n; i++)
+        if (mv->place[i] == VR_PLACE_ACTIONS)
+            last = i;
+    if (last < 0)
+        return;
+    fill_box(0, x0, TOP_Y1, AB_X0, ACT_Y1, 0.0f, C_BAR, 1.0f);
+    fill_box(0, x0, ACT_Y1 - 1.0f, AB_X0, ACT_Y1, 0.0f, C_RAIL_ED, 1.0f);
+    /* A soft shadow under it, over the rows that scroll beneath. */
+    fill_box(2, x0, ACT_Y1 - 4.0f, AB_X0, ACT_Y1 + 4.0f, 0.0f, 0x000000, 0.45f);
+    M.q[2][M.nq[2] - 1].shape[3] = 12.0f * M.s;
+    for (i = 0; i < mv->n; i++) {
+        if (mv->place[i] != VR_PLACE_ACTIONS)
+            continue;
+        if (i == last) {
+            char tt[VR_MENU_CHARS + 1], vv[VR_MENU_VALUE + 1];
+            float w;
+            nice_case(tt, sizeof tt, mv->label[i]);
+            nice_case(vv, sizeof vv, mv->value[i]);
+            w = text_w(F_VALUE, tt, 0.0f) + (vv[0] ? 8.0f + text_w(F_OPT, vv, 0.0f) : 0.0f) + 36.0f;
+            panel_button(L, mv, i, AB_X0 - 28.0f - w, cy - 17.0f, 34.0f, w, 0, 0, F_VALUE);
+        } else {
+            x += panel_button(L, mv, i, x, cy - 17.0f, 34.0f, 0.0f, 0, 0, F_VALUE) + 10.0f;
+            if (mv->tint[i] && mv->ctl[i] == VR_CTL_BUTTON && mv->on[i])
+                locked = 1;             /* PAGE LOCK, on */
+        }
+    }
+    if (locked)
+        text(L, F_OPT, x + 6.0f, mid(F_OPT, cy), C_LIVE, 1.0f, "Locked: nothing on this page changes", 0.0f);
 }
 
 static void menu_layout(const VrMenuView *mv)
 {
-    int i, rail = mv->ntabs > 0, page_lit = 0, resume_row = -1;
+    int i, rail = mv->ntabs > 0, page_lit = 0;
     float rx1 = rail_x1(mv);
-    float cx0 = rail ? rx1 + 24.0f : P_X0 + 24.0f, cx1 = AB_X0 - 22.0f;
+    float cx0 = page_x0(mv), cx1 = AB_X0 - 28.0f;
     float h, st, sb, vh = V_BOT - V_TOP;
 
     M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
     g_nhit_next = 0;
     g_hit_on = 1;
-    for (i = 0; i < mv->n; i++) {
+    for (i = 0; i < mv->n; i++)
         if (mv->ctl[i] == VR_CTL_PAGE && i == mv->sel)
             page_lit = 1;
-        if (mv->ctl[i] == VR_CTL_RESUME)
-            resume_row = i;
-    }
 
-    /* The panel, with a soft shadow round it. */
-    fill_box(0, P_X0 + 4.0f, P_Y0 + 10.0f, P_X1 - 4.0f, P_Y1 + 10.0f, 28.0f, 0x000000, 0.55f);
+    /* The panel, with a soft shadow round it: the bars' colour, the page's
+     * between them, the rail and the help column over that. */
+    fill_box(0, P_X0 + 4.0f, P_Y0 + 10.0f, P_X1 - 4.0f, P_Y1 + 10.0f, 22.0f, 0x000000, 0.55f);
     M.q[0][M.nq[0] - 1].shape[3] = 36.0f * M.s;
-    box(0, P_X0, P_Y0, P_X1, P_Y1, 28.0f, C_PANEL, 0.97f, C_PANEL_ED, 1.0f, 1.0f, 1.0f);
+    box(0, P_X0, P_Y0, P_X1, P_Y1, 22.0f, C_BAR, 0.98f, C_PANEL_ED, 1.0f, 1.0f, 1.0f);
+    fill_box(0, P_X0 + 1.0f, TOP_Y1, P_X1 - 1.0f, FOOT_Y0, 0.0f, C_PANEL, 1.0f);
+    fill_box(0, P_X0 + 1.0f, TOP_Y1, P_X1 - 1.0f, TOP_Y1 + 1.0f, 0.0f, C_RAIL_ED, 1.0f);
+    fill_box(0, P_X0 + 1.0f, FOOT_Y0 - 1.0f, P_X1 - 1.0f, FOOT_Y0, 0.0f, C_RAIL_ED, 1.0f);
+    fill_box(0, AB_X0, TOP_Y1 + 1.0f, P_X1 - 1.0f, FOOT_Y0 - 1.0f, 0.0f, C_RAIL, 1.0f);
+    fill_box(0, AB_X0, TOP_Y1 + 1.0f, AB_X0 + 1.0f, FOOT_Y0 - 1.0f, 0.0f, C_RAIL_ED, 1.0f);
 
     if (rail) {
         float rh = rail_height(mv), rvh = RV_BOT - RV_TOP;
-        fill_box(0, P_X0 + 1.0f, P_Y0 + 1.0f, rx1 + 28.0f, P_Y1 - 1.0f, 27.0f, C_RAIL, 1.0f);
-        fill_box(0, rx1, P_Y0 + 1.0f, rx1 + 29.0f, P_Y1 - 1.0f, 0.0f, C_PANEL, 1.0f);
-        fill_box(0, rx1, P_Y0 + 1.0f, rx1 + 1.0f, P_Y1 - 1.0f, 0.0f, C_RAIL_ED, 1.0f);
-        /* Over a game that goes on (a network game), the rail says so: the
-         * player is not safe behind this menu. */
-        text(0, F_RAILHEAD, P_X0 + 22.0f, mid(F_RAILHEAD, 54.0f), C_DIM, 1.0f,
-             mv->live ? "GAME RUNNING" : "VR MENU", 2.0f);
+        fill_box(0, P_X0 + 1.0f, TOP_Y1 + 1.0f, rx1, FOOT_Y0 - 1.0f, 0.0f, C_RAIL, 1.0f);
+        fill_box(0, rx1, TOP_Y1 + 1.0f, rx1 + 1.0f, FOOT_Y0 - 1.0f, 0.0f, C_RAIL_ED, 1.0f);
         /* Scrolled: to where its bar is held, or left where the bar put it
          * while the page stays the same, or else to keep this page's tab
          * in view. */
@@ -1953,7 +2229,7 @@ static void menu_layout(const VrMenuView *mv)
             M.rscroll = M.rscroll_to = 0.0f;
             M.rmanual = 0;
         } else {
-            float ts = TAB_H * (float)mv->tab, tb = ts + TAB_H + 2.0f;
+            float ts = tab_y(mv, mv->tab) - GROUP_H, tb = tab_y(mv, mv->tab) + TAB_H + 2.0f;
             if (mv->tab_scroll_set >= 0.0f) {
                 M.rscroll_to = M.rscroll = mv->tab_scroll_set * (rh - rvh);
                 M.rmanual = 1;
@@ -1970,33 +2246,36 @@ static void menu_layout(const VrMenuView *mv)
                 M.rscroll = M.rscroll_to;
         }
         for (i = 0; i < mv->ntabs; i++) {
-            float y = RV_TOP + 4.0f + TAB_H * (float)i - M.rscroll, th = TAB_H - 6.0f;
-            int cur = i == mv->tab;
+            float y = RV_TOP + tab_y(mv, i) - M.rscroll, th = TAB_H - 4.0f;
+            int cur = i == mv->tab, g = mv->tab_group[i];
+            if (i == 0 || g != mv->tab_group[i - 1])
+                text(3, F_GROUP, TAB_X0 + 10.0f, y - 9.0f, C_DIM, 1.0f, g >= 0 && g < 3 ? mv->group_name[g] : "",
+                     2.4f);
             if (y + th + 4.0f < RV_TOP || y - 4.0f > RV_BOT)
                 continue;
-            hit_add(VR_HIT_TAB, -1, i, TAB_X0, y - 3.0f, TAB_X1, y + th + 3.0f, 0, 0, 2);
-            if (i > 0 && mv->tab_group[i] != mv->tab_group[i - 1])
-                fill_box(3, TAB_X0 + 14.0f, y - 3.75f, TAB_X1 - 14.0f, y - 2.25f, 0.0f, C_PANEL_ED, 1.0f);
-            if (cur)
-                fill_box(3, TAB_X0 + 4.0f, y, TAB_X1 - 4.0f, y + th, 12.0f, C_CYAN, 1.0f);
+            hit_add(VR_HIT_TAB, -1, i, TAB_X0, y - 2.0f, TAB_X1, y + th + 2.0f, 0, 0, 2);
+            if (cur) {
+                box(3, TAB_X0, y, TAB_X1, y + th, 7.0f, C_TAB_ON, 1.0f, C_BTN_ED, 1.0f, 1.0f, 1.0f);
+                fill_box(3, TAB_X0 + 4.0f, y + 6.0f, TAB_X0 + 8.0f, y + th - 6.0f, 2.0f, C_ACCENT, 1.0f);
+            }
             if (cur && page_lit)
-                ring(3, TAB_X0, y - 4.0f, TAB_X1, y + th + 4.0f, 15.0f, C_TEXT, 2.0f);
-            text(3, F_RAIL, TAB_X0 + 16.0f, mid(F_RAIL, y + th * 0.5f), cur ? C_CYAN_TXT : C_TEXT2, 1.0f,
+                ring(3, TAB_X0 - 2.0f, y - 2.0f, TAB_X1 + 2.0f, y + th + 2.0f, 9.0f, C_RING, 2.5f);
+            text(3, F_RAIL, TAB_X0 + 18.0f, mid(F_RAIL, y + th * 0.5f), cur ? 0xFFFFFFu : C_TEXT2, 1.0f,
                  mv->tabs[i], 0.0f);
             if (cur && page_lit)
-                chevron(3, TAB_X1 - 16.0f, y + th * 0.5f, 1, C_CYAN_TXT);
+                chevron(3, TAB_X1 - 14.0f, y + th * 0.5f, 1, C_RING);
         }
         if (rail_scrolls(mv)) {
             /* The edges fade where there is more; the bar as the rows'. */
-            float bx0 = TAB_X1 + 2.0f, bx1 = bx0 + SB_W, th, c, lo, hi, t0, t1;
+            float bx0 = TAB_X1 + 4.0f, bx1 = bx0 + SB_W, th, c, lo, hi, t0, t1;
             int over = 0, held = mv->tab_scroll_set >= 0.0f, k;
             uint32_t fill = C_DIM;
             if (M.rscroll > 0.5f) {
-                fill_box(2, P_X0 + 6.0f, RV_TOP - 12.0f, bx0 - 4.0f, RV_TOP, 0.0f, C_RAIL, 1.0f);
+                fill_box(2, P_X0 + 6.0f, RV_TOP - 10.0f, bx0 - 4.0f, RV_TOP + 2.0f, 0.0f, C_RAIL, 1.0f);
                 M.q[2][M.nq[2] - 1].shape[3] = 20.0f * M.s;
             }
             if (M.rscroll < rh - rvh - 0.5f) {
-                fill_box(2, P_X0 + 6.0f, RV_BOT, bx0 - 4.0f, RV_BOT + 12.0f, 0.0f, C_RAIL, 1.0f);
+                fill_box(2, P_X0 + 6.0f, RV_BOT - 2.0f, bx0 - 4.0f, RV_BOT + 10.0f, 0.0f, C_RAIL, 1.0f);
                 M.q[2][M.nq[2] - 1].shape[3] = 20.0f * M.s;
             }
             th = rvh * (rvh / rh);
@@ -2010,51 +2289,37 @@ static void menu_layout(const VrMenuView *mv)
             if (mv->ptr_on && mv->ptr_x >= bx0 - 6.0f && mv->ptr_x <= bx1 + 8.0f &&
                 mv->ptr_y >= RV_TOP && mv->ptr_y <= RV_BOT)
                 over = 1;
-            fill_box(0, bx0, RV_TOP, bx1, RV_BOT, SB_W * 0.5f, C_WELL, 1.0f);
-            ring(0, bx0, RV_TOP, bx1, RV_BOT, SB_W * 0.5f, C_RAIL_ED, 1.5f);
+            box(0, bx0, RV_TOP, bx1, RV_BOT, SB_W * 0.5f, C_WELL, 1.0f, C_RAIL_ED, 1.0f, 1.5f, 1.0f);
             if (held)
-                fill = C_CYAN;
+                fill = C_ACCENT;
             else if (over)
                 fill = C_TEXT2;
             box(2, bx0 + 2.0f, t0, bx1 - 2.0f, t1, SB_W * 0.5f - 2.0f, fill, 1.0f,
-                C_CYAN, over && !held ? 1.0f : 0.0f, 2.0f, 1.0f);
+                C_RING, over && !held ? 1.0f : 0.0f, 2.0f, 1.0f);
             for (k = -1; k <= 1; k++)
-                fill_box(2, bx0 + 8.0f, c + 7.0f * (float)k - 1.25f, bx1 - 8.0f,
-                         c + 7.0f * (float)k + 1.25f, 1.25f, held ? C_CYAN_TXT : C_PANEL, 0.85f);
+                fill_box(2, bx0 + 7.0f, c + 7.0f * (float)k - 1.25f, bx1 - 7.0f,
+                         c + 7.0f * (float)k + 1.25f, 1.25f, held ? C_ACC_TXT : C_PANEL, 0.85f);
             hit_add(VR_HIT_TAB_SCROLL, -1, 0, bx0 - 6.0f, RV_TOP, bx1 + 8.0f, RV_BOT, lo, hi, 0);
             hit_add(VR_HIT_TAB_THUMB, -1, 0, bx0 - 6.0f, t0 - 6.0f, bx1 + 8.0f, t1 + 6.0f, lo, hi, 0);
             if (g_hit_on && g_nhit_next > 0 && g_hit_next[g_nhit_next - 1].h.kind == VR_HIT_TAB_THUMB)
                 g_hit_next[g_nhit_next - 1].h.mid = c;
         }
-        if (resume_row >= 0) {
-            int on = resume_row == mv->sel;
-            hit_add(VR_HIT_ROW, resume_row, 0, TAB_X0, 628.0f, TAB_X1, 678.0f, 0, 0, 0);
-            box(0, TAB_X0 + 4.0f, 632.0f, TAB_X1 - 4.0f, 674.0f, 12.0f, on ? C_FOCUS : C_BTN, 1.0f,
-                on ? C_CYAN : C_BTN_ED, 1.0f, on ? 2.0f : 1.0f, 1.0f);
-            text_centre(0, F_VALUE, (TAB_X0 + TAB_X1) * 0.5f, mid(F_VALUE, 653.0f), C_TEXT, "Resume");
-        }
     }
 
-    /* The title, and what the page holds beside it. */
-    {
-        char t[VR_MENU_CHARS + 1];
-        float w;
-        nice_case(t, sizeof t, mv->title);
-        w = text(2, F_TITLE, cx0, 76.0f, C_TEXT, 1.0f, t, 0.0f);
-        if (mv->subtitle[0])
-            text(2, F_SUB, cx0 + w + 18.0f, 76.0f, C_DIM, 1.0f, mv->subtitle, 0.0f);
-    }
+    menu_top(mv);
+    menu_handle(mv);
+    menu_actions(mv);
     if (mv->about_title[0] || mv->has_canvas)
         menu_about(mv, page_lit);
 
-    /* The cards: measured, scrolled to keep the highlighted row in view,
-     * then drawn. A page that scrolls has the scroll bar at the cards'
-     * right, the cards narrower for it. */
+    /* The sections: measured, scrolled to keep the highlighted row in view,
+     * then drawn. A page that scrolls has the scroll bar at the right of its
+     * rows, the rows narrower for it. */
     g_hit_on = 0;                       /* measured only */
-    h = menu_cols(mv, cx0, cx1, 0.0f, 0, &st, &sb);
+    h = menu_content(mv, cx0, cx1, 0.0f, 0, &st, &sb);
     if (h > vh) {
         cx1 = SB_X1 - SB_W - SB_GAP;
-        h = menu_cols(mv, cx0, cx1, 0.0f, 0, &st, &sb);
+        h = menu_content(mv, cx0, cx1, 0.0f, 0, &st, &sb);
     }
     g_hit_on = 1;
     M.nq[1] = 0;
@@ -2068,24 +2333,22 @@ static void menu_layout(const VrMenuView *mv)
     if (h <= vh)
         M.scroll_to = 0.0f;
     else if (mv->scroll_set >= 0.0f) {
-        /* The scroll bar held: the cards go where the hand puts it. */
+        /* The scroll bar held: the rows go where the hand puts it. */
         M.scroll_to = M.scroll = mv->scroll_set * (h - vh);
         M.manual = 1;
         M.manual_sel = mv->sel;
     } else if (mv->ptr_sel || M.manual) {
-        /* The pointer put the highlight there, or the scroll bar the cards:
+        /* The pointer put the highlight there, or the scroll bar the rows:
          * they stay put. */
         if (M.scroll_to > h - vh) M.scroll_to = h - vh;
     } else if (st >= 0.0f) {
         /* Rows that cannot be highlighted after the last one that can (the
-         * PERFORMANCE page's NOW card) come into view with it: nothing
+         * GRAPHICS page's PERFORMANCE NOW) come into view with it: nothing
          * else scrolls to them. */
         for (i = mv->sel + 1; i < mv->n; i++)
-            if (mv->kind[i] == VR_ROW_ITEM && mv->ctl[i] != VR_CTL_RESUME)
+            if (mv->kind[i] == VR_ROW_ITEM && mv->place[i] != VR_PLACE_TOP)
                 break;
-        if (i >= mv->n && h - st <= vh && mv->sel < g_split)
-            ;                           /* the left column: its rows end with it */
-        else if (i >= mv->n && h - st <= vh)
+        if (i >= mv->n && h - st <= vh)
             sb = h;
         if (st - M.scroll_to < 0.0f) M.scroll_to = st;
         if (sb - M.scroll_to > vh) M.scroll_to = sb - vh;
@@ -2096,63 +2359,58 @@ static void menu_layout(const VrMenuView *mv)
     M.scroll += (M.scroll_to - M.scroll) * 0.35f;
     if (fabsf(M.scroll_to - M.scroll) < 0.25f)
         M.scroll = M.scroll_to;
-    menu_cols(mv, cx0, cx1, V_TOP - M.scroll, 1, &st, &sb);
+    menu_content(mv, cx0, cx1, V_TOP - M.scroll, 1, &st, &sb);
 
     if (h > vh) {
         /* The edges fade where there is more, and a thumb shows where. */
         float t0 = V_TOP + vh * (M.scroll / h), t1 = V_TOP + vh * ((M.scroll + vh) / h);
-        if (M.scroll > 0.5f) {
-            fill_box(2, cx0 - 12.0f, V_TOP - 16.0f, cx1 + 12.0f, V_TOP, 0.0f, C_PANEL, 1.0f);
-            M.q[2][M.nq[2] - 1].shape[3] = 28.0f * M.s;
-        }
         if (M.scroll < h - vh - 0.5f) {
-            fill_box(2, cx0 - 12.0f, V_BOT, cx1 + 12.0f, V_BOT + 16.0f, 0.0f, C_PANEL, 1.0f);
-            M.q[2][M.nq[2] - 1].shape[3] = 28.0f * M.s;
+            fill_box(2, cx0 - 12.0f, V_BOT - 6.0f, cx1 + 12.0f, V_BOT + 10.0f, 0.0f, C_PANEL, 1.0f);
+            M.q[2][M.nq[2] - 1].shape[3] = 24.0f * M.s;
         }
-        /* The scroll bar, right of the cards (wide enough to be grabbed):
+        /* The scroll bar, right of the rows (wide enough to be grabbed):
          * a dark track the height of the scrolled area and a thumb on it,
          * the page's share of what scrolls and where it is, at least SB_MIN
          * tall, with three grip lines across it. Lit where the pointer is
-         * on it, cyan while held. The pointer finds the track and the thumb
-         * (vr_core.c menu_ptr_update takes them), a little wider than
+         * on it, orange while held. The pointer finds the track and the
+         * thumb (vr_core.c menu_ptr_update takes them), a little wider than
          * drawn. */
-        float bx0 = SB_X1 - SB_W, bx1 = SB_X1, th = t1 - t0, c, lo, hi;
+        float bx0 = SB_X1 - SB_W, bx1 = SB_X1, th = t1 - t0, c, lo, hi, top = V_TOP + 8.0f, bot = V_BOT - 8.0f;
         int over = 0, held = mv->scroll_set >= 0.0f, k;
         uint32_t fill = C_DIM;
         if (th < SB_MIN)
             th = SB_MIN;
-        lo = V_TOP + th * 0.5f;
-        hi = V_BOT - th * 0.5f;
+        lo = top + th * 0.5f;
+        hi = bot - th * 0.5f;
         c = lo + (hi - lo) * (M.scroll / (h - vh));
         t0 = c - th * 0.5f;
         t1 = c + th * 0.5f;
         if (mv->ptr_on && mv->ptr_x >= bx0 - 12.0f && mv->ptr_x <= bx1 + 8.0f &&
             mv->ptr_y >= V_TOP && mv->ptr_y <= V_BOT)
             over = 1;
-        fill_box(2, bx0, V_TOP, bx1, V_BOT, SB_W * 0.5f, C_WELL, 1.0f);
-        ring(2, bx0, V_TOP, bx1, V_BOT, SB_W * 0.5f, C_PANEL_ED, 1.5f);
+        box(2, bx0, top, bx1, bot, SB_W * 0.5f, C_WELL, 1.0f, C_PANEL_ED, 1.0f, 1.5f, 1.0f);
         if (held)
-            fill = C_CYAN;
+            fill = C_ACCENT;
         else if (over)
             fill = C_TEXT2;
         box(2, bx0 + 2.0f, t0, bx1 - 2.0f, t1, SB_W * 0.5f - 2.0f, fill, 1.0f,
-            C_CYAN, over && !held ? 1.0f : 0.0f, 2.0f, 1.0f);
+            C_RING, over && !held ? 1.0f : 0.0f, 2.0f, 1.0f);
         for (k = -1; k <= 1; k++)
-            fill_box(2, bx0 + 8.0f, c + 7.0f * (float)k - 1.25f, bx1 - 8.0f,
-                     c + 7.0f * (float)k + 1.25f, 1.25f, held ? C_CYAN_TXT : C_PANEL, 0.85f);
-        hit_add(VR_HIT_SCROLL, -1, 0, bx0 - 12.0f, V_TOP, bx1 + 8.0f, V_BOT, lo, hi, 0);
+            fill_box(2, bx0 + 7.0f, c + 7.0f * (float)k - 1.25f, bx1 - 7.0f,
+                     c + 7.0f * (float)k + 1.25f, 1.25f, held ? C_ACC_TXT : C_PANEL, 0.85f);
+        hit_add(VR_HIT_SCROLL, -1, 0, bx0 - 12.0f, top, bx1 + 8.0f, bot, lo, hi, 0);
         hit_add(VR_HIT_THUMB, -1, 0, bx0 - 12.0f, t0 - 6.0f, bx1 + 8.0f, t1 + 6.0f, lo, hi, 0);
         if (g_hit_on && g_nhit_next > 0 && g_hit_next[g_nhit_next - 1].h.kind == VR_HIT_THUMB)
             g_hit_next[g_nhit_next - 1].h.mid = c;
     }
     if (mv->hold > 0.0f) {
-        fill_box(2, cx0, 630.0f, cx1, 638.0f, 4.0f, C_WELL, 1.0f);
-        fill_box(2, cx0, 630.0f, cx0 + (cx1 - cx0) * mv->hold, 638.0f, 4.0f, C_CYAN, 1.0f);
+        fill_box(2, cx0, FOOT_Y0 - 20.0f, cx1, FOOT_Y0 - 12.0f, 4.0f, C_WELL, 1.0f);
+        fill_box(2, cx0, FOOT_Y0 - 20.0f, cx0 + (cx1 - cx0) * mv->hold, FOOT_Y0 - 12.0f, 4.0f, C_ACCENT, 1.0f);
     }
-    menu_hints(2, mv, cx0, 674.0f);
-    /* What this build is, at the right of the foot (vr_core.c build_line). */
-    if (mv->build[0])
-        text_right(2, F_HINT, AB_X1, 674.0f, C_DIM, mv->build);
+    /* The controls along the foot. */
+    menu_hints(2, mv->help[0], P_X0 + 22.0f, (FOOT_Y0 + P_Y1) * 0.5f, 0);
+    if (mv->help[1][0])
+        menu_hints(2, mv->help[1], P_X1 - 22.0f, (FOOT_Y0 + P_Y1) * 0.5f, 1);
     if (mv->ptr_on) {
         /* The pointer's dot, as on the title's menus: white, a dark ring. */
         float px = mv->ptr_x, py = mv->ptr_y;
@@ -2163,6 +2421,21 @@ static void menu_layout(const VrMenuView *mv)
     g_nhit = g_nhit_next;
     g_hit_on = 0;
 }
+
+/* The hand wheel's colours (and the preview's card): as they were before the
+ * menu was given its own. */
+#define W_CARD 0x18202Bu
+#define W_CARD_ED 0x253141u
+#define W_CYAN 0x4CC3FFu
+#define W_CYAN_TXT 0x04121Cu
+#define W_DIM 0x8B96A5u
+#define W_FOCUS 0x1F2C3Bu
+#define W_PANEL 0x121821u
+#define W_PANEL_ED 0x2A3544u
+#define W_TEXT 0xE8EDF2u
+#define W_TEXT2 0xC7D0DBu
+#define W_VALUE 0xA5E2FFu
+#define W_WELL 0x0F151Du
 
 static void menu_draw_layer(int layer, unsigned w, unsigned h, int clip_x0, int clip_y0, int clip_x1,
                             int clip_y1)
@@ -2191,6 +2464,11 @@ static void menu_draw_layer(int layer, unsigned w, unsigned h, int clip_x0, int 
     }
 }
 
+unsigned vr_draw_menu_scale_size(unsigned h)
+{
+    return (unsigned)((float)h * 720.0f / VR_MENU_H + 0.5f);
+}
+
 void vr_draw_menu(RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv)
 {
     static const float clear[4] = { 0, 0, 0, 0 };
@@ -2199,12 +2477,40 @@ void vr_draw_menu(RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv)
     float bf[4] = { 1, 1, 1, 1 };
     float cx0;
 
-    /* The faces are made for the image's height (VR_MENU_H design units
-     * tall), as the wheel's square images are: the same atlas for both. */
-    if (!dst || !mv || !w || !h || !menu_create(h))
+    /* The faces are made for the scale the image's height gives (VR_MENU_H
+     * design units tall), the wheel's square images' scale: the same atlas
+     * for both. */
+    if (!dst || !mv || !w || !h || !menu_create(vr_draw_menu_scale_size(h)))
         return;
+    if (mv->icon != M.icon_of) {
+        /* The title's mark, once (and again if it changes). */
+        RhiImageDesc td;
+        RhiSubresourceData init;
+        if (M.icon_srv) { rhi_view_destroy(M.icon_srv); M.icon_srv = NULL; }
+        if (M.icon_img) { rhi_image_destroy(M.icon_img); M.icon_img = NULL; }
+        M.icon_of = mv->icon;
+        if (mv->icon && mv->icon_size > 0) {
+            memset(&td, 0, sizeof td);
+            memset(&init, 0, sizeof init);
+            td.type = RHI_IMAGE_2D;
+            td.width = td.height = (uint32_t)mv->icon_size;
+            td.depth = 1;
+            td.mip_levels = 1;
+            td.format = RHI_FORMAT_R8G8B8A8_UNORM;
+            td.samples = 1;
+            td.usage = RHI_USAGE_DEFAULT;
+            td.bind = RHI_BIND_SAMPLED;
+            init.data = mv->icon;
+            init.row_pitch = (uint32_t)mv->icon_size * 4u;
+            init.slice_pitch = init.row_pitch * (uint32_t)mv->icon_size;
+            if ((M.icon_img = rhi_image_create(&td, &init)) != NULL)
+                M.icon_srv = rhi_view_create(M.icon_img, RHI_VIEW_SAMPLED, NULL);
+            fprintf(stderr, "[VR] menu: the title's mark, %dx%d: %s\n", mv->icon_size, mv->icon_size,
+                    M.icon_srv ? "made" : "failed (the clock instead)");
+        }
+    }
     menu_layout(mv);
-    cx0 = mv->ntabs > 0 ? rail_x1(mv) + 24.0f : P_X0 + 24.0f;
+    cx0 = page_x0(mv);
 
     rhi_output_save(&saved);
     rhi_clear_color(dst, clear);
@@ -2222,14 +2528,15 @@ void vr_draw_menu(RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv)
     rhi_set_uniform_buffers(RHI_STAGE_VERTEX, 7, 1, &M.cb);
     rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &M.cb);
     rhi_set_textures(8, 1, &M.srv);
+    rhi_set_textures(9, 1, M.icon_srv ? &M.icon_srv : &M.srv);
     rhi_set_samplers(8, 1, &g.linear);
     rhi_set_blend_state(g.premul, bf, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
     menu_draw_layer(0, w, h, 0, 0, 0, 0);
     menu_draw_layer(3, w, h, (int)(P_X0 * M.s), (int)(RV_TOP * M.s),
-                    (int)((cx0 - 24.0f) * M.s), (int)(RV_BOT * M.s + 0.5f));
+                    (int)(rail_x1(mv) * M.s), (int)(RV_BOT * M.s + 0.5f));
     menu_draw_layer(1, w, h, (int)((cx0 - 16.0f) * M.s), (int)(V_TOP * M.s),
-                    (int)((AB_X0 - 8.0f) * M.s), (int)(V_BOT * M.s + 0.5f));
+                    (int)((AB_X0 - 4.0f) * M.s), (int)(V_BOT * M.s + 0.5f));
     menu_draw_layer(2, w, h, 0, 0, 0, 0);
     {
         RhiRect r;
@@ -2302,7 +2609,7 @@ static void ring_label(float cx, float cy, float w, const XboxVrWheelItem *it, i
     int lines, f = F_LABEL, pair = 0;
     float y;
     size_t n;
-    uint32_t col = it->ammo == 0 ? C_DIM : picked ? C_TEXT : C_TEXT2;
+    uint32_t col = it->ammo == 0 ? W_DIM : picked ? W_TEXT : W_TEXT2;
 
     snprintf(name, sizeof name, "%s", it->name);
     n = strlen(name);
@@ -2328,10 +2635,10 @@ static void ring_label(float cx, float cy, float w, const XboxVrWheelItem *it, i
     }
     if (ammo[0]) {
         y += 20.0f;
-        text_centre(L, F_OPT, cx, mid(F_OPT, y), it->ammo == 0 ? C_DIM : C_VALUE, ammo);
+        text_centre(L, F_OPT, cx, mid(F_OPT, y), it->ammo == 0 ? W_DIM : W_VALUE, ammo);
     }
     if (held)
-        text_centre(L, F_SECTION, cx, mid(F_SECTION, y + 18.0f), C_DIM, "HOLDING");
+        text_centre(L, F_SECTION, cx, mid(F_SECTION, y + 18.0f), W_DIM, "HOLDING");
 }
 
 static void ring_layout(const VrWheelView *wv)
@@ -2349,8 +2656,8 @@ static void ring_layout(const VrWheelView *wv)
         float md = (float)(k % 8) * 45.0f;
         if (k == sel || it < 0 || it >= wv->nitems)
             continue;
-        wedge(L, RING_C, RING_C, r0 - 1.0f, r1 + 1.0f, md, half + 0.3f, C_CARD_ED, 1.0f);
-        wedge(L, RING_C, RING_C, r0, r1, md, half, k == wv->ring_held ? C_FOCUS : C_CARD, 0.95f);
+        wedge(L, RING_C, RING_C, r0 - 1.0f, r1 + 1.0f, md, half + 0.3f, W_CARD_ED, 1.0f);
+        wedge(L, RING_C, RING_C, r0, r1, md, half, k == wv->ring_held ? W_FOCUS : W_CARD, 0.95f);
     }
     if (sel >= 0 && sel < VR_RING_SLOTS && wv->ring_item[sel] >= 0 && wv->ring_item[sel] < wv->nitems) {
         int outer = sel >= 8;
@@ -2358,8 +2665,8 @@ static void ring_layout(const VrWheelView *wv)
         float r1 = outer ? RING_OUT1 : (wv->ring_outer ? RING_IN1_TWO : RING_IN1);
         float md = (float)(sel % 8) * 45.0f, lift = outer ? 6.0f : 10.0f;
         float dx = lift * sinf(md * (float)M_PI / 180.0f), dy = -lift * cosf(md * (float)M_PI / 180.0f);
-        wedge(L, RING_C + dx, RING_C + dy, r0 - 3.0f, r1 + 3.0f, md, half + 1.0f, C_CYAN, 1.0f);
-        wedge(L, RING_C + dx, RING_C + dy, r0, r1, md, half, C_FOCUS, 1.0f);
+        wedge(L, RING_C + dx, RING_C + dy, r0 - 3.0f, r1 + 3.0f, md, half + 1.0f, W_CYAN, 1.0f);
+        wedge(L, RING_C + dx, RING_C + dy, r0, r1, md, half, W_FOCUS, 1.0f);
     }
     /* Their names and ammo, along each wedge's middle. */
     for (k = 0; k < VR_RING_SLOTS; k++) {
@@ -2377,16 +2684,16 @@ static void ring_layout(const VrWheelView *wv)
     }
     /* The middle. */
     box(L, RING_C - RING_MID_R, RING_C - RING_MID_R, RING_C + RING_MID_R, RING_C + RING_MID_R, RING_MID_R,
-        C_WELL, 0.96f, C_PANEL_ED, 1.0f, 1.0f, 1.0f);
+        W_WELL, 0.96f, W_PANEL_ED, 1.0f, 1.0f, 1.0f);
     if (sel >= 0) {
         const char *t = "LET GO TO TAKE";
         float tw = text_w(F_HINT_B, t, 0.5f) + 14.0f;
-        fill_box(L, RING_C - tw * 0.5f, RING_C - 20.0f, RING_C + tw * 0.5f, RING_C + 2.0f, 5.0f, C_CYAN, 1.0f);
-        text_centre(L, F_HINT_B, RING_C, mid(F_HINT_B, RING_C - 9.0f), C_CYAN_TXT, t);
-        text_centre(L, F_HINT, RING_C, mid(F_HINT, RING_C + 20.0f), C_DIM, "back here: no change");
+        fill_box(L, RING_C - tw * 0.5f, RING_C - 20.0f, RING_C + tw * 0.5f, RING_C + 2.0f, 5.0f, W_CYAN, 1.0f);
+        text_centre(L, F_HINT_B, RING_C, mid(F_HINT_B, RING_C - 9.0f), W_CYAN_TXT, t);
+        text_centre(L, F_HINT, RING_C, mid(F_HINT, RING_C + 20.0f), W_DIM, "back here: no change");
     } else {
-        text_centre(L, F_LABEL, RING_C, mid(F_LABEL, RING_C - 10.0f), C_TEXT2, "Reach to pick");
-        text_centre(L, F_HINT, RING_C, mid(F_HINT, RING_C + 14.0f), C_DIM, "let go here: no change");
+        text_centre(L, F_LABEL, RING_C, mid(F_LABEL, RING_C - 10.0f), W_TEXT2, "Reach to pick");
+        text_centre(L, F_HINT, RING_C, mid(F_HINT, RING_C + 14.0f), W_DIM, "let go here: no change");
     }
 }
 
@@ -2414,6 +2721,7 @@ static void panel_draw(RhiView *dst, unsigned w, unsigned h)
     rhi_set_uniform_buffers(RHI_STAGE_VERTEX, 7, 1, &M.cb);
     rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &M.cb);
     rhi_set_textures(8, 1, &M.srv);
+    rhi_set_textures(9, 1, M.icon_srv ? &M.icon_srv : &M.srv);
     rhi_set_samplers(8, 1, &g.linear);
     rhi_set_blend_state(g.premul, bf, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
@@ -2449,10 +2757,10 @@ void vr_draw_screen_button(RhiView *dst, unsigned w, unsigned h, unsigned size, 
     dw = (float)w / M.s;
     dh = (float)h / M.s;
     M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
-    box(L, 6.0f, 6.0f, dw - 6.0f, dh - 6.0f, 24.0f, lit ? C_FOCUS : C_PANEL, 0.94f,
-        lit ? C_CYAN : C_PANEL_ED, 1.0f, lit ? 3.5f : 2.0f, 1.0f);
-    text_centre(L, F_TITLE, dw * 0.5f, mid(F_TITLE, dh * 0.40f), C_TEXT, "VR MENU");
-    text_centre(L, F_LABEL, dw * 0.5f, mid(F_LABEL, dh * 0.72f), lit ? C_VALUE : C_DIM,
+    box(L, 6.0f, 6.0f, dw - 6.0f, dh - 6.0f, 24.0f, lit ? W_FOCUS : W_PANEL, 0.94f,
+        lit ? W_CYAN : W_PANEL_ED, 1.0f, lit ? 3.5f : 2.0f, 1.0f);
+    text_centre(L, F_TITLE, dw * 0.5f, mid(F_TITLE, dh * 0.40f), W_TEXT, "VR MENU");
+    text_centre(L, F_LABEL, dw * 0.5f, mid(F_LABEL, dh * 0.72f), lit ? W_VALUE : W_DIM,
                 lit ? "pull the trigger" : "or click both sticks");
     panel_draw(dst, w, h);
 }
@@ -2497,7 +2805,7 @@ void vr_draw_menu_preview(void)
 {
     static int frames, done;
     const char *dir = getenv("RECOMP_VR_MENU_PREVIEW");
-    const unsigned size = 1024, mw = 2048, mh = 1024;  /* the wheel's square, the menu's 2:1 */
+    const unsigned size = 1024, mw = 2048, mh = 1280;  /* the wheel's square, the menu's 1.6:1 */
     RhiImageDesc td;
     RhiImage *img, *mimg;
     RhiView *rtv, *mrtv;

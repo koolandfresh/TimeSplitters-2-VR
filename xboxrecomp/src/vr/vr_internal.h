@@ -128,6 +128,12 @@ enum { VR_SHED_SHADOWS = 1, VR_SHED_AO = 2, VR_SHED_POOLS = 4, VR_SHED_GLOWS = 8
 void vr_core_set_shed(int bits);
 int  vr_core_shed_next(int shed);
 unsigned vr_core_levels(unsigned *last);   /* xbox_vr_new_level's count, and the last level */
+/* The level's name (xbox_vr_level_name), where the player is
+ * (xbox_vr_note_pos; 0 until the title has said), and the graphics
+ * preset's name: for the frame-rate summary a level (vr_openxr.c). */
+const char *vr_core_level_name(void);
+int vr_core_pos(float out[3]);
+const char *vr_core_preset_name(void);
 int  vr_core_level_heavy(void);            /* the last level came through xbox_vr_heavy_level */
 int  vr_core_measuring(void);           /* MEASURE SETTINGS stepping now */
 float vr_rt_dynres_scale(void);         /* the share of each side the scene is drawn at (1 whole) */
@@ -183,12 +189,12 @@ int  vr_core_ring_pose(VrV3 *middle, VrV3 *head, float *size);
  * label on the left, a value on the right), which row is highlighted, and
  * two lines of help. While it is open the runtime holds the title
  * (vr_openxr.c, menu_pause). */
-#define VR_MENU_ROWS  64              /* a title's page may have 50 (MapMaker) */
+#define VR_MENU_ROWS  80              /* a title's page may have 50 (MapMaker), and its "show more" buttons */
 #define VR_MENU_CHARS 32
-/* The panel is twice as wide as it is tall, for a wider view: VR_MENU_W x
- * VR_MENU_H design units, whatever its image. */
+/* The panel is 1.6 times as wide as it is tall: VR_MENU_W x VR_MENU_H
+ * design units, whatever its image (2048 x 1280 in the headset). */
 #define VR_MENU_W 1440.0f
-#define VR_MENU_H 720.0f
+#define VR_MENU_H 900.0f
 #define VR_MENU_VALUE 20
 #define VR_MENU_TABS  16              /* more than fit scroll (the rail's own bar) */
 #define VR_MENU_OPTS  6                 /* a choice's options, drawn side by side */
@@ -201,13 +207,16 @@ enum { VR_ROW_ITEM = 0, VR_ROW_INFO, VR_ROW_TABS, VR_ROW_FIXED };
  * page row (the rail of pages down the left); RESUME (the rail's foot). */
 enum { VR_CTL_TEXT = 0, VR_CTL_TOGGLE, VR_CTL_CHOICE, VR_CTL_SLIDER, VR_CTL_BUTTON, VR_CTL_PAGE,
        VR_CTL_RESUME, VR_CTL_PROGRESS };    /* PROGRESS: a bar filled to frac, its text beside it */
+enum { VR_PLACE_SECTION = 0, VR_PLACE_TOP, VR_PLACE_ACTIONS, VR_PLACE_MORE };     /* VrMenuView.place */
 typedef struct VrMenuView {
     int      open;
     int      live;                      /* the game goes on under it (vr_core_menu_live) */
     int      sel;                       /* highlighted row, or -1 */
     int      n;                         /* rows */
     char     title[VR_MENU_CHARS + 1];
-    char     subtitle[40];              /* beside the title, dim */
+    char     subtitle[120];             /* under the title, dim: what the page holds */
+    char     brand[32];                 /* the top bar's name: the release's ("" the toolkit's) */
+    char     group_name[3][12];         /* the rail's groups, by tab_group: a heading above each */
     int      ntabs, tab;                /* the page tabs (a VR_ROW_TABS row shows them) */
     char     tabs[VR_MENU_TABS][14];
     signed char tab_group[VR_MENU_TABS];/* the tabs in groups, a line between two: the toolkit's
@@ -220,6 +229,11 @@ typedef struct VrMenuView {
     uint32_t tint[VR_MENU_ROWS];        /* a button's own colour (PAGE LOCK on: red); 0 the usual */
     int      ctl[VR_MENU_ROWS];         /* VR_CTL_* */
     char     section[VR_MENU_ROWS][28]; /* a heading above this row, or empty */
+    /* Where a row is drawn: in the page's sections (0); the top bar, right
+     * (1: RECENTRE, SCREENSHOT, RESUME); the bar of page actions above the
+     * sections, which does not scroll (2: PAGE LOCK, PAGE DEFAULTS, QUIT);
+     * or as a section's "Show N more" button, small, under its rows (3). */
+    int      place[VR_MENU_ROWS];
     int      on[VR_MENU_ROWS];          /* a switch's state */
     int      nopt[VR_MENU_ROWS], cur[VR_MENU_ROWS];     /* a choice's options, which is set */
     char     opt[VR_MENU_ROWS][VR_MENU_OPTS][12];
@@ -229,7 +243,7 @@ typedef struct VrMenuView {
     /* The step button a trigger holds down (its row, and its steps as the
      * hit's arg), drawn pressed; step_arg 0: none. */
     int      step_row, step_arg;
-    char     help[2][48];               /* "key|what" pairs, two spaces apart */
+    char     help[2][72];               /* "key|what" pairs, two spaces apart */
     char     build[96];                 /* what this build is, at the panel's foot; "" none */
     float    hold;                      /* the button test: 0..1 of the hold that leaves it */
     /* The pointer (as the title's menus have): a dot where the hand points,
@@ -238,6 +252,12 @@ typedef struct VrMenuView {
      * the highlight in view, which would move them under the dot. */
     int      ptr_on, ptr_sel;
     float    ptr_x, ptr_y;
+    /* The grab bar under the panel: 0 as it is, 1 pointed at, 2 held (the
+     * panel follows the hand). And the title's mark (xbox_vr_menu_icon):
+     * NULL for the toolkit's clock. */
+    int      handle;
+    const unsigned char *icon;
+    int      icon_size;
     /* The scroll bar held by a hand (trigger or grip): where, 0..1 of the
      * page's scroll (-1: not held). Let go, the rows stay where it left
      * them until the stick moves the highlight. */
@@ -266,7 +286,10 @@ typedef struct VrMenuView {
  * or the rail's scroll bar, the same; or a slider's step button (arg: the steps
  * it takes, below zero down). 0 where there is nothing. */
 enum { VR_HIT_ROW = 1, VR_HIT_OPT, VR_HIT_LEFT, VR_HIT_RIGHT, VR_HIT_SLIDER, VR_HIT_TAB,
-       VR_HIT_SCROLL, VR_HIT_THUMB, VR_HIT_TAB_SCROLL, VR_HIT_TAB_THUMB, VR_HIT_STEP };
+       VR_HIT_SCROLL, VR_HIT_THUMB, VR_HIT_TAB_SCROLL, VR_HIT_TAB_THUMB, VR_HIT_STEP, VR_HIT_MOVE };
+/* The grab bar's middle, design units down the image: under the panel, in
+ * the image's margin (vr_draw.c's P_Y1 is above it). */
+#define VR_MENU_HANDLE_Y (VR_MENU_H - 19.0f)
 typedef struct VrMenuHit {
     int   kind, row, arg;
     float t0, t1;
@@ -283,6 +306,12 @@ void vr_core_menu_aim(const VrPose *panel, float w, float h, float radius, const
 /* The panel as the GAME page's MENU PANEL rows set it: its width and height
  * (metres; twice as wide as tall), how far ahead, and curved or flat. */
 void vr_core_menu_panel(float *w, float *h, float *dist, int *curved);
+/* The hand holding the grab bar (0 left, 1 right; -1 none): the runtime
+ * moves the panel with it (vr_openxr.c, menu_move). */
+int  vr_core_menu_moving(void);
+/* RECENTRE was pressed since the last call: the panel goes back to its
+ * place ahead of the head (once: the call clears it). */
+int  vr_core_menu_place_reset(void);
 /* The scope's lens, for the runtime (a quad on the gun's eyepiece showing
  * the scene's third layer): on, where (tracking space), how wide (metres),
  * and the square of the layer to show (the half-height of the layer it
@@ -452,7 +481,7 @@ void vr_draw_sight_dot(struct RhiView *dst, unsigned w, unsigned h, const float 
  * GDI for the menu preview; elsewhere 0, and the menu draws the overlay's
  * 8x8 font scaled). Glyph g of a face is byte g + 32 for ' '..'~', then
  * 95 the degree sign (byte 0xB0) and 96 the middle dot (0xB7). */
-#define VR_FONT_FACES  12
+#define VR_FONT_FACES  20
 #define VR_FONT_GLYPHS 97
 typedef struct {
     int16_t x, y, w, h;                 /* its cell in the atlas */
@@ -475,8 +504,11 @@ int  vr_font_atlas_parse(VrFontAtlas *out, const uint8_t *buf, size_t len, int n
 
 /* The wheel, onto a square image, cleared first. */
 void vr_draw_wheel(struct RhiView *dst, unsigned size, const VrWheelView *wv);
-/* The VR menu, onto a w x h image (twice as wide as tall: VR_MENU_W x
- * VR_MENU_H design units), cleared first. */
+/* The size the wheel's square images would be for a menu image h pixels
+ * tall: the faces are made for it, so the menu and the wheel share them. */
+unsigned vr_draw_menu_scale_size(unsigned h);
+/* The VR menu, onto a w x h image (VR_MENU_W x VR_MENU_H design units),
+ * cleared first. */
 void vr_draw_menu(struct RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv);
 /* The VR menu's button beside the virtual screen (vr_core_screen_button),
  * onto a w x h image, cleared first, lit or not. `size` is the image height
@@ -533,6 +565,10 @@ const VrSave *vr_saves_get(int which, int i);
 int  vr_saves_delete(int i);            /* a save aside, to the deleted: 1 done */
 int  vr_saves_undelete(int i);          /* a deleted save back: 1 done, -1 its folder in use */
 int  vr_saves_backup(void);             /* all of them to a new dated backup: 1 done */
+/* The logs, crash reports and settings into reports/<when>/ in the working
+ * folder (the files folder on Android): the files copied back, 0 none, and
+ * the folder's name in `dir`. */
+int  vr_saves_collect_logs(char *dir, size_t n);
 int  vr_saves_restore(int i);           /* a backup over them, after backing them up: 1 done */
 
 /* ── the replay (src/hle/hle_d3d8_interp.c) ── */

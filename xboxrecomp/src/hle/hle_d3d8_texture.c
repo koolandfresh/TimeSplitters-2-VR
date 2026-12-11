@@ -482,11 +482,36 @@ static int texels_changed(texture_entry *e, const texture_layout *t,
     return 1;
 }
 
+/* A title may change a texture on its way to the host: a picture from the
+ * disc with a port's own lettering laid over it, say. The hook sees each
+ * swizzled or compressed texture as it is uploaded -- its Xbox format code,
+ * size, levels and whole mip chain in the guest's packing -- and returns a
+ * chain of the same size and packing to upload in its place, or NULL to
+ * leave it as it is. Only the host's copy changes: the guest's bytes stay
+ * the title's own, so the checksums that notice a title rewriting its
+ * texels still compare the title's bytes with themselves, and a texture
+ * uploaded again goes through the hook again. Called on the thread that
+ * binds the texture; set it before the first frame. */
+typedef const void *(*xbox_hle_texture_edit_fn)(uint32_t format, uint32_t width,
+                                                uint32_t height, uint32_t levels,
+                                                const void *texels, uint32_t bytes);
+static xbox_hle_texture_edit_fn g_texture_edit;
+
+void xbox_hle_set_texture_edit(xbox_hle_texture_edit_fn fn)
+{
+    g_texture_edit = fn;
+}
+
 static void upload(IDirect3DTexture8 *host, const texture_layout *t)
 {
     const uint8_t *src = (const uint8_t *)HLE_PTR(CONTIG_BASE + t->phys);
     uint32_t l, y;
 
+    if (g_texture_edit && !t->linear) {
+        const void *alt = g_texture_edit(t->fmt, t->width, t->height, t->levels, src, t->bytes);
+        if (alt)
+            src = (const uint8_t *)alt;
+    }
     for (l = 0; l < t->levels; l++) {
         uint32_t w = level_dim(t->width, l), h = level_dim(t->height, l);
         uint32_t pitch = d3d8_row_pitch((D3DFORMAT)t->fmt, w);

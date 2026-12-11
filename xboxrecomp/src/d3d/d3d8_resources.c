@@ -1074,6 +1074,13 @@ static ULONG __stdcall tex_Release(IDirect3DTexture8 *self)
     D3D8Texture *tex = tex_from_iface(self);
     LONG ref = InterlockedDecrement(&tex->ref_count);
     if (ref <= 0) {
+        if (tex->plain_srv) {           /* sampled sharp: its own view is destroyed below */
+            tex->srv = tex->plain_srv;
+            tex->plain_srv = NULL;
+        }
+        rhi_view_destroy(tex->sharp_srv);
+        rhi_view_destroy(tex->sharp_rtv);
+        rhi_image_destroy(tex->sharp);
         rhi_view_destroy(tex->copy_rtv);
         rhi_view_destroy(tex->vr_sbs_srv);
         rhi_view_destroy(tex->vr_sbs_rtv);
@@ -1418,6 +1425,7 @@ static HRESULT __stdcall tex_GetSurfaceLevel(IDirect3DTexture8 *self, UINT Level
     D3D8Texture *tex = tex_from_iface(self);
     if (!ppSurface || Level >= tex->levels) return E_INVALIDARG;
 
+    d3d8_texture_sharp_drop(tex);       /* drawn into through it, perhaps */
     *ppSurface = d3d8_surface_create(tex->image, Level, 0,
                                      tex_level_width(tex, Level),
                                      tex_level_height(tex, Level),
@@ -1439,6 +1447,7 @@ static HRESULT __stdcall tex_LockRect(IDirect3DTexture8 *self, UINT Level, D3DLO
     if (!pLockedRect || Level >= tex->levels) return E_INVALIDARG;
     if (tex->locked) return E_FAIL;
 
+    d3d8_texture_sharp_drop(tex);
     pLockedRect->Pitch = (INT)tex_level_pitch(tex, Level);
     pLockedRect->pBits = tex->sys_mem + tex_level_offset(tex, Level);
     tex->locked = TRUE;

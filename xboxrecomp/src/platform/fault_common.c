@@ -15,6 +15,15 @@
 
 static recomp_fault_route_fn g_route;
 static recomp_crash_fn       g_crash;
+static void                (*g_after_crash)(void);
+
+void recomp_fault_set_after_crash(void (*fn)(void)) { g_after_crash = fn; }
+
+void recomp_fault_after_crash(void)
+{
+    if (g_after_crash)
+        g_after_crash();
+}
 
 void recomp_fault_set_cbs(recomp_fault_route_fn route, recomp_crash_fn crash)
 {
@@ -46,6 +55,7 @@ void recomp_fault_raise(int kind, uint32_t code, uintptr_t pc)
         g_crash(&f);
     fflush(stdout);
     fflush(stderr);
+    recomp_fault_after_crash();
     /* As an unhandled exception ends a process: no atexit handlers, which
      * would run guest-facing shutdown on a thread that is mid-fault. */
 #ifdef _WIN32

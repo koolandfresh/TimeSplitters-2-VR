@@ -3,6 +3,35 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## Unreleased
+
+**Looks**
+- "VR" under the 2 of the front end's logo, laid over the game's own logo
+  as it loads (`RECOMP_TS2_LOGO_VR=0` leaves it as the disc has it).
+- The VR menu redesigned: pages regrouped, page actions pinned, a taller
+  panel, the system font, the game's mark in the top bar, and a grab bar
+  to move the panel.
+
+**Playing in VR**
+- The Homing Launcher's lock-on markers drawn at their targets, with their
+  opacity on the HUD page.
+- Screens on props and the Uplink's map drawn in place and kept sharp.
+- First-person cutscenes and phone scenes wait for you to be in place.
+- The death camera can be skipped with A, X or either trigger.
+- Crouch and use can be swapped (GAME page, HANDS).
+- System Link: your head and hands go to this console's player; the pause
+  menu works with the controllers, and the guns are held still while it is
+  open.
+
+**Fixes**
+- Two USA functions the game called but the lift had missed: the flying
+  Splitters' and one of the characters' AI.
+
+**Performance and tools**
+- Foveation only on passes that begin with a clear.
+- Crash reports and Collect logs on the menu, and a frame-rate line per
+  level.
+
 ## 1.0.0
 
 The first public build. TimeSplitters 2 (the USA Xbox release, from your

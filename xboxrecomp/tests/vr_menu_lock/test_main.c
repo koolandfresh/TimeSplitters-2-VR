@@ -5,20 +5,21 @@
  * be drawn (vr_core_menu_view). No game, no headset, no renderer.
  *
  * So that a setting is not changed by accident (as heat haze was), two
- * buttons at the top of every page: PAGE LOCK (red while locked; nothing on
+ * buttons in the bar over every page: PAGE LOCK (amber while locked; nothing on
  * the page changes until it is pressed again) and PAGE DEFAULTS (every
  * setting on the page back to its default, unless the page is locked). This
  * checks, on the GRAPHICS page:
  *
- *   - both buttons are there, side by side, first under the page's tabs
+ *   - both buttons are there, first under the page's tabs, in the bar of
+ *     page actions that does not scroll
  *   - a row changes while the page is unlocked
- *   - locked, the lock shows On and red, PAGE DEFAULTS shows Locked, and
+ *   - locked, the lock reads Unlock page and is amber, PAGE DEFAULTS shows Locked, and
  *     neither the stick nor A changes a row, nor PAGE DEFAULTS anything
  *   - another page is not locked by it
  *   - unlocked, PAGE DEFAULTS puts back the rows changed (HEAT HAZE to VR,
  *     the default) and says how many on its button
  *   - the lock is kept with the menu's choices when it closes
- *     (vr_page_locks in vr_menu.conf)
+ *     (vr_page_locks2 in vr_menu.conf)
  *
  * And the guards against changing a row by accident: nothing acts for half
  * a second after the menu opens, and only a firm push to the side changes a
@@ -179,6 +180,49 @@ static void check_choice_follows(const char *label, int steps)
     }
 }
 
+/* PAGE LOCK: its label says what a press does (Lock page, Unlock page). */
+static int lock_row(void)
+{
+    int i = row_of("Lock page");
+    return i >= 0 ? i : row_of("Unlock page");
+}
+static int locked_now(void)
+{
+    int i = lock_row();
+    return i >= 0 && g_v.on[i];
+}
+static int go_to_lock(void)
+{
+    int k, at = lock_row();
+
+    if (at < 0)
+        return 0;
+    for (k = 0; k < 2 * VR_MENU_ROWS && g_v.sel != at; k++)
+        press(g_v.sel < at ? K_DOWN : K_UP);
+    return g_v.sel == at;
+}
+
+/* Every folded section on this page opened by its "Show N more" button,
+ * as a player opens them; how many were opened back. */
+static int unfold_all(void)
+{
+    int n = 0, k, i;
+
+    for (k = 0; k < 16; k++) {
+        for (i = 0; i < g_v.n; i++)
+            if (g_v.place[i] == VR_PLACE_MORE && !strncmp(g_v.label[i], "Show ", 5) &&
+                strncmp(g_v.label[i], "Show fewer", 10))
+                break;
+        if (i >= g_v.n)
+            break;
+        if (!go_to(g_v.label[i]))
+            break;
+        press(K_A);
+        n++;
+    }
+    return n;
+}
+
 static int go_to_page(const char *title)
 {
     int k;
@@ -213,16 +257,23 @@ int main(int argc, char **argv)
     CHECK(go_to_page("Graphics"), "no GRAPHICS page (at %s)", g_v.title);
     for (found = 0; found < 36; found++)
         rest();                         /* past the half second */
+    /* The rows this checks are among those folded away at first: opened
+     * by their sections' buttons, which then read "Show fewer". */
+    CHECK(row_of("Heat haze") < 0, "HEAT HAZE is not folded away at first");
+    CHECK(unfold_all() >= 1, "no \"Show N more\" button on GRAPHICS");
+    CHECK(row_of("Show fewer") >= 0, "an opened section has no \"Show fewer\" button");
 
     /* The two buttons, first under the tabs, side by side. */
-    lock = row_of("Page Lock");
-    defs = row_of("Page Defaults");
+    lock = lock_row();
+    defs = row_of("Page defaults");
     CHECK(lock == 1 && defs == 2, "the buttons are rows %d and %d, not 1 and 2", lock, defs);
     CHECK(lock >= 0 && g_v.ctl[lock] == VR_CTL_BUTTON && defs >= 0 && g_v.ctl[defs] == VR_CTL_BUTTON,
           "the two are not buttons");
     CHECK(defs >= 0 && !g_v.section[defs][0], "PAGE DEFAULTS has a heading: not beside PAGE LOCK");
-    CHECK(!strcmp(value_of("Page Lock"), "Off"), "PAGE LOCK starts %s", value_of("Page Lock"));
+    CHECK(!locked_now() && lock == row_of("Lock page"), "PAGE LOCK starts locked");
     CHECK(lock >= 0 && !g_v.tint[lock], "PAGE LOCK is coloured while unlocked");
+    CHECK(lock >= 0 && g_v.place[lock] == VR_PLACE_ACTIONS && g_v.place[defs] == VR_PLACE_ACTIONS,
+          "PAGE LOCK and PAGE DEFAULTS are not in the bar of page actions");
 
     /* A choice's control shows the option that is set, as the value and the
      * right-hand column do, all the way round its options. */
@@ -240,14 +291,15 @@ int main(int argc, char **argv)
     CHECK(strcmp(value_of("SpaceWarp"), was_sw) != 0, "SPACEWARP did not change (%s)", was_sw);
 
     /* Locked: nothing changes. */
-    CHECK(go_to("Page Lock"), "PAGE LOCK cannot be reached");
+    CHECK(go_to_lock(), "PAGE LOCK cannot be reached");
     press(K_A);
-    lock = row_of("Page Lock");
-    CHECK(!strcmp(value_of("Page Lock"), "On"), "PAGE LOCK did not lock (%s)", value_of("Page Lock"));
-    CHECK(lock >= 0 && g_v.tint[lock] && ((g_v.tint[lock] >> 16) & 0xFF) > 2 * ((g_v.tint[lock] >> 8) & 0xFF),
-          "locked, PAGE LOCK is not red (%06X)", lock >= 0 ? (unsigned)g_v.tint[lock] : 0u);
-    CHECK(!strcmp(value_of("Page Defaults"), "Locked"), "locked, PAGE DEFAULTS shows %s",
-          value_of("Page Defaults"));
+    lock = lock_row();
+    CHECK(locked_now() && lock == row_of("Unlock page"), "PAGE LOCK did not lock");
+    CHECK(lock >= 0 && g_v.tint[lock] && ((g_v.tint[lock] >> 16) & 0xFF) > ((g_v.tint[lock] >> 8) & 0xFF) &&
+          ((g_v.tint[lock] >> 8) & 0xFF) > 2 * (g_v.tint[lock] & 0xFF),
+          "locked, PAGE LOCK is not amber (%06X)", lock >= 0 ? (unsigned)g_v.tint[lock] : 0u);
+    CHECK(!strcmp(value_of("Page defaults"), "Locked"), "locked, PAGE DEFAULTS shows %s",
+          value_of("Page defaults"));
     CHECK(go_to("Heat haze"), "HEAT HAZE cannot be reached while locked");
     press(K_RIGHT);
     press(K_LEFT);
@@ -258,13 +310,13 @@ int main(int argc, char **argv)
     press(K_A);
     press(K_RIGHT);
     CHECK(!strcmp(value_of("SpaceWarp"), was), "locked, SPACEWARP changed to %s", value_of("SpaceWarp"));
-    CHECK(go_to("Page Defaults"), "PAGE DEFAULTS cannot be reached");
+    CHECK(go_to("Page defaults"), "PAGE DEFAULTS cannot be reached");
     press(K_A);
     CHECK(!strcmp(value_of("Heat haze"), "Game"), "locked, PAGE DEFAULTS put HEAT HAZE back");
 
-    /* Another page is its own: GENERAL is not locked by GRAPHICS's lock. */
-    CHECK(go_to_page("General"), "no GENERAL page");
-    CHECK(!strcmp(value_of("Page Lock"), "Off"), "GENERAL is locked too (%s)", value_of("Page Lock"));
+    /* Another page is its own: COMFORT is not locked by GRAPHICS's lock. */
+    CHECK(go_to_page("Comfort"), "no COMFORT page");
+    CHECK(!locked_now(), "COMFORT is locked too");
     snprintf(was, sizeof was, "%s", value_of("Snap turn"));
     CHECK(go_to("Snap turn"), "no SNAP TURN row");
     check_choice_follows("Snap turn", 4);           /* round to where it was */
@@ -274,19 +326,19 @@ int main(int argc, char **argv)
 
     /* Unlocked: PAGE DEFAULTS puts them back. */
     CHECK(go_to_page("Graphics"), "back to GRAPHICS");
-    CHECK(go_to("Page Lock"), "PAGE LOCK cannot be reached");
+    CHECK(go_to_lock(), "PAGE LOCK cannot be reached");
     press(K_A);
-    CHECK(!strcmp(value_of("Page Lock"), "Off"), "PAGE LOCK did not unlock (%s)", value_of("Page Lock"));
-    CHECK(go_to("Page Defaults"), "PAGE DEFAULTS cannot be reached");
+    CHECK(!locked_now(), "PAGE LOCK did not unlock");
+    CHECK(go_to("Page defaults"), "PAGE DEFAULTS cannot be reached");
     press(K_A);
     CHECK(!strcmp(value_of("Heat haze"), "VR"), "PAGE DEFAULTS left HEAT HAZE at %s", value_of("Heat haze"));
     /* HEAT HAZE and SPACEWARP, and the preset where SPACEWARP changed by
      * hand made it Custom and this machine has a preset of its own. */
-    CHECK(atoi(value_of("Page Defaults")) >= 2 && strstr(value_of("Page Defaults"), " changed"),
-          "PAGE DEFAULTS says %s, not 2 or more changed", value_of("Page Defaults"));
+    CHECK(atoi(value_of("Page defaults")) >= 2 && strstr(value_of("Page defaults"), " changed"),
+          "PAGE DEFAULTS says %s, not 2 or more changed", value_of("Page defaults"));
     CHECK(!strcmp(value_of("SpaceWarp"), was_sw), "PAGE DEFAULTS left SPACEWARP at %s, not %s",
           value_of("SpaceWarp"), was_sw);
-    CHECK(!strcmp(g_v.label[g_v.sel], "Page Defaults"), "the highlight moved to %s", g_v.label[g_v.sel]);
+    CHECK(!strcmp(g_v.label[g_v.sel], "Page defaults"), "the highlight moved to %s", g_v.label[g_v.sel]);
 
     /* Toggled by accident no more: a light push held a second, a push that
      * is as much up as sideways, and a push with the stick clicked in
@@ -311,18 +363,18 @@ int main(int argc, char **argv)
     CHECK(!strcmp(value_of("Heat haze"), "VR"), "HEAT HAZE did not go back (%s)", value_of("Heat haze"));
 
     /* Locked again and closed: the lock is kept. */
-    CHECK(go_to("Page Lock"), "PAGE LOCK cannot be reached");
+    CHECK(go_to_lock(), "PAGE LOCK cannot be reached");
     press(K_A);
     press(K_B);
     CHECK(!vr_core_menu_open(), "B did not close the menu");
     found = 0;
     if ((fp = fopen(path, "r")) != NULL) {
         while (fgets(line, sizeof line, fp))
-            if (!strncmp(line, "vr_page_locks=", 14))
-                found = atoi(line + 14);
+            if (!strncmp(line, "vr_page_locks2=", 15))
+                found = atoi(line + 15);
         fclose(fp);
     }
-    CHECK(found == 8, "vr_menu.conf keeps vr_page_locks=%d, not 8 (GRAPHICS alone)", found);
+    CHECK(found == 16, "vr_menu.conf keeps vr_page_locks2=%d, not 16 (GRAPHICS alone)", found);
 
     if (g_bad) {
         fprintf(stderr, "vr_menu_lock: %d check(s) failed\n", g_bad);

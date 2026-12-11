@@ -512,6 +512,54 @@ int vr_saves_backup(void)
     return ok;
 }
 
+/* COLLECT LOGS (ABOUT): what to send with a report of a problem, in one new
+ * folder beside the logs: the log now and the last run's, every crash
+ * report, the switches file and the VR menu's choices. */
+static void collect_one(void *ctx, const char *name, int is_dir, long long mtime)
+{
+    const char *to = (const char *)ctx;
+    char dst[SAVES_PATH];
+
+    (void)mtime;
+    if (is_dir || strncmp(name, "crash_", 6) || !strstr(name, ".txt"))
+        return;
+    snprintf(dst, sizeof dst, "%s" SEP "%s", to, name);
+    fs_copy(name, dst);
+}
+
+int vr_saves_collect_logs(char *dir, size_t n)
+{
+    static const char *const files[] = { "xboxrecomp.log", "xboxrecomp.1.log", "recomp_env.txt" };
+    char to[SAVES_PATH], dst[SAVES_PATH], src[SAVES_PATH], user[SAVES_PATH], stamp[24];
+    FsNames *got;
+    int k, copied = 0;
+
+    fs_mkdir("reports");
+    stamp_now(stamp, sizeof stamp, 1);
+    snprintf(to, sizeof to, "reports" SEP "%s", stamp);
+    if (!fs_mkdir(to))
+        return 0;
+    for (k = 0; k < (int)(sizeof files / sizeof files[0]); k++) {
+        snprintf(dst, sizeof dst, "%s" SEP "%s", to, files[k]);
+        copied += fs_copy(files[k], dst);
+    }
+    fs_list(".", collect_one, to);
+    if (recomp_config_user_dir(user, sizeof user)) {
+        snprintf(src, sizeof src, "%s" SEP "vr_menu.conf", user);
+        snprintf(dst, sizeof dst, "%s" SEP "vr_menu.conf", to);
+        copied += fs_copy(src, dst);
+    }
+    /* What is there now, crash reports included. */
+    if ((got = (FsNames *)calloc(1, sizeof *got)) != NULL) {
+        fs_list(to, names_add, got);
+        copied = got->n;
+        free(got);
+    }
+    snprintf(dir, n, "reports/%s", stamp);
+    fprintf(stderr, "[VR] collect logs: %d file(s) in %s\n", copied, to);
+    return copied;
+}
+
 int vr_saves_restore(int i)
 {
     const VrSave *b = vr_saves_get(VR_SAVES_BACKUPS, i);

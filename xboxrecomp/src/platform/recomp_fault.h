@@ -83,6 +83,13 @@ void recomp_fault_thread_init(void);
  * it. */
 void recomp_fault_raise(int kind, uint32_t code, uintptr_t pc);
 
+/* Something the host does after a crash's report and before the process
+ * dies (Android: the log written out, and crash_last.txt). In a signal
+ * handler on POSIX, so it keeps to what is safe there as far as it can.
+ * NULL for none. */
+void recomp_fault_set_after_crash(void (*fn)(void));
+void recomp_fault_after_crash(void);
+
 /* The callbacks recomp_fault_install was given, for the host halves. */
 recomp_fault_route_fn recomp_fault_route_cb(void);
 recomp_crash_fn       recomp_fault_crash_cb(void);

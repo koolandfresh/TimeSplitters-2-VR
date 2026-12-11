@@ -288,6 +288,17 @@ int   xbox_vr_screen_aim(float *u, float *v);
  * which the Touch controllers do not have. Set by the title each frame;
  * also on while a title's cursor is on the hand (xbox_vr_screen_cursor). */
 void  xbox_vr_set_screen_dpad(int on);
+/* The title's own menu is up over the stereo view, on a frame that keeps
+ * running (a menu that does not pause the game: TimeSplitters 2's in a
+ * network game). While it is, the controllers are the plain pad, as on the
+ * virtual screen but with no pointer: A, B, X and Y the pad's own, the off
+ * hand's stick the d-pad, the menu button Start; no weapon wheel, no flick,
+ * no triggers, grips or stick clicks, no laser. And each gun is drawn
+ * where the title puts it in front of its camera, not on the hand, so the
+ * hands move nothing. Fire waits for both triggers to be let go after it,
+ * as after the wheel, and the A that closed it changes no weapon. Set by
+ * the title each frame. */
+void  xbox_vr_set_title_menu(int on);
 /* The GUN page's SHOT SPREAD: how much of a weapon's own random spread its
  * shots keep. AUTO: the title decides per weapon (aimed for the precise
  * ones, its own for the rest); AIMED: as the title's own aiming (its aim
@@ -353,6 +364,17 @@ void  xbox_vr_new_level(unsigned level);
  * over the level's first seconds, which were the late ones. Called in place
  * of xbox_vr_new_level, not after it. */
 void  xbox_vr_heavy_level(unsigned level);
+/* The level's name, for the frame-rate summary a level (the [PERF] lines,
+ * vr_openxr.c level_stats): called with xbox_vr_new_level, NULL or "" for
+ * a level without one (its number alone is written). */
+void  xbox_vr_level_name(const char *name);
+/* The VR menu's mark, at the top bar's left before the title's name: a
+ * square image, size x size RGBA with the colour multiplied by alpha, kept
+ * by the caller for the run. Without one, the toolkit's clock is drawn. */
+void  xbox_vr_menu_icon(const unsigned char *rgba, int size);
+/* Where the player is now (the feet, in the title's units), for the
+ * summary's worst moment: called each frame the title knows it. */
+void  xbox_vr_note_pos(float x, float y, float z);
 /* 1 while the headset's layered passes are foveated (the VR menu's
  * FOVEATION, where the renderer can): the density map is made for a pass's
  * size, so a layered pass of another size has it made again. */
@@ -491,14 +513,20 @@ void xbox_vr_page_option(const char *heading, const char *label, float *value,
  * is a row's key in vr_menu.conf, so the pages' labels differ.
  * The _at forms also put a title's rows on the toolkit's own pages, with one
  * of these for `page` (not for xbox_vr_title_page_at or a canvas): a
- * title's own settings beside the VR ones they belong with. On GENERAL and
- * HUD a heading the page already has puts the row in that card (GENERAL:
- * "MOVEMENT & COMFORT"; HUD: "AHEAD"); any other heading is a card of its
- * own, after the toolkit's first cards. */
+ * title's own settings beside the VR ones they belong with. A heading the
+ * page already has puts the row in that section (COMFORT: "CROUCHING";
+ * HUD: "AHEAD"; AUDIO: "VOLUME"); any other heading is a section of its own,
+ * after the toolkit's. GENERAL is COMFORT (the page it was split from);
+ * GAMEPLAY is the RULES page. */
 #define XBOX_VR_PAGE_GENERAL  100
 #define XBOX_VR_PAGE_HUD      101
 #define XBOX_VR_PAGE_GAMEPLAY 102
 #define XBOX_VR_PAGE_SAVES    103
+#define XBOX_VR_PAGE_COMFORT  XBOX_VR_PAGE_GENERAL
+#define XBOX_VR_PAGE_CONTROLS 104
+#define XBOX_VR_PAGE_WEAPONS  105
+#define XBOX_VR_PAGE_AUDIO    106
+#define XBOX_VR_PAGE_SCREEN   107
 void xbox_vr_title_page_at(int page, const char *name, const char *about);
 void xbox_vr_page_choice_at(int page, const char *heading, const char *label, float *value,
                             const char *const *names, int count);
@@ -572,8 +600,12 @@ void xbox_vr_row_lock(const char *label, const int *locked, const char *text);
  * in place of its label's. */
 void xbox_vr_row_help_at(int page, const char *label, const char *text);
 void xbox_vr_row_lock_at(int page, const char *label, const int *locked, const char *text);
+/* What a row of the title's is called in the menu, in place of its label
+ * (the caller's, kept; up to 32 characters): the label stays its key in
+ * vr_menu.conf, so a row can be renamed without losing what was kept. */
+void xbox_vr_row_name(const char *label, const char *name);
 /* Rows of the title's already added to `page` (as for the _at forms) that
- * are shown only with the menu's ADVANCED SETTINGS on: those under
+ * are folded away under their section's "Show N more" button: those under
  * `heading` (NULL: any) called `label` (NULL: all of them). A finer setting
  * most players never need. */
 void xbox_vr_page_advanced(int page, const char *heading, const char *label);

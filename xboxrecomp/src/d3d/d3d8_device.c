@@ -113,6 +113,11 @@ static int g_screen_inset;
 /* VR: a draw that goes to the eyes -- to the screen, and not part of a
  * picture the title draws into a corner of it to copy out (the screen's
  * inset, which is kept as drawn, as an offscreen target's draws are). */
+int d3d8_screen_inset_on(void)
+{
+    return g_screen_inset > 0;
+}
+
 static int vr_eyes_on_screen(void)
 {
     return !g_cur_rt && !g_screen_inset;
@@ -2579,6 +2584,20 @@ static void rebind_stage_srvs(RhiImage *target)
             srv = d3d8_base_srv(g_cur_textures[stage]);
         rhi_set_textures(stage, 1, &srv);
     }
+}
+
+/* A texture's sampled view changed under it (d3d8_screencopy.c's sharp
+ * copies): bound to a stage now, it is bound again. */
+void d3d8_texture_view_changed(IDirect3DBaseTexture8 *texture)
+{
+    DWORD stage;
+
+    for (stage = 0; stage < 4; stage++)
+        if (texture && g_cur_textures[stage] == texture) {
+            RhiView *srv = d3d8_base_srv(texture);
+            if (srv)
+                rhi_set_textures(stage, 1, &srv);
+        }
 }
 
 static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSurface8 *pRenderTarget, IDirect3DSurface8 *pZStencilSurface)

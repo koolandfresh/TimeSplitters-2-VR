@@ -64,7 +64,8 @@ Player record (`0xD3C`):
 
 | Offset | What |
 | --- | --- |
-| +0x000 | pad index |
+| +0x000 | pad index (in System Link, the player's place in the session) |
+| +0x004 | this console's player number: 0 for its first; -1 for a player on another console (System Link) |
 | +0x008 | camera record |
 | +0x00C | control flags (bit 8: normal first-person control) |
 | +0x014 | → control settings (byte +2: bit 1 invert look, bit 8 look-spring) |
@@ -1009,6 +1010,31 @@ USA addresses.
   traffic: a host alone in its lobby sends one frame and then nothing until
   somebody looks for it, and a lobby with two in it about two a second, a
   match about eleven.
+- **The player records hold everyone in the session.** `[0x004A46F0]`
+  counts every player in the level, and the records are in the
+  session's order, so on a console that joined, the first record is the
+  host's player. The level's setup (`sub_001430A0`) sets each record's
+  +4 to -1, then gives this console's players their numbers there (0 for
+  the first) and a camera at +8. The per-player update (`sub_00126E30`)
+  moves a record whose +4 is below 0 by what the network sends. VR's
+  player (`ts2_vr_player`) is the record whose +4 is 0; offline that is
+  the first.
+- **The pause menu does not pause a network game.** The game's clock runs
+  behind it (`[0x34889C]` stays 1), so VR's test for play
+  (`ts2_vr_playing`) stays true and the view stays in stereo with the menu
+  over the world. Its sign is its ring of health and armour arcs,
+  `sub_000D1DD0`, which every page of the menu draws each frame it is up
+  (its callers are the thirteen page functions from `0x000D27F0` to
+  `0x000D92D0`; nothing else calls it). VR hooks it (`ts2_pause_ring`) and,
+  while it is up in stereo, tells the toolkit the game's menu is up
+  (`xbox_vr_set_title_menu`): the controllers are the plain pad (in play,
+  A tapped is the d-pad's right, the next weapon, which in the menu is its
+  next page, and the game's A, its Select, is on X), and the guns are
+  drawn where the game puts them. The menu's bars are 3D drawn through a
+  near plane far nearer than the world's, which the renderer's near-plane
+  rule takes for the gun, so in play they went to the hand and turned with
+  it; held where the game puts the gun, they are where the game draws
+  them.
 - **XNet is never shut down.** After leaving System Link for the main menu
   the card's registers are not touched again (the receiver stays on), so
   "the card is in use" says nothing about where the game is.

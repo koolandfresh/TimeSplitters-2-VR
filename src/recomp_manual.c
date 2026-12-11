@@ -25,6 +25,7 @@
 #include <string.h>   /* strcmp: RECOMP_ICALL_FATAL */
 #include <math.h>     /* tanf, atanf: the VR camera */
 #include "xbox_vr.h"  /* xboxrecomp: VR on a Meta Quest (everywhere else: off) */
+#include "ts2_menu_icon.h"  /* the VR menu's mark: the app's icon (scripts/make_menu_icon.py) */
 #include <time.h>     /* clock: the VR research hooks */
 #include <math.h>     /* sin, cos: the VR research hooks */
 
@@ -489,6 +490,26 @@ static float ts2_camera_widen(void)
 
 /* What the frame now being drawn has run, for the choice below. */
 static int g_ts2_frame_camera, g_ts2_frame_front_end;
+/* The pause menu drawn this frame, and how many frames on it is still
+ * counted as up (ts2_present). Its sign is its ring of health and armour
+ * arcs, sub_000D1DD0, which every one of its pages draws every frame it
+ * is shown. In a network game the menu does not pause the game: its clock
+ * runs, so the view stays in stereo with the menu over the world
+ * (ts2_vr_playing), and VR is told the game's menu is up
+ * (xbox_vr_set_title_menu): the controllers are the plain pad, so A
+ * chooses (in play A tapped is the next weapon, the menu's next page, and
+ * Quit could not be chosen), and the guns stay where the game draws them,
+ * with the menu's bars, which the renderer takes for the gun by their
+ * near plane and moved with the hand. Counted up for three frames after
+ * the last ring, so a frame without it (a page changing) does not hand
+ * the controls back for a frame. */
+static int g_ts2_frame_pause_menu, g_ts2_pause_menu;
+
+static void ts2_pause_ring(void (*ring)(void))
+{
+    g_ts2_frame_pause_menu = 1;
+    ring();
+}
 /* A security camera's view on screen this frame (its frame's 2D, k_ts2_vr_
  * seccam, seen in ts2_ui_reserve), and how many frames on it is still
  * counted as up (ts2_present). */
@@ -674,7 +695,7 @@ static void ts2_mapgen_poll(void);    /* the MapMaker randomizer's GENERATE (bel
 static void ts2_mapgen_menu(void);
 static void ts2_cheats_menu(void);    /* the cheats' rows, on GAMEPLAY (below) */
 static void ts2_cheats_frame(void);
-static void ts2_options_menu(void);   /* the game's options' rows, on GENERAL, HUD, GAMEPLAY (below) */
+static void ts2_options_menu(void);   /* the game's options' rows, on AUDIO, COMFORT, HUD, RULES (below) */
 static void ts2_options_poll(void);
 static void ts2_menu_tick(void);      /* what runs while the VR menu holds the game */
 
@@ -870,6 +891,166 @@ static void ts2_gun_faces(void)
 #undef TS2_N
 }
 
+/*
+ * "VR" under the front end's logo. The logo (textures/misc/ts2newlogo.xbt,
+ * 512x256 A8R8G8B8 swizzled, two levels) and the light drawn behind it
+ * (ts2glow.xbt, the same size, ten levels) are the same bytes in
+ * arcade/l_101, l_103 and l_105.pak. As either is uploaded to the host
+ * (xbox_hle_set_texture_edit), the port's own lettering and its halo
+ * (src/ts2_logo_vr.h, drawn by scripts/make_logo_vr.py) are laid over the
+ * host's copy, in the band under the logo's 2 that the logo leaves empty;
+ * the guest's bytes stay the disc's. A texture is known by its format,
+ * size, levels and a hash of its texels, so nothing else is touched and a
+ * disc whose logo differs is left as it is. Both textures hold colour
+ * already multiplied by alpha (measured: the logo's edge texels darken
+ * with their alpha), so the lettering goes over as premultiplied colour,
+ * and the glow is white light (grey equal to alpha). Wherever the game
+ * draws this logo -- the title screen, the menus' headers -- it shows.
+ * RECOMP_TS2_LOGO_VR=0 leaves the logo as the disc has it.
+ */
+#include "ts2_logo_vr.h"
+
+typedef const void *(*Ts2TextureEditFn)(uint32_t format, uint32_t width, uint32_t height,
+                                        uint32_t levels, const void *texels, uint32_t bytes);
+extern void xbox_hle_set_texture_edit(Ts2TextureEditFn fn);   /* xboxrecomp hle_d3d8_texture.c */
+
+enum {
+    TS2_LOGO_W = 512, TS2_LOGO_H = 256,
+    TS2_XFMT_A8R8G8B8 = 0x06,             /* swizzled */
+    TS2_LOGO_LEVELS = 2, TS2_GLOW_LEVELS = 10,
+    TS2_LOGO_BYTES = 655360, TS2_GLOW_BYTES = 699052   /* the files' sizes less their 128-byte headers */
+};
+/* FNV-1a, 64-bit, of each file's texels (from byte 128 to the end). */
+#define TS2_LOGO_FNV 0x5FE7221F4FBE670BULL
+#define TS2_GLOW_FNV 0x6BA666F2BEAF86F8ULL
+
+static uint64_t ts2_fnv64(const unsigned char *p, uint32_t n)
+{
+    uint64_t h = 0xCBF29CE484222325ULL;
+    uint32_t i;
+
+    for (i = 0; i < n; i++)
+        h = (h ^ p[i]) * 0x100000001B3ULL;
+    return h;
+}
+
+/* Where texel (x, y) of a w x h swizzled level sits: the bits of x and y
+ * dealt alternately from the bottom, x first, until the shorter side's run
+ * out (tools/ts2xbt.py, swizzle_table). */
+static uint32_t ts2_swizzled(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    uint32_t at = 0, bit = 1, out = 1;
+
+    while (bit < w || bit < h) {
+        if (bit < w) {
+            if (x & bit)
+                at |= out;
+            out <<= 1;
+        }
+        if (bit < h) {
+            if (y & bit)
+                at |= out;
+            out <<= 1;
+        }
+        bit <<= 1;
+    }
+    return at;
+}
+
+/* Lays an image drawn at level 0's scale -- RGBA premultiplied, or alpha
+ * alone as white light -- over every level of a 512x256 swizzled A8R8G8B8
+ * chain, each level's texel taking the average of the image over the
+ * level-0 square it covers. */
+static void ts2_logo_lay(unsigned char *chain, uint32_t levels, const unsigned char *img,
+                         int alpha_only, int ix, int iy, int iw, int ih)
+{
+    uint32_t l, at = 0;
+
+    for (l = 0; l < levels; l++) {
+        uint32_t w = TS2_LOGO_W >> l ? TS2_LOGO_W >> l : 1;
+        uint32_t h = TS2_LOGO_H >> l ? TS2_LOGO_H >> l : 1;
+        int s = 1 << l, x, y;
+
+        for (y = iy / s; y * s < iy + ih && y < (int)h; y++)
+            for (x = ix / s; x * s < ix + iw && x < (int)w; x++) {
+                uint32_t sum[4] = { 0, 0, 0, 0 }, area = (uint32_t)s * (uint32_t)s, k;
+                int px0 = x * s - ix, py0 = y * s - iy, px, py;
+                unsigned char *t;
+
+                for (py = py0 < 0 ? 0 : py0; py < py0 + s && py < ih; py++)
+                    for (px = px0 < 0 ? 0 : px0; px < px0 + s && px < iw; px++) {
+                        if (alpha_only) {
+                            uint32_t a = img[py * iw + px];
+                            sum[0] += a; sum[1] += a; sum[2] += a; sum[3] += a;
+                        } else {
+                            const unsigned char *q = img + 4 * (py * iw + px);   /* R, G, B, A */
+                            sum[0] += q[2]; sum[1] += q[1]; sum[2] += q[0]; sum[3] += q[3];
+                        }
+                    }
+                if (!sum[3])
+                    continue;
+                t = chain + at + 4u * ts2_swizzled((uint32_t)x, (uint32_t)y, w, h);   /* B, G, R, A */
+                {
+                    uint32_t la = (sum[3] + area / 2) / area;
+                    for (k = 0; k < 4; k++) {
+                        uint32_t lc = (sum[k] + area / 2) / area;
+                        uint32_t v = lc + (t[k] * (255u - la) + 127u) / 255u;
+                        t[k] = (unsigned char)(v > 255u ? 255u : v);
+                    }
+                }
+            }
+        at += w * h * 4u;
+    }
+}
+
+static const void *ts2_logo_edit(uint32_t format, uint32_t width, uint32_t height,
+                                 uint32_t levels, const void *texels, uint32_t bytes)
+{
+    static unsigned char *made[2];
+    static int refused[2];
+    int glow;
+
+    if (format != TS2_XFMT_A8R8G8B8 || width != TS2_LOGO_W || height != TS2_LOGO_H)
+        return NULL;
+    if (levels == TS2_LOGO_LEVELS && bytes == TS2_LOGO_BYTES)
+        glow = 0;
+    else if (levels == TS2_GLOW_LEVELS && bytes == TS2_GLOW_BYTES)
+        glow = 1;
+    else
+        return NULL;
+    if (refused[glow] ||
+        ts2_fnv64((const unsigned char *)texels, bytes) != (glow ? TS2_GLOW_FNV : TS2_LOGO_FNV))
+        return NULL;
+    if (!made[glow]) {
+        made[glow] = (unsigned char *)malloc(bytes);
+        if (!made[glow]) {
+            refused[glow] = 1;
+            return NULL;
+        }
+        memcpy(made[glow], texels, bytes);
+        if (glow)
+            ts2_logo_lay(made[glow], levels, k_ts2_logo_vr_halo, 1, TS2_LOGO_VR_HALO_X,
+                         TS2_LOGO_VR_HALO_Y, TS2_LOGO_VR_HALO_W, TS2_LOGO_VR_HALO_H);
+        else
+            ts2_logo_lay(made[glow], levels, k_ts2_logo_vr, 0, TS2_LOGO_VR_X, TS2_LOGO_VR_Y,
+                         TS2_LOGO_VR_W, TS2_LOGO_VR_H);
+        fprintf(stderr, "[TS2] title logo: \"VR\" laid under the %s (%s)\n",
+                glow ? "logo's light" : "logo", glow ? "ts2glow.xbt" : "ts2newlogo.xbt");
+    }
+    return made[glow];
+}
+
+static void ts2_logo_vr_init(void)
+{
+    const char *s = getenv("RECOMP_TS2_LOGO_VR");
+
+    if (s && *s == '0') {
+        fprintf(stderr, "[TS2] title logo: as the disc has it (RECOMP_TS2_LOGO_VR=0)\n");
+        return;
+    }
+    xbox_hle_set_texture_edit(ts2_logo_edit);
+}
+
 static void ts2_present(void (*present)(void))
 {
     static int interp_said;
@@ -878,6 +1059,7 @@ static void ts2_present(void (*present)(void))
         interp_said = 1;
         xbox_D3D8SetInterpRegisters(60, 64, 12);
         ts2_gun_faces();
+        ts2_logo_vr_init();
     }
     present();
     ts2_vr_frame();
@@ -931,6 +1113,10 @@ static void ts2_present(void (*present)(void))
         ts2_vr_note_framed_view();
     if (xbox_vr_enabled())
         ts2_vr_note_state();
+    if (g_ts2_frame_pause_menu)
+        g_ts2_pause_menu = 3;
+    else if (g_ts2_pause_menu > 0)
+        g_ts2_pause_menu--;
     if (g_ts2_frame_seccam)
         g_ts2_seccam = 2;
     else if (g_ts2_seccam > 0)
@@ -941,6 +1127,10 @@ static void ts2_present(void (*present)(void))
     if (xbox_vr_enabled()) {
         int stereo = g_ts2_frame_camera && !g_ts2_frame_front_end && ts2_vr_stereo_now();
         xbox_vr_set_mode(stereo ? XBOX_VR_MODE_STEREO : XBOX_VR_MODE_SCREEN);
+        /* The pause menu over the world in stereo (a network game's):
+         * the controllers drive it, the guns stay where the game draws
+         * them (g_ts2_pause_menu). */
+        xbox_vr_set_title_menu(stereo && g_ts2_pause_menu > 0);
         /* On the virtual screen the left stick is the d-pad: the front
          * end takes either, and MapMaker's Beginner/Advanced and the
          * handheld's games take only the d-pad. Not on a security camera's
@@ -950,7 +1140,7 @@ static void ts2_present(void (*present)(void))
     /* VR's own lights: the light tests answered as all seen (twenty points,
      * the game's own count), the depth test doing the hiding. */
     xbox_D3D8SetVisibilityAnswer(ts2_vr_own() ? 20u : 0u);
-    g_ts2_frame_camera = g_ts2_frame_front_end = g_ts2_frame_seccam = 0;
+    g_ts2_frame_camera = g_ts2_frame_front_end = g_ts2_frame_seccam = g_ts2_frame_pause_menu = 0;
     ts2_mm_dump();
     ts2_mapgen_poll();
     ts2_cheats_frame();
@@ -1156,6 +1346,16 @@ static uint32_t g_ts2_batch_site;
  * VR (ts2_vr_hud_ammo): every piece it draws takes this placement. */
 static int      g_ts2_gun_hud;
 
+/* Set while a prop's screen paints its picture into the screen's corner to
+ * copy it out (ts2_vr_screen_to_texture): every piece keeps its own pixels. */
+static int      g_ts2_ui_corner;
+
+/* Set while the Homing Launcher's lock-on markers for one target are drawn
+ * in VR (ts2_vr_lock_marks): drawn as a light's glow is, at the target. */
+static int      g_ts2_lock_mark;
+static void     ts2_vr_lock_mark_drawn(void);
+static float    g_ts2_lock_opacity = 100.0f;    /* LOCK-ON OPACITY, percent (below) */
+
 /* The placement the renderer has now, so it is only told of changes (each
  * one is a chunk in a frame capture). */
 static int      g_ts2_host_place = -1;
@@ -1266,6 +1466,10 @@ static int ts2_ui_place_for(uint32_t site)
 
     if (g_ts2_gun_hud)
         return g_ts2_gun_hud;
+    if (g_ts2_ui_corner)
+        return TS2_UI_STRETCH;              /* a prop's screen, painted in the corner it copies */
+    if (g_ts2_lock_mark)
+        return TS2_UI_GLOW;                 /* a lock-on marker, at its target in the world */
     if ((xbox_vr_enabled() && ts2_vr_hidden(site)) ||
         (ts2_vr_reticle_test() && ts2_vr_in(k_ts2_vr_reticle, site)))
         return TS2_UI_HIDDEN;               /* the research switch: the reticle alone */
@@ -1363,8 +1567,12 @@ static void ts2_ui_reserve(void (*reserve)(void), void (*flush)(void))
          * under that site's placement and left them in the 4:3 layout. */
         /* A glow's depth, set once the glow before it has been drawn
          * (the flush above), for this one (ts2_vr_glow_drawn). */
-        if (xbox_vr_enabled() && place == TS2_UI_GLOW)
-            ts2_vr_glow_drawn(site);
+        if (xbox_vr_enabled() && place == TS2_UI_GLOW) {
+            if (g_ts2_lock_mark)
+                ts2_vr_lock_mark_drawn();
+            else
+                ts2_vr_glow_drawn(site);
+        }
         reserve();
         if (change) {
             g_ts2_batch_place = place;
@@ -2998,14 +3206,39 @@ static void ts2_vr_dump(void)
 
 static float ts2_vr_f(uint32_t va) { return TS2_MEMF(va); }
 
-/* Player 1's record, or 0 when there is none to read (front end). */
+/* This console's first player's record, or 0 when there is none to read
+ * (front end).
+ *
+ * The records ([players], [player_count] of them) are every player in the
+ * level. Offline they are this console's: the first is player 1. In a
+ * System Link game they are everyone in the session, in the session's
+ * order, so on a console that joined, the first is the host's player. The
+ * level's setup (sub_001430A0, USA) sets every record's +4 to -1, then
+ * gives each of this console's players its number here (0 for the first,
+ * the pad's player) and a camera at +8; the per-player update
+ * (sub_00126E30) moves a record whose +4 is below 0 by what the network
+ * says. So player 1 is the record whose +4 is 0. Taking the first record
+ * put the head's view and the hands on the host's player, and the camera
+ * drawn (this console's) never turned with the head. */
+#define TS2P_LOCAL      0x004u
 static uint32_t ts2_vr_player(void)
 {
-    uint32_t p = k_ts2_vr.players ? TS2_MEM32(k_ts2_vr.players) : 0;
+    uint32_t base = k_ts2_vr.players ? TS2_MEM32(k_ts2_vr.players) : 0, p = base, q;
+    int32_t n = k_ts2_vr.player_count ? (int32_t)TS2_MEM32(k_ts2_vr.player_count) : 0, i;
 
+    if (n > 16)
+        n = 16;
+    for (i = 0; i < n; i++) {
+        q = base + (uint32_t)i * k_ts2_vr.player_size;
+        if (!ts2_vr_ok(q, 0xD3C))
+            break;
+        if (TS2_MEM32(q + TS2P_LOCAL) == 0) {
+            p = q;
+            break;
+        }
+    }
     /* The front end keeps a player record too, without a character. */
-    if (!ts2_vr_ok(p, 0xD3C) || !TS2_MEM32(k_ts2_vr.player_count) ||
-        !ts2_vr_ok(TS2_MEM32(p + TS2P_CHR), 0x200))
+    if (!ts2_vr_ok(p, 0xD3C) || n <= 0 || !ts2_vr_ok(TS2_MEM32(p + TS2P_CHR), 0x200))
         return 0;
     return p;
 }
@@ -3467,6 +3700,12 @@ static void ts2_play_init(void)
          * with, so here it is played by IP address, peer to peer. */
         xbox_vr_network_page();
         xbox_vr_menu_choice("LIMB LOSS", &g_ts2_limb_loss, k_ts2_gore_names, 2);   /* DEVELOPER */
+        /* The Homing Launcher's lock-on markers, in the world (ts2_vr_lock_marks). */
+        xbox_vr_page_option_at(XBOX_VR_PAGE_HUD, "HOMING LAUNCHER", "LOCK-ON OPACITY", &g_ts2_lock_opacity,
+                               0.0f, 100.0f, 10.0f);
+        xbox_vr_row_help_at(XBOX_VR_PAGE_HUD, "LOCK-ON OPACITY",
+                            "How solid the Homing Launcher's lock-on markers are over their "
+                            "targets, in percent. 0 hides them.");
         xbox_vr_row_lock("LIMB LOSS", &g_ts2_net_game, k_ts2_net_locked);
     }
     ts2_vr_storage_name();              /* "Xbox hard disk" reads "Quest Storage" (VR only) */
@@ -3498,7 +3737,7 @@ static void ts2_play_init(void)
         }
     }
     if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {
-        /* After the GAMEPLAY page's own rows, so that its cards come in
+        /* After the RULES page's own rows, so that its cards come in
          * this order: theirs, THROWING's (WEAPONS), then the cheats'. A
          * page's cards are in the order their first rows were added; the
          * game's options' WEAPON CHANGE joins YOU there. */
@@ -3707,13 +3946,14 @@ static int ts2_steady_world(void)
         if (s && *s >= '0' && *s <= '2')
             g_ts2_frame_rate = (float)(*s - '0');
         if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {  /* ... or to see the row without a headset */
+            xbox_vr_menu_icon(k_ts2_menu_icon, TS2_MENU_ICON_SIZE);   /* the top bar's mark */
             xbox_vr_menu_choice("FRAME RATE", &g_ts2_frame_rate, k_ts2_rate_names, 3);
             xbox_vr_menu_rate_choice(&g_ts2_frame_rate, (float)TS2_RATE_STEADY, (float)TS2_RATE_FULL,
                                      (float)TS2_RATE_AUTO);
         }
         (void)ts2_vr_scenes_mode();     /* its row on the DEVELOPER page, from the start */
         (void)ts2_vr_cutscenes_mode();  /* ... and CUTSCENES' */
-        ts2_play_init();                /* the GAMEPLAY page's rows */
+        ts2_play_init();                /* the RULES page's rows */
         (void)ts2_vr_throwing_by_hand();  /* ... and THROWING, after them (WEAPONS) */
         (void)ts2_vr_reload_per_gun();    /* ... and TWO-GUN RELOAD */
         fprintf(stderr, "[TS2] the world stepped at the console's pace while drawn faster: %s\n",
@@ -3896,6 +4136,8 @@ typedef struct {
  * leaves alone (+0x1c's sign bit) are left alone here too. */
 static int ts2_drawing_only(void);
 
+static void ts2_drone_frame(void);         /* RECOMP_TS2_DRONE_LOG (research, below) */
+
 static void ts2_level_frame(void (*level_frame)(void), const Ts2Entities *k)
 {
     static uint16_t saved[8192];
@@ -3927,6 +4169,7 @@ static void ts2_level_frame(void (*level_frame)(void), const Ts2Entities *k)
     level_frame();
     g_ts2_in_frame = 0;
     g_ts2_level_ran = 1;
+    ts2_drone_frame();
     for (i = 0; i < n; i++)
         TS2_MEM32(list + (uint32_t)i * k->stride + 0x38) |= saved[i];
 }
@@ -4597,12 +4840,18 @@ static const struct { uint32_t level; int room; } k_ts2_level_rooms[] = {
 };
 
 /* Once a frame (ts2_present): the level's room when the level changes. */
+static const char *ts2_level_name(uint32_t level);   /* the Story levels' (below) */
+
 static void ts2_rooms_frame(void)
 {
     static uint32_t was = 0xFFFFFFFFu;
-    uint32_t level, i;
+    uint32_t level, i, player = ts2_vr_player();
     int which = R_NONE;
 
+    /* Where the player's feet are, for the frame-rate summary's worst
+     * moment (vr_openxr.c level_stats). */
+    if (player && ts2_vr_ok(player, 0x100))
+        xbox_vr_note_pos(TS2_MEMF(player + 0xF0), TS2_MEMF(player + 0xF4), TS2_MEMF(player + 0xF8));
     if (!k_ts2_rando.level)
         return;
     level = TS2_MEM32(k_ts2_rando.level);
@@ -4615,6 +4864,7 @@ static void ts2_rooms_frame(void)
      * GPU, and starts with every light the governor can leave out already
      * out: its first seconds, with them on and going out one at a time,
      * were the late ones (choppy from the start, before any move). */
+    xbox_vr_level_name(ts2_level_name(level));   /* before the count changes */
     if (ts2_vr_bright_outdoors(level))
         xbox_vr_heavy_level(level);
     else
@@ -4702,22 +4952,22 @@ static void ts2_rando_menu(void)
     g_rando_env = v && *v ? atoi(v) : 0;
     if (!k_ts2_rando.level_table)
         return;                         /* not found in this release */
-    xbox_vr_title_page("Randomizer", "Story: shuffled as each level starts");
-    xbox_vr_page_choice("", "RANDOMIZER", &g_rando_on, k_rando_on, 2);
-    xbox_vr_page_choice("", "PRESET", &g_rando_preset, k_rando_presets, 4);
-    xbox_vr_page_choice("", "SEED TYPE", &g_rando_seed_type, k_rando_seed_types, 2);
-    xbox_vr_page_option("", "SEED", &g_rando_seed, 1.0f, 999.0f, 1.0f);
-    xbox_vr_page_text(0, "", "THIS LEVEL", g_rando_said);
-    xbox_vr_page_choice("WHAT CHANGES", "WEAPON SET", &g_rando_set, k_rando_sets, 17);
-    xbox_vr_page_choice("WHAT CHANGES", "WEAPONS", &g_rando_weapons, k_rando_mix, 2);
-    xbox_vr_page_choice("WHAT CHANGES", "PICKUP SPOTS", &g_rando_spots, k_rando_mix, 2);
-    xbox_vr_page_choice("WHAT CHANGES", "SUPPLIES", &g_rando_supplies, k_rando_numbers, 3);
-    xbox_vr_page_choice("WHAT CHANGES", "ENEMIES", &g_rando_enemies, k_rando_cast, 3);
-    xbox_vr_page_choice("WHAT CHANGES", "ENEMY GUNS", &g_rando_guns, k_rando_mix, 2);
-    xbox_vr_page_choice("WHAT CHANGES", "ENEMY NUMBERS", &g_rando_numbers, k_rando_numbers, 3);
-    xbox_vr_page_choice("WHAT CHANGES", "TOUGHNESS", &g_rando_tough, k_rando_tough, 4);
-    xbox_vr_page_choice("WHAT CHANGES", "LEVEL TWIST", &g_rando_twist, k_rando_twist_counts, 3);
-    xbox_vr_page_choice("WHAT CHANGES", "MUSIC", &g_rando_music, k_rando_music_names, 2);
+    xbox_vr_title_page_at(1, "Randomizer", "Story: shuffled as each level starts");
+    xbox_vr_page_choice_at(1, "", "RANDOMIZER", &g_rando_on, k_rando_on, 2);
+    xbox_vr_page_choice_at(1, "", "PRESET", &g_rando_preset, k_rando_presets, 4);
+    xbox_vr_page_choice_at(1, "", "SEED TYPE", &g_rando_seed_type, k_rando_seed_types, 2);
+    xbox_vr_page_option_at(1, "", "SEED", &g_rando_seed, 1.0f, 999.0f, 1.0f);
+    xbox_vr_page_text(1, "", "THIS LEVEL", g_rando_said);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "WEAPON SET", &g_rando_set, k_rando_sets, 17);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "WEAPONS", &g_rando_weapons, k_rando_mix, 2);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "PICKUP SPOTS", &g_rando_spots, k_rando_mix, 2);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "SUPPLIES", &g_rando_supplies, k_rando_numbers, 3);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "ENEMIES", &g_rando_enemies, k_rando_cast, 3);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "ENEMY GUNS", &g_rando_guns, k_rando_mix, 2);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "ENEMY NUMBERS", &g_rando_numbers, k_rando_numbers, 3);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "TOUGHNESS", &g_rando_tough, k_rando_tough, 4);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "LEVEL TWIST", &g_rando_twist, k_rando_twist_counts, 3);
+    xbox_vr_page_choice_at(1, "WHAT CHANGES", "MUSIC", &g_rando_music, k_rando_music_names, 2);
     {
         /* What each row does, in the menu's right-hand column. */
         static const char *const k_help[][2] = {
@@ -5259,6 +5509,18 @@ static const struct { uint32_t level; const char *name; } k_rando_story_levels[1
     { 41, "Robot Factory" }, { 39, "Spacestation" }
 };
 
+static const char *ts2_level_name(uint32_t level)
+{
+    int k;
+
+    for (k = 0; k < 10; k++)
+        if (k_rando_story_levels[k].level == level)
+            return k_rando_story_levels[k].name;
+    if (level == 36)
+        return "Ice Station";           /* an Arcade map (its number follows Siberia's) */
+    return level == 100 ? "MapMaker" : NULL;
+}
+
 /* MUSIC Shuffle, at the level load: the level's main track (slot 1, and
  * slots 4-6 where they are copies of it) another Story level's, picked by
  * the seed and the level; its second track (slot 2, which Siberia, Notre
@@ -5600,17 +5862,24 @@ static void ts2_cheats_menu(void)
 
     if (!k_ts2_cheats.on)
         return;                         /* not found in this release */
-    /* A card on the GAMEPLAY page, not a tab of their own (a release's
-     * menu). */
-    for (k = 1; k < 13; k++) {
-        xbox_vr_page_choice_at(XBOX_VR_PAGE_GAMEPLAY, "CHEATS", k_cheat_labels[k], &g_cheat_row[k],
-                               k_rando_on, 2);
-        xbox_vr_row_lock(k_cheat_labels[k], &g_ts2_net_game, k_ts2_net_locked);
-        xbox_vr_row_help(k_cheat_labels[k], k_ts2_net_why);
+    /* The first of the title's pages, after RULES: how everyone looks,
+     * then how the game plays, then who the enemies are. Each row's index
+     * into k_cheat_labels, a section's first row starting it. */
+    static const struct { int k; const char *heading; } order[12] = {
+        { 1, "CHARACTERS" }, { 2, "CHARACTERS" }, { 3, "CHARACTERS" }, { 6, "CHARACTERS" },
+        { 11, "CHARACTERS" }, { 12, "CHARACTERS" }, { 8, "CHARACTERS" }, { 10, "CHARACTERS" },
+        { 4, "PLAY" }, { 5, "PLAY" }, { 7, "PLAY" }, { 9, "PLAY" },
+    };
+
+    xbox_vr_title_page_at(0, "Cheats", "The game's cheats, on or off at any time");
+    for (k = 0; k < 12; k++) {
+        int c = order[k].k;
+        xbox_vr_page_choice_at(0, order[k].heading, k_cheat_labels[c], &g_cheat_row[c], k_rando_on, 2);
+        xbox_vr_row_lock(k_cheat_labels[c], &g_ts2_net_game, k_ts2_net_locked);
+        xbox_vr_row_help(k_cheat_labels[c], k_ts2_net_why);
     }
     if (k_ts2_rando.level_table && k_ts2_rando.chr_pak)
-        xbox_vr_page_choice_at(XBOX_VR_PAGE_GAMEPLAY, "CHEATS", "ALL ENEMIES ARE", &g_cheat_enemies,
-                               k_cheat_enemy_names, 7);
+        xbox_vr_page_choice_at(0, "EVERYONE", "ALL ENEMIES ARE", &g_cheat_enemies, k_cheat_enemy_names, 7);
 }
 
 /* Each frame: the rows' cheats switched on, those just turned off switched
@@ -5836,12 +6105,182 @@ static int ts2_play_is_enemy(uint32_t chr)
  * float stack: an enemy's scaled. */
 static void ts2_play_gore(uint32_t chr, uint32_t region, const char *why);    /* LIMB LOSS (below) */
 
+/* RECOMP_TS2_DRONE_LOG=1 (research): the Splitters (ts2_drone_id) followed
+ * from their spawn
+ * (the health at spawn, below): once a second, each one's character record
+ * (0x200 bytes) and arms record (0x1430), whole the first time and then
+ * the words that changed, to compare a run where they fly with one where
+ * they hang in the air. */
+#define TS2_DRONES 16
+extern const uint32_t k_ts2_arms_pool[3];  /* the characters' table (each release's overrides.inc) */
+static struct { uint32_t chr, arms; uint8_t c[0x200], a[0x1430]; int seen; } g_ts2_drone[TS2_DRONES];
+
+/* The Splitters: the Reaper Splitter 0x37, the Scourge Splitter 0x7E, the
+ * Drone Splitter 0x80, the Baby Drone 0x8E. */
+static int ts2_drone_id(int id)
+{
+    return id == 0x37 || id == 0x7E || id == 0x80 || id == 0x8E;
+}
+
+static int ts2_drone_log_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TS2_DRONE_LOG");
+        on = v && *v ? atoi(v) : 0;
+    }
+    return on;
+}
+
+static void ts2_drone_note(uint32_t chr)
+{
+    uint32_t arms;
+    int id, i, free_at = -1;
+
+    if (!ts2_drone_log_on() || !ts2_vr_ok(chr, 0x200))
+        return;
+    arms = TS2_MEM32(chr + 0x124);
+    if (!ts2_vr_ok(arms, 0x1430))
+        return;
+    id = (int)(int16_t)(TS2_MEM32(arms + 4) & 0xFFFF);
+    if (!ts2_drone_id(id))
+        return;
+    for (i = 0; i < TS2_DRONES; i++) {
+        if (g_ts2_drone[i].chr == chr && g_ts2_drone[i].arms == arms)
+            return;                         /* followed already */
+        if (free_at < 0 && !g_ts2_drone[i].chr)
+            free_at = i;
+    }
+    if (free_at < 0)
+        return;
+    g_ts2_drone[free_at].chr = chr;
+    g_ts2_drone[free_at].arms = arms;
+    g_ts2_drone[free_at].seen = 0;
+    fprintf(stderr, "[TS2-DRONE] %.3f spawned: slot %d, character %08X, arms %08X, chr id 0x%X\n",
+            ts2_vr_seconds(), free_at, chr, arms, id);
+}
+
+static void ts2_drone_dump(const char *what, int slot, uint32_t at, uint8_t *keep, uint32_t n, int whole)
+{
+    uint32_t o;
+    char line[1024];
+    int len = 0, any = 0;
+
+    for (o = 0; o < n; o += 4) {
+        uint32_t v = TS2_MEM32(at + o), was;
+        memcpy(&was, keep + o, 4);
+        if (whole || v != was) {
+            len += snprintf(line + len, sizeof line - (size_t)len, " %03X=%08X", o, v);
+            any = 1;
+            if (len > 900) {
+                fprintf(stderr, "[TS2-DRONE]   %d %s%s\n", slot, what, line);
+                len = 0;
+            }
+        }
+        memcpy(keep + o, &v, 4);
+    }
+    if (len)
+        fprintf(stderr, "[TS2-DRONE]   %d %s%s\n", slot, what, line);
+    else if (!any)
+        fprintf(stderr, "[TS2-DRONE]   %d %s unchanged\n", slot, what);
+}
+
+static void ts2_drone_frame(void)
+{
+    static double next;
+    double t;
+    int i;
+
+    if (!ts2_drone_log_on())
+        return;
+    t = ts2_vr_seconds();
+    /* RECOMP_TS2_DRONE_LOG=2: each Splitter's place every level frame too,
+     * with the frame's ticks: whether it flies or jumps. */
+    if (ts2_drone_log_on() == 2) {
+        for (i = 0; i < TS2_DRONES; i++) {
+            uint32_t chr = g_ts2_drone[i].chr;
+            if (chr && ts2_vr_ok(chr, 0x200))
+                fprintf(stderr, "[TS2-DRONE] %.3f frame: slot %d at %.2f %.2f %.2f, +30 %08X\n", t, i,
+                        (double)TS2_MEMF(chr + 0x58), (double)TS2_MEMF(chr + 0x5C),
+                        (double)TS2_MEMF(chr + 0x60), TS2_MEM32(chr + 0x30));
+        }
+    }
+    if (t < next)
+        return;
+    next = t + 1.0;
+    /* The player as the game has it: the eye, the character's place and
+     * room, the camera, and the character's record (0x200 bytes, whole the
+     * first time and then the words that changed) -- where the enemies
+     * are to go. */
+    {
+        static uint8_t keep[0x200];
+        static uint32_t was;
+        uint32_t pl = ts2_vr_player(), chr = pl ? TS2_MEM32(pl + TS2P_CHR) : 0;
+        uint32_t cam = k_ts2_vr.camera ? TS2_MEM32(k_ts2_vr.camera) : 0;
+        if (ts2_vr_ok(pl, 0x900) && ts2_vr_ok(chr, 0x200)) {
+            fprintf(stderr, "[TS2-DRONE] %.3f player %08X chr %08X: eye %.2f %.2f %.2f, at %.2f %.2f %.2f, "
+                    "room %u, camera %.2f %.2f %.2f\n", t, pl, chr,
+                    (double)TS2_MEMF(pl + TS2P_EYE), (double)TS2_MEMF(pl + TS2P_EYE + 4),
+                    (double)TS2_MEMF(pl + TS2P_EYE + 8), (double)TS2_MEMF(chr + 0x58),
+                    (double)TS2_MEMF(chr + 0x5C), (double)TS2_MEMF(chr + 0x60), TS2_MEM32(pl + 0x87C),
+                    ts2_vr_ok(cam, 0x300) ? (double)TS2_MEMF(cam + 0x27C) : 0.0,
+                    ts2_vr_ok(cam, 0x300) ? (double)TS2_MEMF(cam + 0x280) : 0.0,
+                    ts2_vr_ok(cam, 0x300) ? (double)TS2_MEMF(cam + 0x284) : 0.0);
+            ts2_drone_dump("player chr", 99, chr, keep, 0x200, chr != was);
+            was = chr;
+        }
+    }
+    /* Every character in the game's table (a spawn the health hook did not
+     * see too): each slot's id said when it changes, the Splitters noted. */
+    if (k_ts2_arms_pool[0]) {
+        static int said_id[128];
+        uint32_t base = TS2_MEM32(k_ts2_arms_pool[0]), s;
+        for (s = 0; s < k_ts2_arms_pool[2] && s < 128u; s++) {
+            uint32_t arms = base + s * k_ts2_arms_pool[1], chr;
+            int id;
+            if (!ts2_vr_ok(arms, 0x1430))
+                break;
+            chr = TS2_MEM32(arms + 0x13D0);
+            id = (int)(int16_t)(TS2_MEM32(arms + 4) & 0xFFFF);
+            if (!chr || !ts2_vr_ok(chr, 0x200) || TS2_MEM32(chr + 0x124) != arms) {
+                said_id[s] = 0;
+                continue;
+            }
+            if (said_id[s] != id + 1) {
+                said_id[s] = id + 1;
+                fprintf(stderr, "[TS2-DRONE] %.3f table slot %u: character %08X, chr id 0x%X, at "
+                        "%.2f %.2f %.2f\n", t, s, chr, id, (double)TS2_MEMF(chr + 0x58),
+                        (double)TS2_MEMF(chr + 0x5C), (double)TS2_MEMF(chr + 0x60));
+            }
+            ts2_drone_note(chr);
+        }
+    }
+    for (i = 0; i < TS2_DRONES; i++) {
+        uint32_t chr = g_ts2_drone[i].chr, arms = g_ts2_drone[i].arms;
+        int id;
+        if (!chr)
+            continue;
+        if (!ts2_vr_ok(chr, 0x200) || TS2_MEM32(chr + 0x124) != arms || !ts2_vr_ok(arms, 0x1430) ||
+            !ts2_drone_id(id = (int)(int16_t)(TS2_MEM32(arms + 4) & 0xFFFF))) {
+            fprintf(stderr, "[TS2-DRONE] %.3f slot %d gone\n", t, i);
+            g_ts2_drone[i].chr = 0;
+            continue;
+        }
+        fprintf(stderr, "[TS2-DRONE] %.3f slot %d chr id 0x%X at %.2f %.2f %.2f\n", t, i, id,
+                (double)TS2_MEMF(chr + 0x58), (double)TS2_MEMF(chr + 0x5C), (double)TS2_MEMF(chr + 0x60));
+        ts2_drone_dump("chr", i, chr, g_ts2_drone[i].c, 0x200, !g_ts2_drone[i].seen);
+        ts2_drone_dump("arms", i, arms, g_ts2_drone[i].a, 0x1430, !g_ts2_drone[i].seen);
+        g_ts2_drone[i].seen = 1;
+    }
+}
+
 static void ts2_play_ai_health(void (*health)(void))
 {
     uint32_t chr = TS2_MEM32(g_esp + 4);
     float k = ts2_play(TS2_PLAY_AI_HEALTH);
 
     health();
+    ts2_drone_note(chr);
     if (getenv("RECOMP_TS2_LIMB_TEST"))
         ts2_play_gore(chr, 2, "test");
     if (ts2_play_is_enemy(chr))
@@ -6059,21 +6498,21 @@ static void ts2_options_menu(void)
         return;                         /* not found in this release */
     g_opt_on = 1;
     /* Each with the toolkit's rows it belongs beside, not on a tab of their
-     * own (a release's menu): the sound on GENERAL, the crouch
-     * button with crouching, the HUD border with the HUD ahead, the weapon
-     * change with the player's rules. Music and sounds on or off are under
-     * ADVANCED SETTINGS: a volume of 0 does the same. */
-    xbox_vr_page_option_live(XBOX_VR_PAGE_GENERAL, "SOUND", "MUSIC VOLUME", &g_opt_row[OPT_MUSIC_VOLUME],
+     * own (a release's menu): the volumes and subtitles on AUDIO, the crouch
+     * button with crouching on COMFORT, the HUD border with the HUD ahead,
+     * the weapon change with the player's rules. Music and sounds on or off
+     * are folded under VOLUME's "Show N more": a volume of 0 does the same. */
+    xbox_vr_page_option_live(XBOX_VR_PAGE_AUDIO, "VOLUME", "MUSIC VOLUME", &g_opt_row[OPT_MUSIC_VOLUME],
                              0.0f, 16.0f, 1.0f);
-    xbox_vr_page_option_live(XBOX_VR_PAGE_GENERAL, "SOUND", "SOUND VOLUME", &g_opt_row[OPT_SOUND_VOLUME],
+    xbox_vr_page_option_live(XBOX_VR_PAGE_AUDIO, "VOLUME", "SOUND VOLUME", &g_opt_row[OPT_SOUND_VOLUME],
                              0.0f, 16.0f, 1.0f);
-    xbox_vr_page_choice_live(XBOX_VR_PAGE_GENERAL, "SOUND", "SUBTITLES", &g_opt_row[OPT_SUBTITLES],
+    xbox_vr_page_choice_live(XBOX_VR_PAGE_AUDIO, "VOLUME", "GAME MUSIC", &g_opt_row[OPT_MUSIC], k_rando_on, 2);
+    xbox_vr_page_choice_live(XBOX_VR_PAGE_AUDIO, "VOLUME", "GAME SOUNDS", &g_opt_row[OPT_SOUND], k_rando_on, 2);
+    xbox_vr_page_advanced(XBOX_VR_PAGE_AUDIO, "VOLUME", "GAME MUSIC");
+    xbox_vr_page_advanced(XBOX_VR_PAGE_AUDIO, "VOLUME", "GAME SOUNDS");
+    xbox_vr_page_choice_live(XBOX_VR_PAGE_AUDIO, "SUBTITLES", "SUBTITLES", &g_opt_row[OPT_SUBTITLES],
                              k_rando_on, 2);
-    xbox_vr_page_choice_live(XBOX_VR_PAGE_GENERAL, "SOUND", "GAME MUSIC", &g_opt_row[OPT_MUSIC], k_rando_on, 2);
-    xbox_vr_page_choice_live(XBOX_VR_PAGE_GENERAL, "SOUND", "GAME SOUNDS", &g_opt_row[OPT_SOUND], k_rando_on, 2);
-    xbox_vr_page_advanced(XBOX_VR_PAGE_GENERAL, "SOUND", "GAME MUSIC");
-    xbox_vr_page_advanced(XBOX_VR_PAGE_GENERAL, "SOUND", "GAME SOUNDS");
-    xbox_vr_page_choice_live(XBOX_VR_PAGE_GENERAL, "MOVEMENT & COMFORT", "CROUCH BUTTON", &g_opt_row[OPT_CROUCH],
+    xbox_vr_page_choice_live(XBOX_VR_PAGE_COMFORT, "CROUCHING", "CROUCH BUTTON", &g_opt_row[OPT_CROUCH],
                              k_opt_crouch, 2);
     xbox_vr_page_choice_live(XBOX_VR_PAGE_HUD, "AHEAD", "HUD BORDER", &g_opt_row[OPT_BORDER], k_opt_border, 2);
     xbox_vr_page_choice_live(XBOX_VR_PAGE_GAMEPLAY, "YOU", "WEAPON CHANGE", &g_opt_row[OPT_WEAPON],
@@ -6723,65 +7162,65 @@ static void ts2_mapgen_menu(void)
 {
     if (!k_ts2_mapgen.tiles)
         return;                         /* not found in this release */
-    xbox_vr_title_page_at(1, "MapMaker", "Arenas made for MapMaker");
-    xbox_vr_page_button(1, "", "GENERATE", &g_mg_presses, g_mg_said);
-    xbox_vr_page_progress(1, "", "Progress", &g_mg_frac, g_mg_stage);
-    xbox_vr_page_text(1, "", "Last map", g_mg_last);
-    xbox_vr_page_text(1, "", "Made of", g_mg_made);
-    xbox_vr_page_text(1, "", "Find it in", g_mg_where);    /* as written: not "Find IT IN" */
-    xbox_vr_page_canvas(1, "THE LAST MAP", g_mg_shapes, &g_mg_nshapes, g_mg_caption);
-    xbox_vr_page_choice_at(1, "THE MAP", "MAP SEED TYPE", &g_mg_seed_type, k_mg_seed_types, 2);
-    xbox_vr_page_option_at(1, "THE MAP", "MAP SEED", &g_mg_seed, 1.0f, 999.0f, 1.0f);
-    xbox_vr_page_choice_at(1, "THE MAP", "THEME", &g_mg_theme, k_mg_themes, 6);
-    xbox_vr_page_choice_at(1, "THE MAP", "STYLE", &g_mg_style, k_mg_styles, 5);
-    xbox_vr_page_choice_at(1, "THE MAP", "FLOORS", &g_mg_floors, k_mg_floor_names, 4);
-    xbox_vr_page_choice_at(1, "THE MAP", "SIZE", &g_mg_size, k_mg_sizes, 4);
-    xbox_vr_page_choice_at(1, "THE MAP", "MADE FOR", &g_mg_made_for, k_mg_made_for, 8);
-    xbox_vr_page_choice_at(1, "THE MAP", "PLAYERS", &g_mg_players, k_mg_players, 4);
-    xbox_vr_page_choice_at(1, "THE MAP", "MIRRORED", &g_mg_mirror, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "THE MAP", "FAIR STARTS", &g_mg_fair, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "THE MAP", "STORY MISSION", &g_mg_story, k_mg_story, 5);
-    xbox_vr_page_choice_at(1, "LAYOUT", "LOOPS", &g_mg_loops, k_mg_loop_names, 4);
-    xbox_vr_page_choice_at(1, "LAYOUT", "DEAD ENDS", &g_mg_dead_ends, k_mg_dead_names, 3);
-    xbox_vr_page_choice_at(1, "LAYOUT", "TWISTING", &g_mg_twist, k_mg_lmh, 4);
-    xbox_vr_page_choice_at(1, "LAYOUT", "BRANCHING", &g_mg_branch, k_mg_lmh, 4);
-    xbox_vr_page_choice_at(1, "LAYOUT", "MAZE LOOPS", &g_mg_braid, k_mg_braids, 4);
-    xbox_vr_page_choice_at(1, "LAYOUT", "SPREAD", &g_mg_spread, k_mg_spreads, 3);
-    xbox_vr_page_choice_at(1, "LAYOUT", "CLIMBING", &g_mg_climbing, k_mg_climbs, 3);
-    xbox_vr_page_choice_at(1, "LAYOUT", "BIG HALL", &g_mg_big_hall, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "LIGHTS", "LIGHTING", &g_mg_lighting, k_mg_lightings, 8);
-    xbox_vr_page_choice_at(1, "LIGHTS", "FLOOR LIGHTING", &g_mg_floor_light, k_mg_floor_lights, 2);
-    xbox_vr_page_choice_at(1, "LIGHTS", "LIGHT ZONES", &g_mg_light_zones, k_mg_zone_counts, 3);
-    xbox_vr_page_choice_at(1, "LIGHTS", "LIGHT EFFECTS", &g_mg_light_fx, k_mg_light_fxs, 3);
-    xbox_vr_page_choice_at(1, "LIGHTS", "EFFECT KIND", &g_mg_fx_kind, k_mg_fx_kinds, 4);
-    xbox_vr_page_choice_at(1, "LIGHTS", "EFFECT SPEED", &g_mg_fx_speed, k_mg_fx_speeds, 4);
-    xbox_vr_page_option_at(1, "LIGHTS", "BRIGHTNESS %", &g_mg_bright, 50.0f, 150.0f, 10.0f);
-    xbox_vr_page_choice_at(1, "LIGHTS", "CORRIDOR LIGHT", &g_mg_corridor_light, k_mg_corridor_lights, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "MAP WEAPONS", &g_mg_guns, k_mg_guns, 16);
-    xbox_vr_page_choice_at(1, "ITEMS", "GUN PICKUPS", &g_mg_gun_items, k_mg_amounts, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "AMMO", &g_mg_ammo, k_mg_amounts, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "HEALTH PACKS", &g_mg_health, k_mg_amounts, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "ARMOUR", &g_mg_armour, k_mg_amounts, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "POWER-UPS", &g_mg_powerups, k_mg_amounts, 4);
-    xbox_vr_page_choice_at(1, "ITEMS", "ITEM PLACES", &g_mg_place, k_mg_places, 3);
-    xbox_vr_page_choice_at(1, "GAME MODES", "PLAYER STARTS", &g_mg_starts, k_mg_start_counts, 4);
-    xbox_vr_page_choice_at(1, "GAME MODES", "TEAM STARTS", &g_mg_team_starts, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "GAME MODES", "BAG BASES", &g_mg_bases, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "GAME MODES", "BAG TAG BAG", &g_mg_bag, k_mg_off_on, 2);
-    xbox_vr_page_option_at(1, "GAME MODES", "TELEPORT PAIRS", &g_mg_teleports, 0.0f, 5.0f, 1.0f);
-    xbox_vr_page_choice_at(1, "GAME MODES", "ZONES", &g_mg_zones, k_mg_off_on, 2);
-    xbox_vr_page_choice_at(1, "AFTER MAKING", "MUSIC", &g_mg_music, k_mg_musics, 2);
-    xbox_vr_page_choice_at(1, "AFTER MAKING", "NAME STYLE", &g_mg_name_kind, k_mg_name_kinds, 5);
-    xbox_vr_page_choice_at(1, "AFTER MAKING", "MAKE SEVERAL", &g_mg_several, k_mg_several, 3);
-    xbox_vr_page_choice_at(1, "AFTER MAKING", "KEEP ON QUEST", &g_mg_keep, k_mg_off_on, 2);
+    xbox_vr_title_page_at(2, "MapMaker", "Arenas made for MapMaker");
+    xbox_vr_page_button(2, "", "GENERATE", &g_mg_presses, g_mg_said);
+    xbox_vr_page_progress(2, "", "Progress", &g_mg_frac, g_mg_stage);
+    xbox_vr_page_text(2, "", "Last map", g_mg_last);
+    xbox_vr_page_text(2, "", "Made of", g_mg_made);
+    xbox_vr_page_text(2, "", "Find it in", g_mg_where);    /* as written: not "Find IT IN" */
+    xbox_vr_page_canvas(2, "THE LAST MAP", g_mg_shapes, &g_mg_nshapes, g_mg_caption);
+    xbox_vr_page_choice_at(2, "THE MAP", "MAP SEED TYPE", &g_mg_seed_type, k_mg_seed_types, 2);
+    xbox_vr_page_option_at(2, "THE MAP", "MAP SEED", &g_mg_seed, 1.0f, 999.0f, 1.0f);
+    xbox_vr_page_choice_at(2, "THE MAP", "THEME", &g_mg_theme, k_mg_themes, 6);
+    xbox_vr_page_choice_at(2, "THE MAP", "STYLE", &g_mg_style, k_mg_styles, 5);
+    xbox_vr_page_choice_at(2, "THE MAP", "FLOORS", &g_mg_floors, k_mg_floor_names, 4);
+    xbox_vr_page_choice_at(2, "THE MAP", "SIZE", &g_mg_size, k_mg_sizes, 4);
+    xbox_vr_page_choice_at(2, "THE MAP", "MADE FOR", &g_mg_made_for, k_mg_made_for, 8);
+    xbox_vr_page_choice_at(2, "THE MAP", "PLAYERS", &g_mg_players, k_mg_players, 4);
+    xbox_vr_page_choice_at(2, "THE MAP", "MIRRORED", &g_mg_mirror, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "THE MAP", "FAIR STARTS", &g_mg_fair, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "THE MAP", "STORY MISSION", &g_mg_story, k_mg_story, 5);
+    xbox_vr_page_choice_at(2, "LAYOUT", "LOOPS", &g_mg_loops, k_mg_loop_names, 4);
+    xbox_vr_page_choice_at(2, "LAYOUT", "DEAD ENDS", &g_mg_dead_ends, k_mg_dead_names, 3);
+    xbox_vr_page_choice_at(2, "LAYOUT", "TWISTING", &g_mg_twist, k_mg_lmh, 4);
+    xbox_vr_page_choice_at(2, "LAYOUT", "BRANCHING", &g_mg_branch, k_mg_lmh, 4);
+    xbox_vr_page_choice_at(2, "LAYOUT", "MAZE LOOPS", &g_mg_braid, k_mg_braids, 4);
+    xbox_vr_page_choice_at(2, "LAYOUT", "SPREAD", &g_mg_spread, k_mg_spreads, 3);
+    xbox_vr_page_choice_at(2, "LAYOUT", "CLIMBING", &g_mg_climbing, k_mg_climbs, 3);
+    xbox_vr_page_choice_at(2, "LAYOUT", "BIG HALL", &g_mg_big_hall, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "LIGHTS", "LIGHTING", &g_mg_lighting, k_mg_lightings, 8);
+    xbox_vr_page_choice_at(2, "LIGHTS", "FLOOR LIGHTING", &g_mg_floor_light, k_mg_floor_lights, 2);
+    xbox_vr_page_choice_at(2, "LIGHTS", "LIGHT ZONES", &g_mg_light_zones, k_mg_zone_counts, 3);
+    xbox_vr_page_choice_at(2, "LIGHTS", "LIGHT EFFECTS", &g_mg_light_fx, k_mg_light_fxs, 3);
+    xbox_vr_page_choice_at(2, "LIGHTS", "EFFECT KIND", &g_mg_fx_kind, k_mg_fx_kinds, 4);
+    xbox_vr_page_choice_at(2, "LIGHTS", "EFFECT SPEED", &g_mg_fx_speed, k_mg_fx_speeds, 4);
+    xbox_vr_page_option_at(2, "LIGHTS", "BRIGHTNESS %", &g_mg_bright, 50.0f, 150.0f, 10.0f);
+    xbox_vr_page_choice_at(2, "LIGHTS", "CORRIDOR LIGHT", &g_mg_corridor_light, k_mg_corridor_lights, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "MAP WEAPONS", &g_mg_guns, k_mg_guns, 16);
+    xbox_vr_page_choice_at(2, "ITEMS", "GUN PICKUPS", &g_mg_gun_items, k_mg_amounts, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "AMMO", &g_mg_ammo, k_mg_amounts, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "HEALTH PACKS", &g_mg_health, k_mg_amounts, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "ARMOUR", &g_mg_armour, k_mg_amounts, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "POWER-UPS", &g_mg_powerups, k_mg_amounts, 4);
+    xbox_vr_page_choice_at(2, "ITEMS", "ITEM PLACES", &g_mg_place, k_mg_places, 3);
+    xbox_vr_page_choice_at(2, "GAME MODES", "PLAYER STARTS", &g_mg_starts, k_mg_start_counts, 4);
+    xbox_vr_page_choice_at(2, "GAME MODES", "TEAM STARTS", &g_mg_team_starts, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "GAME MODES", "BAG BASES", &g_mg_bases, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "GAME MODES", "BAG TAG BAG", &g_mg_bag, k_mg_off_on, 2);
+    xbox_vr_page_option_at(2, "GAME MODES", "TELEPORT PAIRS", &g_mg_teleports, 0.0f, 5.0f, 1.0f);
+    xbox_vr_page_choice_at(2, "GAME MODES", "ZONES", &g_mg_zones, k_mg_off_on, 2);
+    xbox_vr_page_choice_at(2, "AFTER MAKING", "MUSIC", &g_mg_music, k_mg_musics, 2);
+    xbox_vr_page_choice_at(2, "AFTER MAKING", "NAME STYLE", &g_mg_name_kind, k_mg_name_kinds, 5);
+    xbox_vr_page_choice_at(2, "AFTER MAKING", "MAKE SEVERAL", &g_mg_several, k_mg_several, 3);
+    xbox_vr_page_choice_at(2, "AFTER MAKING", "KEEP ON QUEST", &g_mg_keep, k_mg_off_on, 2);
     /* What most players leave as it is, under ADVANCED SETTINGS (a
      * release's menu): the first of each card is shown. */
-    xbox_vr_page_advanced(1, "", "Made of");
-    xbox_vr_page_advanced(1, "THE MAP", "MAP SEED TYPE");
-    xbox_vr_page_advanced(1, "THE MAP", "MAP SEED");
-    xbox_vr_page_advanced(1, "LAYOUT", NULL);
-    xbox_vr_page_advanced(1, "GAME MODES", NULL);
-    xbox_vr_page_advanced(1, "AFTER MAKING", NULL);
+    xbox_vr_page_advanced(2, "", "Made of");
+    xbox_vr_page_advanced(2, "THE MAP", "MAP SEED TYPE");
+    xbox_vr_page_advanced(2, "THE MAP", "MAP SEED");
+    xbox_vr_page_advanced(2, "LAYOUT", NULL);
+    xbox_vr_page_advanced(2, "GAME MODES", NULL);
+    xbox_vr_page_advanced(2, "AFTER MAKING", NULL);
     {
         static const char *const lights[] = { "FLOOR LIGHTING", "LIGHT ZONES", "LIGHT EFFECTS", "EFFECT KIND",
                                               "EFFECT SPEED", "BRIGHTNESS %", "CORRIDOR LIGHT" };
@@ -6789,9 +7228,9 @@ static void ts2_mapgen_menu(void)
                                              "ITEM PLACES" };
         size_t k;
         for (k = 0; k < sizeof lights / sizeof lights[0]; k++)
-            xbox_vr_page_advanced(1, "LIGHTS", lights[k]);
+            xbox_vr_page_advanced(2, "LIGHTS", lights[k]);
         for (k = 0; k < sizeof items / sizeof items[0]; k++)
-            xbox_vr_page_advanced(1, "ITEMS", items[k]);
+            xbox_vr_page_advanced(2, "ITEMS", items[k]);
     }
     ts2_maplist_menu();
     ts2_mapgen_help();
@@ -11377,6 +11816,8 @@ static int ts2_vr_scenes_mode(void)
     return g_ts2_vr_scenes_env >= 0 ? g_ts2_vr_scenes_env : (int)(g_ts2_vr_scenes + 0.5f);
 }
 
+static int ts2_vr_player_room_ok(uint32_t player);   /* below, with the cutscenes */
+
 static void ts2_vr_scene_camera(void (*step)(void))
 {
     static uint32_t kept_cam;           /* given the first-person bit here, its sequence still running */
@@ -11385,7 +11826,8 @@ static void ts2_vr_scene_camera(void (*step)(void))
     int mode = ts2_vr_scenes_mode(), on = 0;
 
     if (k_ts2_scene.level && mode != 2 && (xbox_vr_enabled() || ts2_vr_scene_test()) &&
-        player && ts2_vr_ok(cam, 0x2F0) && TS2_MEM32(player + 8) == cam &&
+        player && ts2_vr_player_room_ok(player) &&
+        ts2_vr_ok(cam, 0x2F0) && TS2_MEM32(player + 8) == cam &&
         TS2_MEM32(player + TS2P_STATE) == 9 && TS2_MEM32(cam + 0x218) == 0x11) {
         uint32_t seq = TS2_MEM32(cam + 0x26C);
         on = mode == 1 || ts2_vr_in(k_ts2_scene.phones, seq);
@@ -11460,17 +11902,42 @@ static int ts2_vr_cutscenes_mode(void)
     return g_ts2_vr_cutscenes_env >= 0 ? g_ts2_vr_cutscenes_env : (int)(g_ts2_vr_cutscenes + 0.5f);
 }
 
+/* The player's room (+0x87C) is one the camera can be given. The camera's
+ * room is an index into the level's room table (0xB0 bytes each, at
+ * [0x3534D4]), and the camera code traces from it unchecked
+ * (sub_00032EA0 -> sub_0001FDC0 -> sub_0001F8D0, which reads the table
+ * before its own test of the index against 200). Notre Dame's opening
+ * cutscene runs once the player's character is made but before its room
+ * is set: +0x87C held 0x319A9391 there, and the camera's trace read far
+ * past the table and faulted, every time, as the level loaded. */
+static int ts2_vr_player_room_ok(uint32_t player)
+{
+    uint32_t room = TS2_MEM32(player + 0x87C);
+    return room <= 200u;
+}
+
 /* A cutscene playing now, to be shown first person: in a level with a
- * player (its character set), in VR (or RECOMP_TS2_VR_SCENE_TEST, on PC). */
+ * player (its character set, its room set), in VR (or
+ * RECOMP_TS2_VR_SCENE_TEST, on PC). One whose player has no room yet stays
+ * on the screen, as a level's opening does. */
 static int ts2_vr_cutscene_fp(void)
 {
     uint32_t player;
+    static int said;
 
     if (!k_ts2_vr.camera_mode || TS2_MEM32(k_ts2_vr.camera_mode) != 9 ||
         !(xbox_vr_enabled() || ts2_vr_scene_test()) || ts2_vr_cutscenes_mode() != 1)
         return 0;
     player = ts2_vr_player();
-    return player && ts2_vr_ok(TS2_MEM32(player + TS2P_CHR), 0x200);
+    if (!player || !ts2_vr_ok(TS2_MEM32(player + TS2P_CHR), 0x200))
+        return 0;
+    if (!ts2_vr_player_room_ok(player)) {
+        if (!said++)
+            fprintf(stderr, "[TS2-VR] a cutscene left on the screen: the player's room is not "
+                    "set yet (%08X)\n", TS2_MEM32(player + 0x87C));
+        return 0;
+    }
+    return 1;
 }
 
 static void ts2_vr_cutscene_camera(void (*keyframe)(void))
@@ -12279,7 +12746,7 @@ static int ts2_muzzle_any_hand(void)
  * brick) and its velocity (+0x40..+0x48, the speed along the direction);
  * +0x1C is where it is.
  *
- * With THROWING on By hand (the GAMEPLAY page; RECOMP_TS2_VR_THROWING=0/1
+ * With THROWING on By hand (the WEAPONS page; RECOMP_TS2_VR_THROWING=0/1
  * over it), while such a weapon is in hand alone the trigger does not fire
  * it: held, the throw is held; let go, it is thrown -- the fire given for
  * that frame -- and the object made by it moves off at the hand's own
@@ -12322,12 +12789,13 @@ static int ts2_vr_throwing_by_hand(void)
         if (v && (*v == '0' || *v == '1'))
             g_ts2_vr_throwing_env = *v - '0';
         if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW"))
-            xbox_vr_play_choice("WEAPONS", "THROWING", &g_ts2_vr_throwing, k_ts2_throw_names, 2);
+            xbox_vr_page_choice_at(XBOX_VR_PAGE_WEAPONS, "THROWING AND RELOADING", "THROWING", &g_ts2_vr_throwing,
+                                   k_ts2_throw_names, 2);
     }
     return (g_ts2_vr_throwing_env >= 0 ? g_ts2_vr_throwing_env : (int)(g_ts2_vr_throwing + 0.5f)) == 0;
 }
 
-/* TWO-GUN RELOAD (the GAMEPLAY page, WEAPONS). Per gun (the default): with
+/* TWO-GUN RELOAD (the WEAPONS page, THROWING AND RELOADING). Per gun (the default): with
  * two guns B (and the flick) reloads the right gun and the left Y the left
  * one (ts2_vr_pad_query). Both on B: B reloads both, as the game does with
  * a pad, and Y does nothing. One gun is the same either way.
@@ -12345,7 +12813,8 @@ static int ts2_vr_reload_per_gun(void)
         if (v && (*v == '0' || *v == '1'))
             g_ts2_vr_reload_env = *v - '0';
         if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {
-            xbox_vr_play_choice("WEAPONS", "TWO-GUN RELOAD", &g_ts2_vr_reload_both, k_ts2_reload_names, 2);
+            xbox_vr_page_choice_at(XBOX_VR_PAGE_WEAPONS, "THROWING AND RELOADING", "TWO-GUN RELOAD",
+                                   &g_ts2_vr_reload_both, k_ts2_reload_names, 2);
             xbox_vr_row_help("TWO-GUN RELOAD",
                              "With a gun in each hand. Per gun: B reloads the right gun and Y the "
                              "left. Both on B: B reloads both, as the game does, and Y does nothing.");
@@ -13063,7 +13532,10 @@ static void ts2_vr_hand_update(void (*hand_update)(void))
 
     if (idx == 1 && player && hand == player + TS2P_HAND1 && !xbox_vr_active() && ts2_vr_melee_test())
         ts2_vr_gun_melee(player);       /* research, without a headset */
-    if (!player || !ts2_vr_live(player) || (idx != 0 && idx != 1) ||
+    /* Not while the pause menu is up over a running game (a network
+     * game's, g_ts2_pause_menu): no swing hits and no throw while the
+     * hands are on its controls. */
+    if (!player || !ts2_vr_live(player) || g_ts2_pause_menu > 0 || (idx != 0 && idx != 1) ||
         hand != player + (idx ? TS2P_HAND1 : TS2P_HAND0)) {
         hand_update();
         return;
@@ -13147,7 +13619,7 @@ static void ts2_vr_hand_update(void (*hand_update)(void))
  * clears it there. Crouched, the eye's
  * target height drops from +0xC8 to +0xCC (less the model's +0xD4), and the
  * eye (+0xD8) moves there at the game's own rate; the walk is slower.
- * Here the head, low by the GENERAL page's CROUCH DEPTH (xbox_vr_head_crouched),
+ * Here the head, low by the COMFORT page's CROUCH DEPTH (xbox_vr_head_crouched),
  * answers those two queries as the button would: held while low, or one
  * press when low or high comes to differ from the game's crouch (and again
  * when the head is still low after the game stopped asking -- a ladder, a
@@ -13304,12 +13776,60 @@ static int ts2_vr_gun_has_alt(uint32_t player, int *weapon)
            TS2_MEM32(m0 + 0x14) != TS2_MEM32(m1 + 0x14);
 }
 
+/* The death camera's skip. Dead (movement state 4), the player's update
+ * runs sub_00145E10 (USA), which asks the pad (held, returning to
+ * k_ts2_dead_skip) for action 2's button (player+0x20: the pad's A) and,
+ * where the mode respawns ([0x004AD818] bit 0x10000: Arcade), respawns at
+ * once when it is down; otherwise when the timer at player+0xD2C runs out
+ * (3 or 10 seconds). In the headset the pad's A is the left controller's
+ * X, which nobody looks for when the game shows its body in the third
+ * person: there the right A (the next weapon in play), X and either
+ * trigger, pressed after the death began, each give action 2's button.
+ * A trigger still held from the fight does not: only a new press. Each
+ * death camera says in the log what the pad gave and whether a press
+ * skipped it. */
+extern const uint32_t k_ts2_dead_skip;
+
+static void ts2_vr_dead_skip(uint32_t pad)
+{
+    static double last_t;
+    static int was, said;
+    uint32_t player = ts2_vr_player();
+    double now = ts2_vr_seconds();
+    int down;
+
+    if (!player || pad != TS2_MEM32(player) || !xbox_vr_active())
+        return;
+    down = xbox_vr_control_down("vr_bind_a_tap") || xbox_vr_control_down("vr_bind_x") ||
+           xbox_vr_hand_trigger(0) > 0.6f || xbox_vr_hand_trigger(1) > 0.6f;
+    if (now - last_t > 0.5) {
+        /* A new death camera: what is held already is not a press. */
+        was = down;
+        if (said++ < 20)
+            fprintf(stderr, "[TS2-VR] %.3f the death camera: the pad gives %08X, action 2 is %08X; "
+                    "a press of A, X or a trigger skips it\n", now, g_eax, TS2_MEM32(player + 0x20));
+    }
+    last_t = now;
+    if (down && !was) {
+        g_eax |= TS2_MEM32(player + 0x20);
+        if (said < 40) {
+            said++;
+            fprintf(stderr, "[TS2-VR] %.3f the death camera skipped by a press\n", now);
+        }
+    }
+    was = down;
+}
+
 static void ts2_vr_pad_query(void (*query)(void), int pressed)
 {
     uint32_t pad = TS2_MEM32(g_esp + 4);
     uint32_t caller = TS2_MEM32(g_esp), mask = TS2_MEM32(g_esp + 8);
 
     query();
+    if (k_ts2_dead_skip && caller == k_ts2_dead_skip && !pressed && xbox_vr_enabled()) {
+        ts2_vr_dead_skip(pad);
+        return;
+    }
     if (k_ts2_vr_crouch[0] && (caller == k_ts2_vr_crouch[0] || caller == k_ts2_vr_crouch[1])) {
         /* The crouch's own two queries ask nothing else. */
         if (!g_ts2_vr_scene)
@@ -16080,6 +16600,136 @@ static void ts2_vr_glow_drawn(uint32_t site)
         xbox_vr_set_glow_mid(0, 0.0f, 0.0f);
 }
 
+/* ---- The Homing Launcher's lock-on markers ----
+ *
+ * While the Homing Launcher (weapon 14) is held, the HUD's crosshair
+ * routine (USA sub_000C83B0, at 0x000C8844) calls sub_000C3E60, which draws
+ * a marker on each target being locked: spinning shapes the game places on
+ * its flat picture where the target projects. The lock-on keeps six slots
+ * in the player record from +0x9C4, 0x90 apart: the target (a character
+ * record, from the candidates sub_00143FB0 gathers: arms+0x13D0, health at
+ * +0x19C), the lock's progress at +0x9CC. sub_000C3E60 only reads them and
+ * draws. In VR those draws, placed by no site, went onto the HUD's plane.
+ *
+ * Now, in VR, the routine is run once for each target with the other slots
+ * emptied, and its pieces are drawn as a light's glow is (TS2_UI_GLOW, the
+ * toolkit's VR_EYES_GLOW): put back along their ray at the target's depth
+ * in each eye, so the marker sits on the target, faces the player and
+ * moves with it. The depth is the target's along the view, from the
+ * camera's view x projection (+0x20C, row vectors), brought a little in
+ * front of it so the target's own body, tested against each eye's depth,
+ * does not cut the marker. The pieces are shrunk as another glow is
+ * (1 / the widened camera's scale): the game sizes them in the console's
+ * pixels. */
+#define TS2_LOCK_SLOTS 6
+#define TS2_LOCK_AT    0x9C4u
+#define TS2_LOCK_STEP  0x90u
+
+static float g_ts2_lock_mid[2], g_ts2_lock_depth;
+
+/* LOCK-ON OPACITY (the VR menu's HUD page, 0 to 100 percent): how solid the
+ * markers are. Their pieces are drawn by two calls, and each colour (the
+ * call's argument, a D3DCOLOR, ARGB) is scaled in place before the draw
+ * (the caller pops the arguments): the spinning shapes (sub_001C0F18, its
+ * third argument, an alpha that rises as the lock fills over a fixed
+ * colour) by their alpha alone; the square at the target (sub_001B75A0,
+ * its ninth, a fixed alpha of 0x14 over a colour whose last byte the lock
+ * changes: drawn added to what is behind it) all four bytes, so that it
+ * dims too. */
+static void ts2_vr_lock_mark_tint(uint32_t arg, int all)
+{
+    uint32_t c, k, i, out = 0;
+
+    if (!g_ts2_lock_mark || g_ts2_lock_opacity >= 99.5f)
+        return;
+    k = g_ts2_lock_opacity > 0.0f ? (uint32_t)(g_ts2_lock_opacity * 2.56f + 0.5f) : 0u;   /* of 256 */
+    c = TS2_MEM32(g_esp + arg);
+    for (i = 0; i < 32; i += 8) {
+        uint32_t b = (c >> i) & 0xFFu;
+        if (all || i == 24)
+            b = b * k >> 8;
+        out |= b << i;
+    }
+    TS2_MEM32(g_esp + arg) = out;
+}
+
+static void ts2_vr_lock_mark_drawn(void)
+{
+    xbox_vr_set_glow_mid(1, g_ts2_lock_mid[0], g_ts2_lock_mid[1]);
+    xbox_vr_set_glow_depth(g_ts2_lock_depth);
+    xbox_vr_set_sprite_scale(g_ts2_vr_glow_mul > 1.0f ? 1.0f / g_ts2_vr_glow_mul : 1.0f);
+}
+
+/* Where the target projects on the game's screen (pixels) and how deep it
+ * is along the view (units): 0 if it is behind the camera or not known. */
+static int ts2_vr_lock_target(uint32_t chr, float *x, float *y, float *depth)
+{
+    uint32_t cam = k_ts2_vr.camera ? TS2_MEM32(k_ts2_vr.camera) : 0;
+    uint32_t m, vp;
+    float w[3], c[4] = { 0, 0, 0, 0 };
+    int q, r;
+
+    if (!ts2_vr_ok(chr, 0x64) || !ts2_vr_ok(cam, 0x300))
+        return 0;
+    m = TS2_MEM32(cam + 0x20C);
+    vp = TS2_MEM32(0x00483F28u);
+    if (!ts2_vr_ok(m, 64) || !ts2_vr_ok(vp, 0x28))
+        return 0;
+    w[0] = TS2_MEMF(chr + 0x58);
+    w[1] = TS2_MEMF(chr + 0x5C) + 1.2f;     /* the body's upper half, not the feet */
+    w[2] = TS2_MEMF(chr + 0x60);
+    for (q = 0; q < 4; q++) {
+        for (r = 0; r < 3; r++)
+            c[q] += w[r] * TS2_MEMF(m + 4u * (uint32_t)(r * 4 + q));
+        c[q] += TS2_MEMF(m + 4u * (uint32_t)(12 + q));
+    }
+    if (!(c[3] > 0.1f && c[3] < 1.0e5f))
+        return 0;
+    *x = (float)(int32_t)TS2_MEM32(vp + 8) + c[0] / c[3] * (float)(int32_t)TS2_MEM32(vp + 0x10);
+    *y = (float)(int32_t)TS2_MEM32(vp + 0x1C) - c[1] / c[3] * (float)(int32_t)TS2_MEM32(vp + 0x24);
+    *depth = c[3] - (c[3] > 2.0f ? 0.6f : 0.3f * c[3]);
+    return 1;
+}
+
+static void ts2_vr_lock_marks(void (*marks)(void))
+{
+    uint32_t player = TS2_MEM32(0x00497100u), held[TS2_LOCK_SLOTS];
+    int i, j, drawn = 0;
+    static int said;
+
+    if (!xbox_vr_enabled() || !ts2_vr_ok(player, TS2_LOCK_AT + TS2_LOCK_STEP * TS2_LOCK_SLOTS)) {
+        marks();
+        return;
+    }
+    for (i = 0; i < TS2_LOCK_SLOTS; i++)
+        held[i] = TS2_MEM32(player + TS2_LOCK_AT + TS2_LOCK_STEP * (uint32_t)i);
+    for (i = 0; i < TS2_LOCK_SLOTS; i++) {
+        if (!held[i] || !ts2_vr_lock_target(held[i], &g_ts2_lock_mid[0], &g_ts2_lock_mid[1],
+                                            &g_ts2_lock_depth))
+            continue;
+        for (j = 0; j < TS2_LOCK_SLOTS; j++)
+            TS2_MEM32(player + TS2_LOCK_AT + TS2_LOCK_STEP * (uint32_t)j) = j == i ? held[j] : 0u;
+        g_ts2_lock_mark = 1;
+        g_esp -= 4;                         /* a return address for this run's ret */
+        TS2_MEM32(g_esp) = 0;
+        marks();
+        g_ts2_lock_mark = 0;
+        drawn++;
+    }
+    for (i = 0; i < TS2_LOCK_SLOTS; i++)
+        TS2_MEM32(player + TS2_LOCK_AT + TS2_LOCK_STEP * (uint32_t)i) = held[i];
+    /* The glow's middle is left set: the last piece is drawn when the next
+     * site's piece is reserved, still as this marker's. A lamp's glow sets
+     * its own (ts2_vr_glow_drawn). */
+    if (drawn) {
+        if (said++ < 4)
+            fprintf(stderr, "[TS2-VR] the Homing Launcher's lock-on markers: %d drawn at their "
+                    "targets in the world (the first at %.0f %.0f, %.1f deep)\n", drawn,
+                    (double)g_ts2_lock_mid[0], (double)g_ts2_lock_mid[1], (double)g_ts2_lock_depth);
+    }
+    g_esp += 4;                             /* ret: this call's own return */
+}
+
 /* ---- Heat haze, VR's own ----
  *
  * The game's haze: every flame the flame drawer draws (USA sub_000B80E0:
@@ -17116,6 +17766,46 @@ static void ts2_vr_sbp90_screen(void (*screen)(void))
         return;
     }
     screen();
+}
+
+/* Props' screens that show an animation (the computer screens of Space
+ * Station and NeoTokyo, the Temporal Uplink's targeting picture): the draw
+ * callbacks each release's overrides.inc names. Like the SBP90's, each
+ * paints a small picture with 2D draws into the screen's top-left corner and
+ * copies that corner into the prop's texture (CopyRects, sub_001B7CA0); on a
+ * television the corner is under the overscan. In VR those 2D draws, placed
+ * by no call site, went onto the HUD's plane at its top left, so the
+ * animation floated in front of the player and the copy took an empty
+ * corner. Now each callback is the screen's inset (xbox_D3D8SetScreenInset,
+ * as camera_draw's remote views are): its draws are kept where the game
+ * draws them, the same in both eyes, so the copy reads the picture, and
+ * each piece keeps its own pixels (g_ts2_ui_corner), not widescreen's
+ * placement, which would move it out of the corner. What stays in the eyes'
+ * corner is a few dozen of the game's pixels at the outside of the view.
+ * Single pass only, as camera_draw's: the two-pass replay does not record
+ * the inset. The inset is set off VR too: there it changes nothing drawn,
+ * and it tells the toolkit to keep the screen copies made inside it at the
+ * frame's resolution (the handheld's map copies the whole screen and
+ * shrinks the map from that copy), so the map is sharp on a PC drawing
+ * larger than the console too. */
+static void ts2_vr_screen_to_texture(void (*draw)(void), uint32_t va)
+{
+    static uint32_t said[8];
+    int inset = xbox_vr_enabled(), i, corner = g_ts2_ui_corner;
+
+    for (i = 0; i < 8 && said[i] && said[i] != va; i++)
+        ;
+    if (i < 8 && !said[i]) {
+        said[i] = va;
+        fprintf(stderr, "[TS2-VR] a prop's screen (sub_%08X) paints its picture into the "
+                "screen's corner and copies it out%s\n", va,
+                inset ? ": kept as drawn in VR, off the HUD" : "");
+    }
+    xbox_D3D8SetScreenInset(1);
+    g_ts2_ui_corner = 1;
+    draw();
+    g_ts2_ui_corner = corner;
+    xbox_D3D8SetScreenInset(0);
 }
 
 /* Being hit: both hands buzz, harder for a bigger hit. Health is the
