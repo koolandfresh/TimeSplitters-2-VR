@@ -3,7 +3,7 @@
 This is a full VR version of TimeSplitters 2 for the Meta Quest!
 
 I first bought TS2 on release, nearly 25 years ago, and I've always wanted a VR version.
-None existed, so here we are with mine, which took quite a while.
+None existed, so here we are with mine, which has taken quite a while but was very much worth it.
 I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
 
 [Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
@@ -28,6 +28,7 @@ recompilation of the Xbox game.
 - Haptics
 - Cheats (can be applied at any time)
 - A new lighting system for VR
+- Colour settings - want to play in black and white or neon yellow? go ahead.
 - and much more
 
 **REQUIRES A COPY OF THE TIMESPLITTERS 2 XBOX ISO (USA only at the moment).** This repository and its builds contain no game
