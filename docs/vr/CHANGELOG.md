@@ -3,7 +3,7 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
-## Unreleased
+## 1.1.0
 
 **Looks**
 - "VR" under the 2 of the front end's logo, laid over the game's own logo
