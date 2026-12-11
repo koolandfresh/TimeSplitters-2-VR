@@ -6,7 +6,7 @@ I first bought TS2 on release, near 25 years ago and I've always wanted a VR ver
 None existed, so here we are with mine that took quite a while. 
 I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
 
-[Download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
+[Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
 
 This is a fan project, built on
 [split2-recomp](https://github.com/phobos665/split2-recomp), a static
