@@ -1,9 +1,9 @@
 # TimeSplitters 2 VR
 
-This is a full VR version of Timesplitters 2 for the Meta Quest! 
+This is a full VR version of TimeSplitters 2 for the Meta Quest!
 
-I first bought TS2 on release, near 25 years ago and I've always wanted a VR version. 
-None existed, so here we are with mine that took quite a while. 
+I first bought TS2 on release, nearly 25 years ago, and I've always wanted a VR version.
+None existed, so here we are with mine, which took quite a while.
 I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
 
 [Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
@@ -14,11 +14,11 @@ recompilation of the Xbox game.
 
 ## Features
 
-- Stereo 3D in-game on Quest 3 and Quest 2
+- Stereo 3D in-game on Quest 3 and Quest 2 (tested mainly on Quest 3)
 - Motion control for guns, including dual wielding and gun melee
 - Head tracking and room-scale movement
 - Support for 120hz at full speed on a Quest 3, with many customisation options to get the performance and look you want
-- Online multiplayer via IP (system link)
+- Online multiplayer via IP (System Link), including Quest players against PC players
 - Dynamic resolution
 - 3D binaural audio
 - Manual punching
@@ -30,7 +30,6 @@ recompilation of the Xbox game.
 - A new lighting system for VR
 - and much more
 
-
 **REQUIRES A COPY OF THE TIMESPLITTERS 2 XBOX ISO (USA only at the moment).** This repository and its builds contain no game
 code or data. The app asks for your own copy of TimeSplitters 2 on the
 headset and builds the game there from it.
@@ -41,11 +40,39 @@ Claude was used for development - if it hadn't been utilised then this project w
 
 ## What you need
 
-- A Meta Quest (Testing primarily done on Quest 3)
+- A Meta Quest (testing was done primarily on Quest 3)
 - TimeSplitters 2, the **USA** Xbox release: a disc image (`.iso`) or a
   folder with the disc's files. The PAL release is not supported yet, and
   the app says so if it is given one.
-- A PC to install the app with (SideQuest, or `adb`). or sidequest on your Quest, if you download to that.
+- A way to install the APK: SideQuest on a PC, `adb`, or SideQuest on the
+  headset itself if you download the APK there.
+
+### Checking your copy
+
+The supported release is identified by the SHA-1 of the `default.xbe` file
+on the disc:
+
+```text
+3ec95fe3ae9e7794d83a5b489ad8583f352e0c18
+```
+
+Check `default.xbe`, not the `.iso` file. The ISO's own hash depends on how
+the disc was dumped (a Redump image and an XISO of the same disc have
+different hashes), but `default.xbe` is the same in every good copy of the
+USA release.
+
+To check it on a PC:
+
+1. If you have a disc image, extract it first, for example with
+   [extract-xiso](https://github.com/XboxDev/extract-xiso):
+   `extract-xiso -x TimeSplitters2.iso`. If you have a folder of the disc's
+   files, skip this step.
+2. Hash `default.xbe`:
+   - Windows: `certutil -hashfile default.xbe SHA1`
+   - macOS: `shasum default.xbe`
+   - Linux: `sha1sum default.xbe`
+3. Compare the result with the hash above. If it is different, your copy is
+   another release (such as PAL) or a modified or damaged dump.
 
 ## Install and play
 
@@ -59,6 +86,8 @@ Claude was used for development - if it hadn't been utilised then this project w
    minutes. After that it starts straight into the game.
 
 Click both sticks for the VR menu. Hold the Meta button to recentre.
+
+For online play, see [docs/multiplayer.md](docs/multiplayer.md).
 
 ## Controls
 
