@@ -1,8 +1,21 @@
 # Multiplayer: System Link for TimeSplitters 2
 
-Status (13 October 2026): System Link works on Windows, between copies of
-this build on one PC, on a LAN and over the internet. It does not work on
-macOS yet. Split-screen multiplayer works on both.
+Status (11 December 2026): System Link works on the Meta Quest (the VR
+port) and on Windows, including Quest against PC: four players in split
+screen on a PC against one player on a Quest has been played. On Windows it
+works between copies on one PC, on a LAN and over the internet. It does not
+work on macOS yet. Split-screen multiplayer works on both.
+
+## Playing on the Quest
+
+Open the VR menu (click both sticks) and go to the NETWORK page. One player
+hosts; the others pick join and enter the host's address. Then everyone
+uses the game's own Arcade > System Link menu, as on the console. To play
+over the internet, the host's router must let the game's traffic in: try
+Open router (an advanced row on the NETWORK page, which asks the router
+through UPnP) first, and if that does not work, forward UDP port 27610 to the host by hand.
+Quest and PC players can be in the same match. The rows are described in
+`docs/vr/README.md`.
 
 TimeSplitters 2 has System Link (LAN play between consoles) and no Xbox Live,
 so there is no online service to replace. The toolkit emulates the console's
@@ -12,9 +25,9 @@ crypto work is toolkit material, in
 `xboxrecomp/docs/technical/system-link.md`. This file keeps what is specific
 to TS2.
 
-## Playing
+## Playing on Windows
 
-The README's System Link section covers it for players: one copy hosts a
+On Windows, one copy hosts a
 session from the launcher's System Link tab (or `RECOMP_SYSLINK=host`), the
 others join it (`RECOMP_SYSLINK=join RECOMP_SYSLINK_HOST=<address>`), and then
 everyone uses the game's own Arcade > System Link menu.
@@ -110,26 +123,30 @@ running the menus are a few seconds slower than with one: at 6 s between
 presses one was lost to a screen still arriving. XNet does not start, and
 nothing is hosted, until the host's lobby opens.
 
+Quest against PC (USA release): a Windows PC hosting four players in split
+screen and a Quest with one player. Joined and played through matches. This is the release's main tested case for the VR port.
+
+## The Quest build
+
+The network card and the sessions are in the Android build, and the APK
+asks for the INTERNET permission. The VR menu's NETWORK page hosts or joins
+a session (the host's address is entered a number at a time;
+`docs/vr/README.md`), and a variable in `files/recomp_env.txt` can still set
+a run's session from outside.
+
+The USA release's counterpart of PAL's `0x0009D530` seed is `0x0009D4F0`,
+in `config/us/seeds.json`, found from the image alone: the front end keeps
+a table of its screens' functions in `.data` (round `0x002BCAF0`), and this
+was the one entry discovery had not found.
+
 ## Not done or not checked
 
 - macOS. The toolkit's network card is Windows-only: on POSIX the register
   page is plain memory and the game finds no games. This is toolkit work.
-- The USA release over a real network. Its counterpart of `0x0009D530` is
-  `0x0009D4F0`, seeded in `config/us/seeds.json` from the image alone:
-  the front end keeps a table of its screens' functions in `.data` (round
-  `0x002BCAF0`), and this was the one entry discovery had not found. With it two USA copies on one PC play (see "Measured"); two
-  PCs, and the internet, have only been played with PAL.
-- The Quest (the VR port, `docs/vr/README.md`). The card and the sessions
-  are in the Android build, and the APK asks for the INTERNET permission.
-  The VR menu has a NETWORK page for it (host or join, the host's address
-  a number at a time; `docs/vr/README.md`), and a variable in
-  `files/recomp_env.txt` still sets a run's session from outside. No match has been played on it.
 - Playing against xemu or a real console. It needs the player's own
   `XboxLANKey` in `keys.ini`. Two recompiled builds agree on an all-zero key,
   which is why they play each other without one. Untested.
 - XLink Kai.
-- More than one player per copy over a real network. Four on one copy and
-  a fifth on another play on one PC (see "Measured"); two machines have not
-  been tried with it.
+- PAL on the Quest. The VR port supports only the USA release for now.
 - The intermittent `0xFFFFFFFF` exit (see `CLAUDE.md`) would end a session
   for everyone if it hit the host.
