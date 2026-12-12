@@ -2,7 +2,7 @@
 
 This is a full VR version of TimeSplitters 2 for the Meta Quest!
 
-I first bought TS2 on release, nearly 25 years ago, and I've always wanted a VR version.
+I first bought TS2 on release, nearly 25 years ago. I realised a VR version would be pretty awesome.
 None existed, so here we are with mine, which has taken quite a while but was very much worth it.
 I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
 
