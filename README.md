@@ -37,7 +37,7 @@ headset and builds the game there from it.
 
 ## AI Disclaimer
 
-Claude was used for development - if it hadn't been utilised then this project would not exist.
+Claude was used for development - if it hadn't been utilised then this project would not exist. It still took a month of manually testing, continual checking code and I spent a good while manually working out issues with 2D effects drawing in the HUD plane. It was a learning experience.
 
 ## What you need
 
