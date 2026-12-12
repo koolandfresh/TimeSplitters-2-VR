@@ -96,11 +96,12 @@ For online play, see [docs/multiplayer.md](docs/multiplayer.md).
 | --- | --- |
 | Right trigger | Fire (with two guns, each trigger fires its own gun) |
 | Left stick / right stick | Move / turn (smooth or snap) |
-| A | Next weapon; held, the weapon wheel round your hand |
+| A | Next weapon, or hold for the weapon selection wheel round your hand |
 | B | Reload (or flick the gun down) |
 | X | Use |
 | Right grip | Second fire |
 | Left stick click | Crouch (or crouch for real) |
+| Right stick click | Hold down to steady aim for the sniper scope -
 | Menu | Pause |
 | Both sticks clicked | The VR menu |
 
