@@ -3,6 +3,12 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.5
+
+- Neo Tokyo's switch that eliminates the Timesplitter works: it made its
+  sound and stayed on, so the level could not be finished (a game function
+  it calls had not been translated).
+
 ## 1.1.4
 
 - Gun size is 0.75 by default (it was 1). A size already saved from the

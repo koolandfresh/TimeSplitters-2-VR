@@ -53,5 +53,10 @@
   "start": "0x000734F0",
   "observed": true,
   "note": "Indirect-call target observed at runtime, called from 0x0005D925 (the characters' AI, reached from the level update 0x00069700) with a character (its arms at +0x124, then +0x1428): unlifted, the call was skipped, so some enemies ran in circles and never took notice of the player (Chicago, by the bar; the attackers in Return to Planet X). Starts right after the ret of 0x000734B0 and decodes as a function body."
+ },
+ {
+  "start": "0x00177CD0",
+  "observed": true,
+  "note": "Indirect-call target observed at runtime, called from 0x00030F8B (call [esi+0x14], an object's callback, reached from 0x00100465 and the player's update 0x00142C5B) when the player used NeoTokyo's switch: unlifted, the call was skipped, so the switch made its sound and stayed on, and the level could not go on. Starts right after the ret of 0x00177CB0 and decodes as a function body."
  }
 ]
