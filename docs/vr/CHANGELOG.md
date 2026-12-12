@@ -3,6 +3,21 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.9
+
+- Held guns are more solid: the grip covers now match the game's own
+  drawing, gaps on several guns are closed, fifteen barrels have a dark
+  bore, and the Temporal Uplink's case is closed at the back.
+- The build screen says the translation step takes a few minutes.
+
+- Updates build the game again much faster. The headset keeps the last
+  build's translation and compiled files, and only redoes what changed: an
+  update that changes no game code starts straight away, a change to the
+  game's hand-written code takes about ten seconds instead of about five
+  minutes, and one that adds or removes a hook skips the first stages of
+  the translation. The first build after installing this one is a full
+  build.
+
 ## 1.1.8
 
 - The update notice on the VR menu's foot is a link button: selected, it

@@ -248,7 +248,7 @@ public class BuildActivity extends Activity {
         switch (step) {
         case "game":    base = 0.00; span = 0.15; label = "Unpacking the disc image"; break;
         case "check":   base = 0.15; span = 0.01; label = "Checking the game"; break;
-        case "lift":    base = 0.16; span = 0.34; label = "Translating the game to C (about half a minute)"; break;
+        case "lift":    base = 0.16; span = 0.34; label = "Translating the game to C (takes a few minutes)"; break;
         case "compile": base = 0.50; span = 0.46; label = "Compiling the game"; break;
         case "link":    base = 0.96; span = 0.04; label = "Linking"; break;
         default:        base = 0; span = 0; label = step;

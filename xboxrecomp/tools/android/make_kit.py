@@ -232,6 +232,7 @@ def main():
         "xbe": recipe.get("xbe", "default.xbe"),
         "lift": lift,
         "placeholders": recipe.get("placeholders", []),
+        "lift_resume": recipe.get("lift_resume"),
         "target": "aarch64-linux-android",
         "title_sources": title,
         "gen_dir": "src/recomp/gen",

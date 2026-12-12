@@ -1286,6 +1286,27 @@ uint32_t hle_d3d8_shadow_base_stream(void)
     return g_programs[g_shadow_vs_slot].base_stream;
 }
 
+/* Where vertex register `reg` starts in the stream 0 vertex of the program
+ * selected now, when it holds at least `bytes` of plain floats there; -1
+ * when there is no host program with a declaration, when any register is
+ * packed or read from another stream (the vertex a draw hands over is then
+ * not the title's own), or when the register is not in the vertex. For a
+ * caller that builds vertices of its own beside the title's (gun_faces_after
+ * in hle_d3d8_vertex.c): float registers only, which it must know. */
+int hle_d3d8_shadow_reg_offset(int reg, uint32_t bytes)
+{
+    const struct shadow_program *p;
+
+    if (reg < 0 || reg >= 16 || !g_shadow_vs_is_program ||
+        g_shadow_vs_kind != SHADER_HOST_PROGRAM || g_shadow_vs_slot < 0)
+        return -1;
+    p = &g_programs[g_shadow_vs_slot];
+    if (!p->has_declaration || p->packed_count || p->other_streams || p->base_stream ||
+        p->reg_end[reg] < bytes)
+        return -1;
+    return (int)(p->reg_end[reg] - bytes);
+}
+
 /* The handle is the address of the title's shader object, so a shader
  * created after another was deleted can reuse its handle. Creation replaces
  * an entry, so each handle has at most one. */

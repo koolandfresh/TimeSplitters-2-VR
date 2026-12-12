@@ -679,15 +679,55 @@ void xbox_vr_set_gun_sprites_at_muzzle(int on);
 void xbox_vr_set_world_sprites(int on);
 /* Faces a title adds to one of its held guns, where its own camera never
  * looked and the model was left open (TimeSplitters 2: the undersides of
- * nine guns' grips). While draws are tagged as a gun, an
- * indexed triangle-list draw of `key_count` indices whose bytes hash to
- * `key_fnv` (FNV-1a, 32 bits) is followed by a draw of `faces`: `count`
- * indices, a triangle list into the same vertex buffer at the same base
- * vertex, in the same state (texture, shader, culling). `faces` stays the
- * title's and must outlive the run. Up to 64, set before the title draws;
- * nothing else is changed. */
-void xbox_vr_add_gun_faces(uint32_t key_fnv, uint32_t key_count, const uint16_t *faces,
-                           uint32_t count);
+ * nine guns' grips). The key is one of the model's index lists, as its
+ * file stores it: `key_count` indices whose first three are head0-head2,
+ * and whose bytes, each index taken minus head0 (16 bits, wrapped), hash
+ * to `key_fnv` (FNV-1a, 32 bits). Wherever a gun-tagged indexed
+ * triangle-list draw holds that list, at any triangle and with any
+ * constant added to every index (a title may batch several lists into one
+ * draw, each moved to its place in the vertex buffer), a draw of `faces`
+ * follows: `count` indices in the file's numbering, moved by the same
+ * constant, a triangle list into the same vertex buffer at the same base
+ * vertex, in the same state (texture, shader, culling). With
+ * XBOX_VR_GUN_FACES_WHOLE_DRAW in `flags` the list must be the whole draw
+ * (for a list so plain that it also sits inside other models' longer
+ * lists). With XBOX_VR_GUN_FACES_DARK the faces are drawn black, whatever
+ * the draw's texture and lighting: the inside of a barrel, which the
+ * title's model never had and which must read as a hole, not as more of
+ * the gun's metal. `faces` stays the title's and must outlive the run. Up to 128,
+ * set before the title draws; nothing else is changed. Each distinct
+ * gun-tagged draw is logged once ("[VR] gun draw"), up to 256, unless
+ * RECOMP_VR_GUN_DRAW_LOG=0. */
+#define XBOX_VR_GUN_FACES_WHOLE_DRAW 1u
+#define XBOX_VR_GUN_FACES_DARK       2u
+void xbox_vr_add_gun_faces(uint32_t key_fnv, uint32_t key_count, uint16_t head0, uint16_t head1,
+                           uint16_t head2, uint32_t flags, const uint16_t *faces, uint32_t count);
+
+/* The same, with vertices of its own: for a piece that cannot be made from
+ * the model's vertices where they are (a barrel's inside set a little in
+ * from its wall, so it never lies in the wall's own plane; a cover with
+ * texture coordinates of its own). A face index with XBOX_VR_GUN_NEW_VERTEX
+ * set names verts[index - XBOX_VR_GUN_NEW_VERTEX]; any other is the model's
+ * vertex, as in xbox_vr_add_gun_faces. A new vertex is the model's vertex
+ * `from` (in the file's numbering) with its position and its first two
+ * texture coordinates replaced; everything else the title's program reads
+ * stays that vertex's. `pos_reg` and `uv_reg` are the vertex registers the
+ * title's program reads the position (three floats) and the texture
+ * coordinates (two floats or more) from: the toolkit finds them in the
+ * vertex through the draw's own declaration, and draws nothing (and says
+ * so once, "[VR] gun mesh: not drawn") where it cannot, or where the draw
+ * came from pushed arrays. `verts` and `faces` stay the title's. Entries
+ * share xbox_vr_add_gun_faces's table. */
+#define XBOX_VR_GUN_NEW_VERTEX 0x8000u
+typedef struct {
+    uint16_t from;       /* the model's vertex it is copied from */
+    float pos[3];
+    float uv[2];
+} XboxVrGunVertex;
+void xbox_vr_add_gun_mesh(uint32_t key_fnv, uint32_t key_count, uint16_t head0, uint16_t head1,
+                          uint16_t head2, uint32_t flags, int pos_reg, int uv_reg,
+                          const XboxVrGunVertex *verts, uint32_t vert_count,
+                          const uint16_t *faces, uint32_t count);
 
 /* The gun in `hand` fired: haptics and recoil. strength 0..1. (Recoil
  * only once the title feels its own hands, xbox_vr_set_title_haptics.) */

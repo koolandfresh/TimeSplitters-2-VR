@@ -16,6 +16,27 @@ device what xboxrecomp-build (tools/builder) does on a desktop:
   5. the link: libgame.so against the APK's libmain.so, and a stamp saying
      what it was built from
 
+An update need not build it all again. The lift's output is kept
+(<work>/liftcache) under a digest of everything the lift reads -- the XBE,
+the recipe, the toolkit, the lift command -- and taken back when that is the
+same. Each compiled file is kept (<work>/objcache) under a digest of its
+source, its flags, the compiler and every header it could include, and taken
+back when those are the same: an update that changes one of the title's
+sources compiles that one and links. Anything changed is built again.
+
+A recipe may say how its lift resumes (release.json's "lift_resume"):
+  "args"    what makes the lift run its last stage only (["--from", "lift"])
+  "keep"    the project's folders that hold the earlier stages' output
+  "manual"  the hand-written files only that last stage reads, and only
+            through tools/recomp/manual_scan.py (which functions they define,
+            wrap and name)
+Then the lift has two keys. The early one is the one above without the
+manual files; the late one adds what manual_scan finds in each of them.
+The same late key: the lift is kept as it was, and nothing runs (a hook's
+body or a comment changed). Only the same early key: the earlier stages'
+output is put back and the last stage runs (an override was added or taken
+away). Neither: the whole lift.
+
 Progress goes to stdout, one JSON object a line, for the app to draw:
   {"step": "lift", "done": 2, "total": 5, "what": "..."}
   {"result": "ok", "game_dir": "...", "image": "PAL"}
@@ -145,7 +166,7 @@ def game_folder(source, game_out, toolkit, xbe_name):
 
 # ---- 3. the lift ------------------------------------------------------------
 
-def lift(kit, spec, work, game, image, env):
+def lift(kit, spec, work, game, image, env, xbe_digest):
     project = os.path.join(work, "project")
     xdir = os.path.join(work, "xbe")
     # A fresh copy of the title's project each time: the lift writes into it.
@@ -158,18 +179,31 @@ def lift(kit, spec, work, game, image, env):
     shutil.copyfile(os.path.join(game, spec["xbe"]), xbe)
 
     name = image.get("name", "")
+    early, key = lift_keys(kit, spec, xbe_digest, image)
+    if lift_cached(kit, spec, work, project, key):
+        log(f"lifting {name}: the same as the last build's lift, kept")
+        progress("lift", 1, 1, name)
+        return project
+    resume = spec.get("lift_resume") or {}
+    resumed = bool(resume.get("args")) and stages_cached(spec, work, project, early)
     hook = spec.get("lift")
     if hook:
         cmd = [sys.executable, os.path.join(project, hook[0])] + \
               [a.replace("{xbe_dir}", xdir) for a in hook[1:]]
+        if resumed:
+            cmd += resume["args"]
         cwd = project
-        log(f"lifting {name} with the title's recipe")
+        log(f"lifting {name} with the title's recipe" +
+            (": its last stage only, the earlier ones kept" if resumed else ""))
     else:
         cmd = default_lift(kit, project, xbe, image, work, env)
         cwd = os.path.join(kit, "toolkit")
         log(f"lifting {name} with the toolkit's pipeline")
     progress("lift", 0, 1, name)
     run(cmd, cwd=cwd, env=env, what="the translation to C")
+    lift_keep(spec, work, project, key)
+    if hook:
+        stages_keep(spec, work, project, early)
     progress("lift", 1, 1, name)
     return project
 
@@ -212,6 +246,169 @@ def default_lift(kit, project, xbe, image, work, env):
 
 # ---- 4-5. compile and link --------------------------------------------------
 
+def tree_digest(h, root, exts=None, sizes_only=False, skip=()):
+    """Every file under root (its path from root, and its bytes, or only its
+    size where sizes_only) into h, in a fixed order, but for the paths in skip
+    (from root, with /). Links are followed."""
+    if not os.path.isdir(root):
+        h.update(b"-")
+        return
+    for d, dirs, files in os.walk(root, followlinks=True):
+        dirs.sort()
+        for f in sorted(files):
+            if exts and not f.endswith(exts):
+                continue
+            full = os.path.join(d, f)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel in skip:
+                continue
+            h.update(rel.encode() + b"\0")
+            if sizes_only:
+                h.update(str(os.path.getsize(full)).encode() + b"\0")
+            else:
+                with open(full, "rb") as fh:
+                    for b in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(b)
+
+
+def lift_keys(kit, spec, xbe_digest, image):
+    """(early, late): what the lift's earlier stages read, and what the whole
+    lift reads. Early: the XBE, the image, the lift command, the recipe but
+    its manual files, and the toolkit (the pipeline and its tables). Late:
+    that, and what manual_scan finds in each manual file. Without a
+    "lift_resume" the two are one key over the whole recipe."""
+    resume = spec.get("lift_resume") or {}
+    manual = list(resume.get("manual", []))
+    h = hashlib.sha1()
+    h.update(json.dumps([xbe_digest, image.get("name", ""), image.get("config", ""),
+                         spec.get("lift"), spec.get("gen_dir"), spec.get("placeholders"),
+                         resume]).encode())
+    tree_digest(h, os.path.join(kit, "recipe"), skip=set(manual))
+    tree_digest(h, os.path.join(kit, "toolkit"))
+    early = h.hexdigest()
+    if not manual:
+        return early, early
+    # The scanner the lift itself uses, from the kit's toolkit. Each file on
+    # its own: what the lift is given is these files one after another, and a
+    # scan finds the same in the whole as in its parts (it reads lines, and an
+    # #if 0 cannot run from one file into the next).
+    sys.path.insert(0, os.path.join(kit, "toolkit"))
+    try:
+        from tools.recomp.manual_scan import scan
+    finally:
+        sys.path.pop(0)
+    h = hashlib.sha1(early.encode())
+    for rel in manual:
+        path = os.path.join(kit, "recipe", rel)
+        if not os.path.isfile(path):
+            h.update(rel.encode() + b"\0-\0")
+            continue
+        found = scan(path)
+        h.update(rel.encode() + b"\0" +
+                 json.dumps([sorted(x) for x in found]).encode() + b"\0")
+    return early, h.hexdigest()
+
+
+def stages_cached(spec, work, project, key):
+    """The earlier stages' output kept under key moved into project; False
+    where there is none. Moved, not copied: it is moved back after the lift."""
+    resume = spec.get("lift_resume") or {}
+    cache = os.path.join(work, "stagecache")
+    try:
+        with open(os.path.join(cache, "key.txt")) as f:
+            if f.read().strip() != key:
+                return False
+    except OSError:
+        return False
+    keep = resume.get("keep", [])
+    if not keep or not all(os.path.isdir(os.path.join(cache, "out", k)) for k in keep):
+        return False
+    # The key goes first: a stop part-way leaves a cache that is not used.
+    os.remove(os.path.join(cache, "key.txt"))
+    for k in keep:
+        dst = os.path.join(project, k)
+        shutil.rmtree(dst, ignore_errors=True)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.move(os.path.join(cache, "out", k), dst)
+    return True
+
+
+def stages_keep(spec, work, project, key):
+    """The earlier stages' output moved out of project for the next build."""
+    keep = (spec.get("lift_resume") or {}).get("keep", [])
+    if not keep:
+        return
+    cache = os.path.join(work, "stagecache")
+    shutil.rmtree(cache, ignore_errors=True)
+    for k in keep:
+        src = os.path.join(project, k)
+        if not os.path.isdir(src):
+            return
+        dst = os.path.join(cache, "out", k)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.move(src, dst)
+    with open(os.path.join(cache, "key.txt"), "w") as f:
+        f.write(key)
+
+
+def lift_outputs(spec):
+    """What the compile takes from a lift: the generated sources and the
+    headers the lift writes (the recipe's placeholders)."""
+    return [spec["gen_dir"]] + list(spec.get("placeholders", []))
+
+
+def lift_cached(kit, spec, work, project, key):
+    """The lift kept under key put into project; False where there is none."""
+    cache = os.path.join(work, "liftcache")
+    try:
+        with open(os.path.join(cache, "key.txt")) as f:
+            if f.read().strip() != key:
+                return False
+    except OSError:
+        return False
+    for rel in lift_outputs(spec):
+        src, dst = os.path.join(cache, "out", rel), os.path.join(project, rel)
+        if os.path.isdir(src):
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+        elif os.path.isfile(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+        else:
+            return False
+    return True
+
+
+def lift_keep(spec, work, project, key):
+    """This lift's output kept for the next build (the one before replaced)."""
+    cache = os.path.join(work, "liftcache")
+    shutil.rmtree(cache, ignore_errors=True)
+    for rel in lift_outputs(spec):
+        src, dst = os.path.join(project, rel), os.path.join(cache, "out", rel)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        elif os.path.isfile(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(src, dst)
+    # The key last: a cache cut short by a stop has no key and is not used.
+    with open(os.path.join(cache, "key.txt"), "w") as f:
+        f.write(key)
+
+
+def headers_key(kit, project, zig):
+    """Everything a compiled file could include, and the compiler: the
+    headers' bytes (the kit's own, the toolkit's, the project's), the
+    sysroot's and zig's library by name and size, and zig's size."""
+    h = hashlib.sha1()
+    hdr = (".h", ".inc", ".hpp", ".def")
+    for root in (os.path.join(kit, "headers"), os.path.join(kit, "toolkit"), project):
+        tree_digest(h, root, exts=hdr)
+    tree_digest(h, os.path.join(kit, "sysroot"), sizes_only=True)
+    tree_digest(h, os.path.join(kit, "zig"), sizes_only=True)
+    h.update(str(os.path.getsize(zig) if os.path.isfile(zig) else -1).encode())
+    return h.hexdigest()
+
+
 def expand(args, kit, project):
     return [a.replace("{kit}", kit).replace("{project}", project) for a in args]
 
@@ -246,12 +443,29 @@ def compile_all(kit, spec, project, work, zig, env, jobs):
         if name.endswith(".c"):
             units.append((os.path.join(gen, name), gen_flags))
     target = spec.get("target", "aarch64-linux-android")
+    cache = os.path.join(work, "objcache")
+    os.makedirs(cache, exist_ok=True)
+    hkey = headers_key(kit, project, zig)
+    used, reused = set(), [0]
 
     def one(i_unit):
         i, (src, flags) = i_unit
         out = os.path.join(obj, f"{i:04d}-{os.path.basename(src)}.o")
+        h = hashlib.sha1()
+        h.update(json.dumps([hkey, target, flags]).encode())
+        with open(src, "rb") as fh:
+            h.update(fh.read())
+        kept = os.path.join(cache, h.hexdigest() + ".o")
+        used.add(os.path.basename(kept))
+        if os.path.isfile(kept):
+            shutil.copyfile(kept, out)
+            reused[0] += 1
+            return src, out, 0, ""
         cmd = [zig, "cc", "-target", target, "-c", *flags, "-o", out, src]
         r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if r.returncode == 0:
+            shutil.copyfile(out, kept + ".partial")
+            os.replace(kept + ".partial", kept)
         return src, out, r.returncode, (r.stdout + r.stderr)
 
     objects, done, failed = [], 0, []
@@ -267,6 +481,14 @@ def compile_all(kit, spec, project, work, zig, env, jobs):
             progress("compile", done, len(units), os.path.basename(src))
     if failed:
         raise Failure(f"{len(failed)} file(s) did not compile ({', '.join(failed[:3])}); see build.log")
+    # Only this build's objects kept: the cache holds one game, not every one.
+    for name in os.listdir(cache):
+        if name not in used:
+            try:
+                os.remove(os.path.join(cache, name))
+            except OSError:
+                pass
+    log(f"compiled {len(units) - reused[0]} file(s), {reused[0]} kept from the last build")
     return objects
 
 
@@ -329,7 +551,7 @@ def main():
         digest = sha1_of(os.path.join(game, spec["xbe"]))
         image = which_image(spec, digest)
         progress("check", 1, 1, image.get("name", ""))
-        project = lift(a.kit, spec, a.work, game, image, env)
+        project = lift(a.kit, spec, a.work, game, image, env, digest)
         zenv = zig_env(a.kit, a.work, env)
         objects = compile_all(a.kit, spec, project, a.work, zig, zenv, a.jobs)
         link(spec, objects, a.libdir, a.out, zig, zenv, a.work, a.kit)

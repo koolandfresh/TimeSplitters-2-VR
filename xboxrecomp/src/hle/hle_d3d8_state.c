@@ -1181,6 +1181,43 @@ void hle_d3d8_shadow_apply_states(IDirect3DDevice8 *dev)
     g_prev_valid = 1;
 }
 
+/* What follows is drawn black (on), or as the title has it again (off): for
+ * faces added to a title's model that should read as a hole, whatever the
+ * draw's texture and lighting (a held gun's bore, xbox_vr_add_gun_faces).
+ * Blending writes zero to the colour (source and destination factors zero)
+ * and leaves alpha alone; depth is tested and written as the title set it.
+ * Off puts back the values the title's own states were last sent with, so
+ * nothing is left behind for its next draw. Returns 0 where the title's
+ * states are not known (nothing was changed; draw nothing black). */
+int hle_d3d8_shadow_black(IDirect3DDevice8 *dev, int on)
+{
+    static const uint16_t k_ids[] = { 59, 60, 62, 63, 67, 74 };  /* blend enable, alpha
+                                         test, source, destination, colour write, blend op */
+    size_t i, k;
+
+    if (!dev || !state_ready() || !g_prev_valid)
+        return 0;
+    if (on) {
+        DWORD write = colorwrite_to_host(g_prev_rs[67]) & 0x07u;   /* not alpha */
+
+        host_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE);
+        host_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+        host_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_ZERO);
+        host_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_ZERO);
+        host_SetRenderState(dev, D3DRS_BLENDOP, 1);                /* add */
+        host_SetRenderState(dev, D3DRS_COLORWRITEENABLE, write);
+        return 1;
+    }
+    for (k = 0; k < sizeof k_ids / sizeof k_ids[0]; k++)
+        for (i = 0; i < sizeof g_rs_map / sizeof g_rs_map[0]; i++)
+            if (g_rs_map[i].xbox == k_ids[k]) {
+                host_SetRenderState(dev, (D3DRENDERSTATETYPE)g_rs_map[i].host,
+                                    rs_to_host(g_rs_map[i].kind, g_prev_rs[k_ids[k]]));
+                break;
+            }
+    return 1;
+}
+
 /* void __fastcall D3DDevice_SetRenderState_Simple(DWORD Method, DWORD Value)
  *
  * The XDK's inline SetRenderState for the "simple" states (57-91) writes the
