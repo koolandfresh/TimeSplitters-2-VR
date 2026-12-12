@@ -261,6 +261,7 @@ typedef struct VrMenuView {
     /* The title's line in the middle of the foot (xbox_vr_menu_link), or
      * NULL. */
     const char *link;
+    const char *update;         /* "Update available: v1.1.6" (menu_update), or NULL */
     /* The scroll bar held by a hand (trigger or grip): where, 0..1 of the
      * page's scroll (-1: not held). Let go, the rows stay where it left
      * them until the stick moves the highlight. */

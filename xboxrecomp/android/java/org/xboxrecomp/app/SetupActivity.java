@@ -62,7 +62,8 @@ public class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        String saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GAME, null);
+        UpdateCheck.start(this);                          // in the background (UpdateCheck.java)
+        String saved =getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GAME, null);
         if (hasGame(saved)) {
             start(saved);
             return;

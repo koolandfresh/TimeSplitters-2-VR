@@ -5106,6 +5106,44 @@ static const char *update_repo(void)
     return s + 11;
 }
 
+/* A newer release, as the app found as it started (Android: UpdateCheck.java
+ * writes its version to update.txt in the files folder, the working folder;
+ * the file is removed once the app is as new). Read at most once every ten
+ * seconds while the menu is open. NULL with no file: nothing on the foot. */
+static const char *menu_update(void)
+{
+    static char line[80];
+    static double next = -1.0;
+    static int have;
+
+    if (S.now >= next) {
+        FILE *f = fopen("update.txt", "rb");
+        char v[24];
+        size_t n = 0, k;
+
+        next = S.now + 10.0;
+        have = 0;
+        if (f) {
+            n = fread(v, 1, sizeof v - 1, f);
+            fclose(f);
+        }
+        while (n > 0 && (v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == ' '))
+            n--;
+        v[n] = 0;
+        for (k = 0; k < n; k++)
+            if (!((v[k] >= '0' && v[k] <= '9') || v[k] == '.'))
+                break;
+        if (n > 0 && k == n) {
+            /* ABOUT's Update to latest installs it, where the title names its
+             * project (update_repo); else only the news. */
+            snprintf(line, sizeof line, update_repo() ? "Update available: v%s (About, Update to latest)"
+                     : "Update available: v%s", v);
+            have = 1;
+        }
+    }
+    return have ? line : NULL;
+}
+
 int vr_core_menu_moving(void)
 {
     return S.menu_open ? g_mp.mdrag : -1;
@@ -5982,6 +6020,7 @@ void vr_core_menu_view(VrMenuView *out)
     out->icon = g_menu_icon;
     out->icon_size = g_menu_icon_size;
     out->link = g_menu_link;
+    out->update = S.menu_open ? menu_update() : NULL;
     out->scroll_set = S.menu_open && g_mp.sdrag >= 0 && !g_mp.sbar ? g_mp.sfrac : -1.0f;
     out->tab_scroll_set = S.menu_open && g_mp.sdrag >= 0 && g_mp.sbar ? g_mp.sfrac : -1.0f;
     snprintf(out->help[0], sizeof out->help[0], "Grips|page  Trigger or A|select  Stick|move, change");
@@ -6003,6 +6042,7 @@ int vr_core_menu_preview_view(VrMenuView *out, int page, int sel)
     S.test_on = 0;
     vr_core_menu_view(out);
     out->open = 1;
+    out->update = menu_update();        /* as the open menu shows it */
     S.menu_page = keep_page;
     S.menu_sel = keep_sel;
     S.test_on = keep_test;

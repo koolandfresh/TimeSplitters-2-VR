@@ -82,6 +82,7 @@ python3 xboxrecomp/tools/android/build_apk.py --project . --profileable \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
   --build-name "${TS2VR_MENU_NAME:-TimeSplitters 2 VR}" --build-by "${TS2VR_BY:-koolandfresh}" \
   --build-commit "$COMMIT" --build-date "$(date '+%-d %b %Y %H:%M')" \
+  --update-check "${TS2VR_UPDATE_CHECK-https://api.github.com/repos/koolandfresh/TimeSplitters-2-VR/releases/latest}" \
   --out "$SRC/build/quest/ts2vr-$VERSION_NAME.apk"
 echo "APK: $SRC/build/quest/ts2vr-$VERSION_NAME.apk"
 

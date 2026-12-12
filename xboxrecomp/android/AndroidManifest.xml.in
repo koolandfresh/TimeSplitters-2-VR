@@ -71,6 +71,9 @@
              was built for: the game the setup looks for. -->
         <meta-data android:name="xboxrecomp.xbe" android:value="@XBE@" />
         <meta-data android:name="xboxrecomp.xbe_sha1" android:value="@XBE_SHA1@" />
+        <!-- Where the latest release is asked for as the app starts (make_apk.py's
+             update check; UpdateCheck.java); empty, never. -->
+        <meta-data android:name="xboxrecomp.update_check" android:value="@UPDATE_CHECK@" />
         <!-- make_apk.py, profileable: simpleperf from adb may profile the
              game (android:profileable), which a release build otherwise
              refuses. Empty in a release. -->

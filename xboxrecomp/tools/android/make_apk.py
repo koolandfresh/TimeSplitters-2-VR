@@ -296,6 +296,10 @@ def main():
                     help="SHA-1s of the --xbe images the release is for, comma "
                          "separated: what the app's setup looks for on the device "
                          "(any copy if empty)")
+    ap.add_argument("--update-check", default="",
+                    help="an address that answers with the latest release as GitHub's "
+                         "releases/latest does (its tag_name): checked as the app starts, "
+                         "and a newer one is named on the VR menu's foot (none if empty)")
     ap.add_argument("--icon", default=DEFAULT_ICON,
                     help="the launcher icon: a PNG, square, 192 px or more (or an SVG with "
                          "rsvg-convert installed); default the toolkit's own")
@@ -352,7 +356,7 @@ def main():
             manifest = f.read()
         for k, v in {"PACKAGE": a.package, "LABEL": a.label, "VERSION_CODE": a.version_code,
                      "VERSION_NAME": a.version_name, "MIN_SDK": a.min_sdk,
-                     "XBE": a.xbe, "XBE_SHA1": a.xbe_sha1.lower(),
+                     "XBE": a.xbe, "XBE_SHA1": a.xbe_sha1.lower(), "UPDATE_CHECK": a.update_check,
                      "TARGET_SDK": a.target_sdk}.items():
             manifest = manifest.replace("@%s@" % k, v.replace("&", "&amp;").replace('"', "&quot;"))
         manifest = manifest.replace(

@@ -2405,11 +2405,30 @@ static void menu_layout(const VrMenuView *mv)
         lw = menu_hints(2, mv->help[0], P_X0 + 22.0f, cy, 0);
         if (mv->help[1][0])
             rw = menu_hints(2, mv->help[1], P_X1 - 22.0f, cy, 1);
-        if (mv->link) {
-            float tw = text_w(F_HINT, mv->link, 0.0f);
+        if (mv->link || mv->update) {
+            /* A newer release (mv->update) in the accent's orange, before
+             * the address, with a gap of 24; the address left out where both
+             * do not fit, and either where it alone does not. */
             float g0 = P_X0 + 22.0f + lw + 30.0f, g1 = P_X1 - 22.0f - (rw > 0.0f ? rw + 30.0f : 0.0f);
-            if (tw <= g1 - g0)
-                text(2, F_HINT, (g0 + g1 - tw) * 0.5f, mid(F_HINT, cy), C_DIM, 1.0f, mv->link, 0.0f);
+            float uw = mv->update ? text_w(F_HINT, mv->update, 0.0f) : 0.0f;
+            float tw = mv->link ? text_w(F_HINT, mv->link, 0.0f) : 0.0f;
+            const char *u = mv->update, *l = mv->link;
+            if (u && l && uw + 24.0f + tw > g1 - g0)
+                l = NULL;                       /* the notice matters more */
+            if (u && uw > g1 - g0)
+                u = NULL;
+            if (l && tw > g1 - g0)
+                l = NULL;
+            {
+                float all = (u ? uw : 0.0f) + (u && l ? 24.0f : 0.0f) + (l ? tw : 0.0f);
+                float x = (g0 + g1 - all) * 0.5f;
+                if (u) {
+                    text(2, F_HINT, x, mid(F_HINT, cy), C_ACCENT, 1.0f, u, 0.0f);
+                    x += uw + 24.0f;
+                }
+                if (l)
+                    text(2, F_HINT, x, mid(F_HINT, cy), C_DIM, 1.0f, l, 0.0f);
+            }
         }
     }
     if (mv->ptr_on) {

@@ -177,6 +177,8 @@ def main():
                          "About page and its foot)")
     ap.add_argument("--build-date", default="",
                     help="when, as it is to be shown (default: now, as \"6 Dec 2026 00:41\")")
+    ap.add_argument("--update-check", default="",
+                    help="where the latest release is asked for (make_apk.py --update-check)")
     ap.add_argument("--profileable", action="store_true",
                     help="let simpleperf profile the game from adb (make_apk.py --profileable)")
     ap.add_argument("--images", default="",
@@ -278,6 +280,8 @@ def main():
         cmd += ["--icon", icon]
     if a.profileable:
         cmd += ["--profileable"]
+    if a.update_check:
+        cmd += ["--update-check", a.update_check]
     run(cmd, env=env)
 
 

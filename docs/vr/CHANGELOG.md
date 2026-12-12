@@ -3,6 +3,12 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.7
+
+- The VR menu says when an update is out: the app asks GitHub for the
+  latest release as it starts, and a newer one shows in orange along the
+  menu's foot, pointing at ABOUT's Update to latest.
+
 ## 1.1.6
 
 - **Update to latest** on the VR menu's ABOUT page: it checks GitHub for a
