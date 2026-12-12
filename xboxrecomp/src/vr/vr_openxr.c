@@ -1289,7 +1289,7 @@ int vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n)
 void vr_rt_update(const char *repo, int press, char *out, size_t n)
 {
     static jclass cls;
-    static jmethodID m_press, m_status;
+    static jmethodID m_press, m_install, m_status;
     static int tried;
     JNIEnv *env = NULL;
     int attached = 0;
@@ -1320,6 +1320,12 @@ void vr_rt_update(const char *repo, int press, char *out, size_t n)
         if (c && !(*env)->ExceptionCheck(env))
             m_press = (*env)->GetStaticMethodID(env, (jclass)c, "press", "(Ljava/lang/String;)V");
         if (m_press && !(*env)->ExceptionCheck(env))
+            m_install = (*env)->GetStaticMethodID(env, (jclass)c, "pressInstall", "(Ljava/lang/String;)V");
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            m_install = NULL;           /* an older Updater: the row's press only */
+        }
+        if (m_press && !(*env)->ExceptionCheck(env))
             m_status = (*env)->GetStaticMethodID(env, (jclass)c, "status", "()Ljava/lang/String;");
         if (m_status && !(*env)->ExceptionCheck(env))
             cls = (jclass)(*env)->NewGlobalRef(env, c);
@@ -1331,7 +1337,8 @@ void vr_rt_update(const char *repo, int press, char *out, size_t n)
         jstring s;
 
         if (press && repo)
-            (*env)->CallStaticVoidMethod(env, cls, m_press, (*env)->NewStringUTF(env, repo));
+            (*env)->CallStaticVoidMethod(env, cls, press == 2 && m_install ? m_install : m_press,
+                                         (*env)->NewStringUTF(env, repo));
         if ((*env)->ExceptionCheck(env))
             (*env)->ExceptionClear(env);
         s = (jstring)(*env)->CallStaticObjectMethod(env, cls, m_status);

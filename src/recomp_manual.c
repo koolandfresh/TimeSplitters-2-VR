@@ -4537,34 +4537,7 @@ static void ts2_play_damage(void (*deal)(void))
     uint32_t msg = TS2_MEM32(g_esp + 4), player = ts2_vr_player();
     float taken = ts2_play(TS2_PLAY_TAKEN), dealt = ts2_play(TS2_PLAY_DEALT);
 
-    uint32_t obj_before[0x60 / 4], obj = 0;
-    int obj_n = 0;
-
     ts2_hap_damage(msg);
-
-    /* Research (Wild West's TNT box: marked by shots, never exploding,
-     * while barrels do): every hit on something that is not a character,
-     * the message and what in the target changed, the first 200. */
-    {
-        static int said;
-        if (said < 200 && ts2_vr_ok(msg, 0x30)) {
-            uint32_t t = TS2_MEM32(msg);
-            if (ts2_vr_ok(t, 0x60) && TS2_MEM32(t + 0xC) != 8) {
-                int k;
-                said++;
-                obj = t;
-                obj_n = 0x60 / 4;
-                for (k = 0; k < obj_n; k++)
-                    obj_before[k] = TS2_MEM32(t + 4u * (uint32_t)k);
-                fprintf(stderr, "[TS2] hit on an object %08X (type %u): %.3f from %08X/%08X, message",
-                        t, TS2_MEM32(t + 0xC), (double)TS2_MEMF(msg + 0x1C), TS2_MEM32(msg + 4),
-                        TS2_MEM32(msg + 8));
-                for (k = 3; k < 12; k++)
-                    fprintf(stderr, " %08X", TS2_MEM32(msg + 4u * (uint32_t)k));
-                fprintf(stderr, "\n");
-            }
-        }
-    }
 
     if ((taken != 1.0f || dealt != 1.0f) && player && ts2_play_solo() && ts2_vr_ok(msg, 0x20)) {
         uint32_t me = TS2_MEM32(player + 0x1BC), target = TS2_MEM32(msg);
@@ -4589,16 +4562,6 @@ static void ts2_play_damage(void (*deal)(void))
         }
     }
     deal();
-    if (obj && ts2_vr_ok(obj, 0x60)) {
-        int k, any = 0;
-        for (k = 0; k < obj_n; k++)
-            if (TS2_MEM32(obj + 4u * (uint32_t)k) != obj_before[k]) {
-                if (!any++)
-                    fprintf(stderr, "[TS2]   object %08X after the hit:", obj);
-                fprintf(stderr, " +%02X %08X->%08X", 4 * k, obj_before[k], TS2_MEM32(obj + 4u * (uint32_t)k));
-            }
-        fprintf(stderr, any ? "\n" : "[TS2]   object %08X unchanged by the hit\n", obj);
-    }
 }
 
 /* The player's ammo used, sub_000B0540(arms, gun, hand, type, count,

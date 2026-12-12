@@ -290,7 +290,8 @@ typedef struct VrMenuView {
  * or the rail's scroll bar, the same; or a slider's step button (arg: the steps
  * it takes, below zero down). 0 where there is nothing. */
 enum { VR_HIT_ROW = 1, VR_HIT_OPT, VR_HIT_LEFT, VR_HIT_RIGHT, VR_HIT_SLIDER, VR_HIT_TAB,
-       VR_HIT_SCROLL, VR_HIT_THUMB, VR_HIT_TAB_SCROLL, VR_HIT_TAB_THUMB, VR_HIT_STEP, VR_HIT_MOVE };
+       VR_HIT_SCROLL, VR_HIT_THUMB, VR_HIT_TAB_SCROLL, VR_HIT_TAB_THUMB, VR_HIT_STEP, VR_HIT_MOVE,
+       VR_HIT_UPDATE };                  /* the foot's "Update available" */
 /* The grab bar's middle, design units down the image: under the panel, in
  * the image's margin (vr_draw.c's P_Y1 is above it). */
 #define VR_MENU_HANDLE_Y (VR_MENU_H - 19.0f)
@@ -504,8 +505,9 @@ typedef struct {
 } VrFontAtlas;
 int  vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n);
 /* The VR menu's UPDATE TO LATEST row (Updater.java): press it for repo
- * "<owner>/<repo>" when `press`, then what it says now into out ("" when
- * idle or where there is no updater). */
+ * "<owner>/<repo>" when `press` (2: check and, when newer, download and
+ * install at once, as the foot's notice does), then what it says now into
+ * out ("" when idle or where there is no updater). */
 void vr_rt_update(const char *repo, int press, char *out, size_t n);
 /* Parse FontAtlas.java's answer (vr_draw.c), shared by the runtimes. */
 int  vr_font_atlas_parse(VrFontAtlas *out, const uint8_t *buf, size_t len, int n);

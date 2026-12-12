@@ -57,6 +57,16 @@ public final class Updater {
 
     /* The row pressed: check, or install what the last check found. */
     public static void press(final String repo) {
+        run(repo, false);
+    }
+
+    /* The menu foot's "Update available" pressed: check and, when there is
+     * a newer release, download and install it in one go. */
+    public static void pressInstall(final String repo) {
+        run(repo, true);
+    }
+
+    private static void run(final String repo, final boolean go) {
         if (busy)
             return;
         busy = true;
@@ -67,8 +77,11 @@ public final class Updater {
                 try {
                     if (install)
                         install();
-                    else
+                    else {
                         check(repo);
+                        if (go && url != null)
+                            install();
+                    }
                 } catch (Exception e) {
                     Log.e(TAG, "update: " + e);
                     url = null;

@@ -3,6 +3,13 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.8
+
+- The update notice on the VR menu's foot is a link button: selected, it
+  downloads and installs the newer release (the headset asks to confirm),
+  and the menu goes to ABOUT, where Update to latest shows the download.
+- Hits on objects are no longer written to the log.
+
 ## 1.1.7
 
 - The VR menu says when an update is out: the app asks GitHub for the

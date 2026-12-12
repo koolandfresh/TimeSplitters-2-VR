@@ -5134,9 +5134,9 @@ static const char *menu_update(void)
             if (!((v[k] >= '0' && v[k] <= '9') || v[k] == '.'))
                 break;
         if (n > 0 && k == n) {
-            /* ABOUT's Update to latest installs it, where the title names its
-             * project (update_repo); else only the news. */
-            snprintf(line, sizeof line, update_repo() ? "Update available: v%s (About, Update to latest)"
+            /* Pointed at and pulled it installs it (VR_HIT_UPDATE), where the
+             * title names its project (update_repo); else only the news. */
+            snprintf(line, sizeof line, update_repo() ? "Update available: v%s - select to install"
                      : "Update available: v%s", v);
             have = 1;
         }
@@ -5474,6 +5474,22 @@ static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
     if (!edge[h])
         return 0;
     switch (hit.kind) {
+    case VR_HIT_UPDATE:
+        /* The foot's notice: to ABOUT, its UPDATE TO LATEST row picked to
+         * show how it goes, and the newer release fetched and installed
+         * (the headset asks to confirm). */
+        if (update_repo()) {
+            S.menu_page = P_ABOUT;
+            n = page_items(S.menu_page, it, NULL);
+            for (k = 0, S.menu_sel = 0; k < n; k++)
+                if (it[k] == I_UPDATE)
+                    S.menu_sel = k;
+            g_mp.sel = 1;
+            vr_rt_update(update_repo(), 2, g_update_said, sizeof g_update_said);
+            g_update_at = S.now;
+            fprintf(stderr, "[VR] menu: update from the foot's notice\n");
+        }
+        break;
     case VR_HIT_TAB:
         if (hit.arg >= 0 && hit.arg < g_ntab && g_tab_page[hit.arg] != S.menu_page) {
             S.menu_page = g_tab_page[hit.arg];

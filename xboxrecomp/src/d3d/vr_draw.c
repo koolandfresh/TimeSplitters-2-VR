@@ -2413,18 +2413,28 @@ static void menu_layout(const VrMenuView *mv)
             float uw = mv->update ? text_w(F_HINT, mv->update, 0.0f) : 0.0f;
             float tw = mv->link ? text_w(F_HINT, mv->link, 0.0f) : 0.0f;
             const char *u = mv->update, *l = mv->link;
-            if (u && l && uw + 24.0f + tw > g1 - g0)
+            if (u && l && uw + 38.0f + tw > g1 - g0)
                 l = NULL;                       /* the notice matters more */
-            if (u && uw > g1 - g0)
+            if (u && uw + 28.0f > g1 - g0)
                 u = NULL;
             if (l && tw > g1 - g0)
                 l = NULL;
             {
-                float all = (u ? uw : 0.0f) + (u && l ? 24.0f : 0.0f) + (l ? tw : 0.0f);
+                float all = (u ? uw : 0.0f) + (u && l ? 38.0f : 0.0f) + (l ? tw : 0.0f);
                 float x = (g0 + g1 - all) * 0.5f;
                 if (u) {
-                    text(2, F_HINT, x, mid(F_HINT, cy), C_ACCENT, 1.0f, u, 0.0f);
-                    x += uw + 24.0f;
+                    /* Pointed at and pulled: downloads and installs it. Drawn
+                     * as a link button: an orange outline round underlined
+                     * text, filled when the pointer is on it. */
+                    float bx0 = x - 14.0f, bx1 = x + uw + 14.0f, by0 = cy - 19.0f, by1 = cy + 19.0f;
+                    int over = mv->ptr_on && mv->ptr_x >= bx0 && mv->ptr_x <= bx1 && mv->ptr_y >= by0 &&
+                               mv->ptr_y <= by1;
+                    box(2, bx0, by0, bx1, by1, 19.0f, C_ACCENT, over ? 0.30f : 0.10f, C_ACCENT, 1.0f,
+                        2.0f, 1.0f);
+                    text(2, F_HINT, x, mid(F_HINT, cy), over ? 0xFFFFFF : C_ACCENT, 1.0f, u, 0.0f);
+                    fill_box(2, x, cy + 11.0f, x + uw, cy + 13.0f, 0.0f, over ? 0xFFFFFF : C_ACCENT, 1.0f);
+                    hit_add(VR_HIT_UPDATE, -1, 0, bx0, by0, bx1, by1, 0, 0, 0);
+                    x += uw + 38.0f;
                 }
                 if (l)
                     text(2, F_HINT, x, mid(F_HINT, cy), C_DIM, 1.0f, l, 0.0f);

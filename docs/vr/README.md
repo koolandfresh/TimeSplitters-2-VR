@@ -182,9 +182,12 @@ are along the foot, with the project's address on GitHub between them.
 **Update available.** As the app starts it asks GitHub for the latest
 release, in the background (the release page's address, no more than any
 browser's request; it never holds up the start). When the release is newer
-than the app, the foot says so in orange ("Update available: v1.1.7
-(About, Update to latest)"), before the address, which gives way where both
-do not fit; ABOUT's Update to latest installs it. No answer -- no
+than the app, the foot says so with an orange link button ("Update
+available: v1.1.8 - select to install", underlined, filling as the pointer
+goes over it), before the address, which gives way where both do not fit.
+Point at it and pull the trigger: the menu goes to ABOUT, where
+Update to latest shows the download, and the headset asks to confirm the
+install. No answer -- no
 network, or the repository not public -- shows nothing. A build made
 with `TS2VR_UPDATE_CHECK=` (empty) never asks.
 
