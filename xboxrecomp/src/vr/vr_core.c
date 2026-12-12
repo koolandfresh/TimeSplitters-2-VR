@@ -580,7 +580,7 @@ static void read_settings(void)
     }
     for (i = 0; i < XBOX_VR_WHEEL_KINDS; i++)
         S.remembered[i] = -1;
-    S.gun_scale = recomp_config_float("RECOMP_VR_GUN_SCALE", "vr_gun_scale", 1.0);
+    S.gun_scale = recomp_config_float("RECOMP_VR_GUN_SCALE", "vr_gun_scale", 0.75);
     {
         const char *v = recomp_config_lookup("RECOMP_VR_GUN_OFFSET", "vr_gun_offset");
         S.gun_offset[0] = 0.0; S.gun_offset[1] = 0.0; S.gun_offset[2] = 0.0;

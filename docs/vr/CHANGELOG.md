@@ -3,6 +3,11 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.4
+
+- Gun size is 0.75 by default (it was 1). A size already saved from the
+  menu is kept; the Weapons page's Defaults sets 0.75.
+
 ## 1.1.3
 
 - The VR menu tidied: no line under each page's name; the Screenshot
