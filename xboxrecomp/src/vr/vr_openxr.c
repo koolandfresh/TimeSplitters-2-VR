@@ -1283,6 +1283,76 @@ int vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n)
     return ok;
 }
 
+/* The menu's UPDATE TO LATEST row (vr_internal.h): Updater.press and
+ * Updater.status, found once through the activity's class loader as
+ * FontAtlas is. The updater does its work on a thread of its own. */
+void vr_rt_update(const char *repo, int press, char *out, size_t n)
+{
+    static jclass cls;
+    static jmethodID m_press, m_status;
+    static int tried;
+    JNIEnv *env = NULL;
+    int attached = 0;
+
+    if (n)
+        out[0] = 0;
+    if (!X.vm || !X.activity || (tried && !cls))
+        return;
+    if ((*X.vm)->GetEnv(X.vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*X.vm)->AttachCurrentThread(X.vm, &env, NULL) != JNI_OK)
+            return;
+        attached = 1;
+    }
+    (*env)->PushLocalFrame(env, 16);
+    if (!tried) {
+        jclass act_cls = (*env)->GetObjectClass(env, X.activity);
+        jmethodID get_loader = (*env)->GetMethodID(env, act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        jobject loader = get_loader ? (*env)->CallObjectMethod(env, X.activity, get_loader) : NULL;
+        jclass loader_cls = loader ? (*env)->FindClass(env, "java/lang/ClassLoader") : NULL;
+        jmethodID load_class = loader_cls ? (*env)->GetMethodID(env, loader_cls, "loadClass",
+                                                                "(Ljava/lang/String;)Ljava/lang/Class;") : NULL;
+        jobject c = NULL;
+
+        tried = 1;
+        if (load_class && !(*env)->ExceptionCheck(env))
+            c = (*env)->CallObjectMethod(env, loader, load_class,
+                                         (*env)->NewStringUTF(env, "org.xboxrecomp.app.Updater"));
+        if (c && !(*env)->ExceptionCheck(env))
+            m_press = (*env)->GetStaticMethodID(env, (jclass)c, "press", "(Ljava/lang/String;)V");
+        if (m_press && !(*env)->ExceptionCheck(env))
+            m_status = (*env)->GetStaticMethodID(env, (jclass)c, "status", "()Ljava/lang/String;");
+        if (m_status && !(*env)->ExceptionCheck(env))
+            cls = (jclass)(*env)->NewGlobalRef(env, c);
+        if ((*env)->ExceptionCheck(env))
+            (*env)->ExceptionClear(env);
+        LOGF("[VR] updater: %s\n", cls ? "ready" : "not found");
+    }
+    if (cls) {
+        jstring s;
+
+        if (press && repo)
+            (*env)->CallStaticVoidMethod(env, cls, m_press, (*env)->NewStringUTF(env, repo));
+        if ((*env)->ExceptionCheck(env))
+            (*env)->ExceptionClear(env);
+        s = (jstring)(*env)->CallStaticObjectMethod(env, cls, m_status);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            s = NULL;
+        }
+        if (s) {
+            const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+
+            if (u) {
+                snprintf(out, n, "%s", u);
+                (*env)->ReleaseStringUTFChars(env, s, u);
+            }
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    if (attached)
+        (*X.vm)->DetachCurrentThread(X.vm);
+}
+
 void vr_rt_perf(VrPerf *out)
 {
     int i;

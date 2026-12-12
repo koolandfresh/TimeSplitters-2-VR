@@ -23,6 +23,9 @@
          Android gives the app no socket at all. A normal permission: granted
          at install, nothing asked. Nothing is sent unless `syslink` is on. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The VR menu's UPDATE TO LATEST row (Updater.java): hands a newer
+         release's APK to the system's installer, which asks to confirm. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- VR on a Meta Quest (src/vr): head tracking, the OpenXR runtime
          broker, and the Quests it is made for. Not required, so the same

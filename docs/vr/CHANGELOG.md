@@ -3,6 +3,12 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.6
+
+- **Update to latest** on the VR menu's ABOUT page: it checks GitHub for a
+  newer release and, pressed again, downloads it and installs it over
+  this one (the headset asks to confirm). Saves and settings stay.
+
 ## 1.1.5
 
 - Neo Tokyo's switch that eliminates the Timesplitter works: it made its

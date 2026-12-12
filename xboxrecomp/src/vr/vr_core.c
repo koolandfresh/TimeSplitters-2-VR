@@ -1588,8 +1588,13 @@ enum {
     I_INFO,                             /* + a Touch control */
     I_SEC_MORE = I_INFO + 16,           /* + a section: its "Show N more" (page_items) */
     I_SEC_MORE_END = I_SEC_MORE + 31,
-    I_COLLECT_LOGS                      /* ABOUT: the logs into one folder (vr_saves_collect_logs) */
+    I_COLLECT_LOGS,                     /* ABOUT: the logs into one folder (vr_saves_collect_logs) */
+    I_UPDATE                            /* ABOUT: the latest release from GitHub (vr_rt_update) */
 };
+
+/* The GitHub project the title names in the foot ("github.com/<owner>/<repo>"),
+ * as "<owner>/<repo>", or NULL: the UPDATE TO LATEST row's source. */
+static const char *update_repo(void);
 
 /* The Touch controls, as the button test names them. */
 enum { Q_RTRIG, Q_LTRIG, Q_A, Q_B, Q_X, Q_Y, Q_RGRIP, Q_LGRIP, Q_RCLICK, Q_LCLICK, Q_MENU, Q_COUNT };
@@ -3396,6 +3401,8 @@ static int page_items(int page, int *it, const char **sec)
         if (recomp_build_by()[0])
             ADD(I_ABOUT_BY);
         ADD(I_ABOUT_VERSION); ADD(I_ABOUT_COMMIT); ADD(I_ABOUT_BUILT);
+        if (update_repo())
+            ADD(I_UPDATE);
         HEAD("IF SOMETHING GOES WRONG");
         if (getenv("RECOMP_LAST_CRASH"))
             ADD(I_ABOUT_CRASH);
@@ -3485,8 +3492,8 @@ static void menu_adv_set(int on)
 
 static int item_picks(int item)
 {
-    if ((item >= I_SEC_MORE && item <= I_SEC_MORE_END) || item == I_COLLECT_LOGS)
-        return 1;                       /* a section's "Show N more"; COLLECT LOGS */
+    if ((item >= I_SEC_MORE && item <= I_SEC_MORE_END) || item == I_COLLECT_LOGS || item == I_UPDATE)
+        return 1;                       /* a section's "Show N more"; COLLECT LOGS; UPDATE TO LATEST */
     if (item >= I_TITLE && item < I_TITLE + g_title_opts &&
         (g_title_opt[item - I_TITLE].kind == 2 || g_title_opt[item - I_TITLE].kind == 4))
         return 0;                       /* a line of the title's text, or its progress bar */
@@ -3500,6 +3507,8 @@ static int item_picks(int item)
 static char g_note[16];
 static char g_collect_said[VR_MENU_VALUE + 1];   /* COLLECT LOGS: what its last press did */
 static double g_collect_at;
+static char g_update_said[VR_MENU_VALUE + 1];    /* UPDATE TO LATEST: what the updater says */
+static double g_update_at;                        /* ... when it was last asked */
 
 /* The SAVES page's lists, read again when stale; each one's place kept
  * inside it. */
@@ -3961,6 +3970,15 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         if (g_collect_said[0] && S.now - g_collect_at < 8.0)
             V("%s", g_collect_said);
         break;
+    case I_UPDATE:
+        L("Update to latest");
+        if (S.now - g_update_at > 0.25) {           /* the updater works on a thread of its own */
+            vr_rt_update(NULL, 0, g_update_said, sizeof g_update_said);
+            g_update_at = S.now;
+        }
+        if (g_update_said[0])
+            V("%s", g_update_said);
+        break;
     case I_PERF_RATE: {
         /* What the frames were doing when the menu opened: at the
          * headset's rate, or held (the title's FRAME RATE choice, and
@@ -4197,6 +4215,10 @@ static const char *item_help(int item)
                  "Collect logs copies them into one folder to send.", getenv("RECOMP_LAST_CRASH"));
         return t;
     }
+    case I_UPDATE:
+        return "Looks for a newer release of this game's VR build on GitHub (the address at the foot of the menu). "
+               "Press once to check; if there is one, press again to download it and install it over this one. "
+               "The headset asks you to confirm the install. Your saves and settings stay. Needs the internet.";
     case I_COLLECT_LOGS:
         return "Copies the game's logs, crash reports and settings into one new folder, reports/<date and time>, "
                "in the app's files folder, to copy off the headset and send with a report of a problem. "
@@ -4272,7 +4294,7 @@ static void item_ctl(int item, VrMenuView *out, int i)
     case I_PAGE:        out->ctl[i] = VR_CTL_PAGE; break;
     case I_RESUME:      out->ctl[i] = VR_CTL_RESUME; break;
     case I_RECENTRE: case I_SHOT: case I_QUIT: case I_BUTTON_TEST: case I_RESET_BINDS: case I_ADV_MORE:
-    case I_COLLECT_LOGS:
+    case I_COLLECT_LOGS: case I_UPDATE:
     case I_PERF_LOAD: case I_PERF_SAVE: case I_PERF_MEASURE:
     case I_SAVE_DELETE: case I_TRASH_RESTORE: case I_BACKUP_NOW: case I_BACKUP_RESTORE:
         out->ctl[i] = VR_CTL_BUTTON;
@@ -5073,6 +5095,17 @@ void xbox_vr_menu_link(const char *text)
     g_menu_link = text && *text ? text : NULL;
 }
 
+static const char *update_repo(void)
+{
+    const char *s = g_menu_link;
+
+    if (s && !strncmp(s, "https://", 8))
+        s += 8;
+    if (!s || strncmp(s, "github.com/", 11) || !strchr(s + 11, '/'))
+        return NULL;
+    return s + 11;
+}
+
 int vr_core_menu_moving(void)
 {
     return S.menu_open ? g_mp.mdrag : -1;
@@ -5669,6 +5702,9 @@ static void menu_input(const VrControls *c, double now_s)
         else
             snprintf(g_collect_said, sizeof g_collect_said, "Failed");
         g_collect_at = S.now;
+    } else if (item == I_UPDATE) {
+        vr_rt_update(update_repo(), 1, g_update_said, sizeof g_update_said);
+        g_update_at = S.now;
     } else if (item == I_ADV_MORE) {
         menu_adv_set(!S.menu_adv);
     } else if (item == I_SAVE_DELETE || item == I_TRASH_RESTORE || item == I_BACKUP_NOW ||

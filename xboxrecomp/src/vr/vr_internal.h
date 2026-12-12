@@ -502,6 +502,10 @@ typedef struct {
     VrFace   face[VR_FONT_FACES];
 } VrFontAtlas;
 int  vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n);
+/* The VR menu's UPDATE TO LATEST row (Updater.java): press it for repo
+ * "<owner>/<repo>" when `press`, then what it says now into out ("" when
+ * idle or where there is no updater). */
+void vr_rt_update(const char *repo, int press, char *out, size_t n);
 /* Parse FontAtlas.java's answer (vr_draw.c), shared by the runtimes. */
 int  vr_font_atlas_parse(VrFontAtlas *out, const uint8_t *buf, size_t len, int n);
 

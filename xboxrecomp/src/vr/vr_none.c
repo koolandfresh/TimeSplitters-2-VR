@@ -10,6 +10,7 @@
 #include <string.h>
 
 int  vr_rt_prepare_device(void) { return 0; }
+void vr_rt_update(const char *repo, int press, char *out, size_t n) { (void)repo; (void)press; if (n) out[0] = 0; }
 void vr_rt_device_failed(void) {}
 void vr_rt_title_frame(int frame_whole) { (void)frame_whole; }
 int  vr_rt_refresh_hz(void) { return 0; }

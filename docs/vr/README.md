@@ -436,6 +436,14 @@ report, `recomp_env.txt` and `vr_menu.conf` into a new folder,
 `reports/<date>_<time>`, in the files folder, to copy off the headset with
 a report of a problem. Nothing is sent anywhere.
 
+**Update to latest** (ABOUT, under THIS BUILD) updates the game from the
+headset. Press it once and it asks GitHub for the latest release; it
+shows **Up to date** or the newer version. Press it again and it
+downloads that release's APK (into `updates/` in the files folder) and
+hands it to the headset's installer, which asks you to confirm. It
+installs over this one and keeps your saves and settings; the game is
+rebuilt on the next start, as after any update. It needs the internet.
+
 ## The frame rate, level by level
 
 The VR build writes one `[PERF]` line a level to the log: when the level
