@@ -3,6 +3,14 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.3
+
+- The VR menu tidied: no line under each page's name; the Screenshot
+  button is gone, and Quit game is in its place in the top bar.
+- The scope's lens rows (size, up, back) are off the Weapons page for now.
+- Weather on lens, Off, also leaves out the weather's mist: in rain and
+  snow it was painted flat across the view and turned with the head.
+
 ## 1.1.2
 
 - The project's address on GitHub along the VR menu's foot, between the

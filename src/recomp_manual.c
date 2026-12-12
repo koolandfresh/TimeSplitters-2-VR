@@ -3588,7 +3588,8 @@ static double ts2_wall_seconds(void)
  *                  (arms+0x1390, for its shot, sub_000B1040)
  *   SNOW           On / Off: the falling snow drawn or not (ts2_snow_draw;
  *                  Siberia's, story and arcade, and any level with snow)
- *   WEATHER ON LENS  Off / On: the rain drops and the snow that land on the
+ *   WEATHER ON LENS  Off / On: the weather's mist over the view
+ *                  (ts2_weather_mist), and the rain drops and the snow that land on the
  *                  screen as on a camera's lens, while playing in the headset
  *                  (ts2_lens_weather); the rain and snow in the world stay
  *
@@ -3730,10 +3731,10 @@ static void ts2_play_init(void)
             }
             if (i == TS2_PLAY_LENS)
                 xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label,
-                                    "Rain drops and snow that land on the screen, as on a camera's lens. "
-                                    "Off: left out while you play, where there is no lens in front of "
-                                    "your eyes. The rain and snow falling in the world stay, and so does "
-                                    "the game on the big screen.");
+                                    "Rain drops and snow that land on the screen, as on a camera's lens, "
+                                    "and the weather's mist across the view. Off: left out while you play, "
+                                    "where there is no lens in front of your eyes. The rain and snow "
+                                    "falling in the world stay, and so does the game on the big screen.");
         }
     }
     if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW")) {
@@ -3905,6 +3906,30 @@ static void ts2_rain_lens(void (*draw)(void))
     }
     ts2_lens_glare_off(1);
     ts2_lens_said("rain");
+    g_esp += 4;
+}
+
+/* The weather's mist (USA sub_001B0160, no arguments): four blended
+ * layers of one texture (0xA4) stretched over the whole screen, drawn with
+ * the weather in the world -- at the end of the rain's draw (from
+ * 0x001B3AA6) and twice in the snow's (0x001B1DAF, 0x001B1DE3) -- not with
+ * the lens's overlay, so leaving that out left it. It is 2D over the whole
+ * screen: in the headset it is painted flat across the view and turns with
+ * the head, a haze with nothing it could be in. Left out as the lens's
+ * draws are (ts2_lens_weather: playing in stereo with WEATHER ON LENS
+ * Off); the rain's streaks and the snow's flakes in the world stay. Left
+ * out by returning. */
+static void ts2_weather_mist(void (*draw)(void))
+{
+    static int said;
+
+    if (ts2_lens_weather()) {
+        draw();
+        return;
+    }
+    if (!said++)
+        fprintf(stderr, "[TS2] VR: the weather's mist over the view left out while playing in the "
+                "headset (the GAMEPLAY page's WEATHER ON LENS, Off)\n");
     g_esp += 4;
 }
 

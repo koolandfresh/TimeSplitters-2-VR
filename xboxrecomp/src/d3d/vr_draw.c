@@ -2079,7 +2079,7 @@ static void menu_handle(const VrMenuView *mv)
 }
 
 /* The top bar: the game's name, where you are (the page's group and name),
- * and its buttons (VR_PLACE_TOP: RECENTRE, SCREENSHOT, RESUME, the last in
+ * and its buttons (VR_PLACE_TOP: RECENTRE, QUIT GAME, RESUME, the last in
  * the accent) at the right. */
 static void menu_top(const VrMenuView *mv)
 {
@@ -2156,17 +2156,17 @@ static void menu_top(const VrMenuView *mv)
 
 /* The bar of page actions over the page (VR_PLACE_ACTIONS), which does not
  * scroll: PAGE LOCK and PAGE DEFAULTS at its left, then a word while the
- * page is locked; the last of them (QUIT GAME) at its right. */
+ * page is locked. */
 static void menu_actions(const VrMenuView *mv)
 {
     const int L = 2;
     float x0 = rail_x1(mv) + 1.0f, x = page_x0(mv), cy = (TOP_Y1 + ACT_Y1) * 0.5f;
-    int i, last = -1, locked = 0;
+    int i, any = 0, locked = 0;
 
     for (i = 0; i < mv->n; i++)
         if (mv->place[i] == VR_PLACE_ACTIONS)
-            last = i;
-    if (last < 0)
+            any = 1;
+    if (!any)
         return;
     fill_box(0, x0, TOP_Y1, AB_X0, ACT_Y1, 0.0f, C_BAR, 1.0f);
     fill_box(0, x0, ACT_Y1 - 1.0f, AB_X0, ACT_Y1, 0.0f, C_RAIL_ED, 1.0f);
@@ -2176,18 +2176,9 @@ static void menu_actions(const VrMenuView *mv)
     for (i = 0; i < mv->n; i++) {
         if (mv->place[i] != VR_PLACE_ACTIONS)
             continue;
-        if (i == last) {
-            char tt[VR_MENU_CHARS + 1], vv[VR_MENU_VALUE + 1];
-            float w;
-            nice_case(tt, sizeof tt, mv->label[i]);
-            nice_case(vv, sizeof vv, mv->value[i]);
-            w = text_w(F_VALUE, tt, 0.0f) + (vv[0] ? 8.0f + text_w(F_OPT, vv, 0.0f) : 0.0f) + 36.0f;
-            panel_button(L, mv, i, AB_X0 - 28.0f - w, cy - 17.0f, 34.0f, w, 0, 0, F_VALUE);
-        } else {
-            x += panel_button(L, mv, i, x, cy - 17.0f, 34.0f, 0.0f, 0, 0, F_VALUE) + 10.0f;
-            if (mv->tint[i] && mv->ctl[i] == VR_CTL_BUTTON && mv->on[i])
-                locked = 1;             /* PAGE LOCK, on */
-        }
+        x += panel_button(L, mv, i, x, cy - 17.0f, 34.0f, 0.0f, 0, 0, F_VALUE) + 10.0f;
+        if (mv->tint[i] && mv->ctl[i] == VR_CTL_BUTTON && mv->on[i])
+            locked = 1;                 /* PAGE LOCK, on */
     }
     if (locked)
         text(L, F_OPT, x + 6.0f, mid(F_OPT, cy), C_LIVE, 1.0f, "Locked: nothing on this page changes", 0.0f);

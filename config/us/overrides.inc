@@ -616,6 +616,11 @@ void sub_001B4740(void) { ts2_snow_draw(sub_001B4740_gen, 1); }
  * sub_001B4740 above, wrapped for SNOW already. */
 extern void sub_001B3FD0_gen(void);
 void sub_001B3FD0(void) { ts2_rain_lens(sub_001B3FD0_gen); }
+/* The weather's mist over the whole screen (ts2_weather_mist): sub_001B0160,
+ * called at the end of the rain's world draw (at 0x001B3AA1) and twice in
+ * the snow's (0x001B1DAA, 0x001B1DDE); texture 0xA4, four layers. */
+extern void sub_001B0160_gen(void);
+void sub_001B0160(void) { ts2_weather_mist(sub_001B0160_gen); }
 extern void sub_000BF8F0_gen(void);
 void sub_000BF8F0(void) { ts2_vr_hud_wrist(sub_000BF8F0_gen, sub_001C98AF, 1); }
 extern void sub_000BDD80_gen(void);

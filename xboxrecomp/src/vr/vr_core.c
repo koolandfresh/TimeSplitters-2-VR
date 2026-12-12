@@ -1425,8 +1425,8 @@ int vr_core_ring_pose(VrV3 *middle, VrV3 *head, float *size)
  * order, in three groups (a heading on the rail above each): SETUP (setting
  * up VR), GAME (the game's own pages) and INFO (ABOUT, and DEVELOPER
  * (P_TESTS), shown only with vr_dev_menu=1). The old GENERAL page was split
- * into COMFORT, CONTROLS, AUDIO and MENU & SCREEN; its RECENTRE, SCREENSHOT
- * and QUIT, with RESUME, are on every page now, in the panel's bars. A
+ * into COMFORT, CONTROLS, AUDIO and MENU & SCREEN; its RECENTRE and QUIT,
+ * with RESUME, are on every page now, in the panel's top bar. A
  * page's lock is a bit by this order (vr_page_locks2; page_locks_from_old). */
 enum { P_GAME, P_CONTROLS, P_GUN, P_HUD, P_PERF, P_AUDIO, P_SCREEN, P_PLAY, P_TITLE, P_TITLE2, P_TITLE3,
        P_TITLE4, P_NET, P_SAVES, P_ABOUT, P_TESTS, P_COUNT };
@@ -1436,22 +1436,6 @@ static const char *const k_page_names[P_COUNT] = {
     [P_PLAY] = "Rules", [P_TITLE] = "Extras", [P_TITLE2] = "Extras 2", [P_TITLE3] = "Extras 3",
     [P_TITLE4] = "Extras 4", [P_NET] = "Network", [P_SAVES] = "Saves", [P_ABOUT] = "About",
     [P_TESTS] = "Developer"
-};
-/* What each page holds, under its name. */
-static const char *const k_page_about[P_COUNT] = {
-    [P_GAME] = "How you turn, move and crouch. Pick what feels right before you play.",
-    [P_CONTROLS] = "Which hand holds the gun, what the buttons do, and how the controllers rumble.",
-    [P_GUN] = "Where the gun sits in your hand, how guns handle, and the scope.",
-    [P_HUD] = "The game's own displays, moved onto you: on the gun, on the wrist, and ahead.",
-    [P_PERF] = "How sharp the picture is against how hard the headset works. Start with a preset.",
-    [P_AUDIO] = "Volume, sound around you, and subtitles.",
-    [P_SCREEN] = "This menu's panel, and the big screen that menus, loading and cutscenes play on.",
-    [P_PLAY] = "The game's own rules.", [P_TITLE] = "The game's own extras.",
-    [P_TITLE2] = "The game's own extras.", [P_TITLE3] = "The game's own extras.",
-    [P_TITLE4] = "The game's own extras.", [P_NET] = "Play with others on your network.",
-    [P_SAVES] = "The game's saves on this headset: delete, restore, back up.",
-    [P_ABOUT] = "Which build this is, and when it was made.",
-    [P_TESTS] = "Tests, measurements and the renderer's experiments."
 };
 static const char *const k_group_names[3] = { "SETUP", "GAME", "INFO" };
 /* The group a page's tab is in: a heading on the rail above the first of each. */
@@ -1527,12 +1511,6 @@ static const char *page_name(int p)
 {
     int k = title_page_of(p);
     return k >= 0 && g_title_page[k][0] ? g_title_page[k] : k_page_names[p];
-}
-
-static const char *page_about(int p)
-{
-    int k = title_page_of(p);
-    return k >= 0 && g_title_page[k][0] ? g_title_page_about[k] : k_page_about[p];
 }
 
 /* Whether a page has a tab: the title's pages only once named; DEVELOPER
@@ -3272,8 +3250,8 @@ static int title_rate_row(void)
 /* A page's rows, in the order the stick walks them, and the heading above
  * each (sec, NULL where there is none): the rail of pages (I_PAGE); the bar
  * of page actions, which stays put as the sections scroll (PAGE LOCK, PAGE
- * DEFAULTS, QUIT GAME); the page's sections; and last the top bar's
- * RECENTRE, SCREENSHOT and RESUME (where the menu opens). Every page has the
+ * DEFAULTS); the page's sections; and last the top bar's RECENTRE, QUIT
+ * GAME and RESUME (where the menu opens). Every page has the
  * bars' rows, so nothing is on one page alone that should be on all. */
 static int page_items(int page, int *it, const char **sec)
 {
@@ -3288,7 +3266,7 @@ static int page_items(int page, int *it, const char **sec)
 #define HEAD(h) rl_head(&r, (h))
 #define ADD(i) rl_add(&r, (i))
     ADD(I_PAGE);
-    ADD(I_PAGE_LOCK); ADD(I_PAGE_DEFAULTS); ADD(I_QUIT);
+    ADD(I_PAGE_LOCK); ADD(I_PAGE_DEFAULTS);
     top = r.n;
     switch (page) {
     case P_GAME: {
@@ -3321,8 +3299,9 @@ static int page_items(int page, int *it, const char **sec)
         ADD(I_TWO_HAND); ADD(I_BREATH); ADD(I_LASER); ADD(I_FLICK); ADD(I_PUNCH); ADD(I_GUN_MELEE);
         ADD(I_SPREAD); ADD(I_GUN_SWAY); ADD(I_ARM_SWAY);
         rl_title_cards(&r, PLAY_AT + P_GUN, NULL);     /* the title's own: throwing, reloading */
-        HEAD("SCOPE");
-        ADD(I_SCOPE_SIZE); ADD(I_SCOPE_UP); ADD(I_SCOPE_BACK);
+        /* (The scope's lens rows -- SCOPE LENS, UP and BACK -- are off the
+         * page for now: the lens sits where the gun's eyepiece puts it.
+         * vr_lens_scale, vr_lens_up and vr_lens_back still apply.) */
         break;
     case P_HUD: {
         static const char *const own[] = { "AHEAD", NULL };
@@ -3447,7 +3426,7 @@ static int page_items(int page, int *it, const char **sec)
 #undef ADD
 #undef HEAD
     {
-        static const int bar[3] = { I_RECENTRE, I_SHOT, I_RESUME };
+        static const int bar[3] = { I_RECENTRE, I_QUIT, I_RESUME };
         int k;
         for (k = 0; k < 3; k++) {
             if (sec)
@@ -4057,7 +4036,7 @@ static const char *item_help(int item)
     case I_RESUME:      return "Closes the menu and goes back to the game, where it stopped. B does the same.";
     case I_PAGE_LOCK:   return "Stops this page's settings being changed by accident. While it is locked (amber) "
                                "nothing on the page changes and its buttons do nothing, but you can still turn "
-                               "the page, show more rows, recentre, take a screenshot or quit. Select it again "
+                               "the page, show more rows, recentre or quit. Select it again "
                                "to unlock. Each page has its own lock, kept from one session to the next.";
     case I_PAGE_DEFAULTS: return "Puts every setting on this page back to its default: as the game starts with "
                                  "nothing changed in this menu (the headset's own preset on GRAPHICS). Folded "
@@ -4597,7 +4576,7 @@ static void binds_reset(void)
 /* PAGE LOCK (so that a setting is not changed by accident, as heat haze
  * was): what a locked page still lets through -- turning the page, showing
  * its hidden rows, the lock itself, the buttons that change no setting
- * (RECENTRE, SCREENSHOT, and QUIT, which asks twice), and the pickers that
+ * (RECENTRE, and QUIT, which asks twice), and the pickers that
  * only choose which save is shown. No value changes and no other button
  * acts: PAGE DEFAULTS, the saves' DELETE and RESTORE, the presets' LOAD and
  * SAVE, the game's own buttons. */
@@ -5905,7 +5884,7 @@ void vr_core_menu_view(VrMenuView *out)
         return;
     }
     snprintf(out->title, sizeof out->title, "%s", page_name(S.menu_page));
-    snprintf(out->subtitle, sizeof out->subtitle, "%s", page_about(S.menu_page));
+    out->subtitle[0] = 0;               /* the page's name alone: no line on what it holds under it */
     {
         int p;
         for (p = 0, i = 0; p < P_COUNT && i < VR_MENU_TABS; p++) {
@@ -5929,8 +5908,8 @@ void vr_core_menu_view(VrMenuView *out)
             snprintf(out->section[i], sizeof out->section[0], "%s", sec[i][0] ? sec[i] : " ");
         out->kind[i] = it[i] == I_PAGE ? VR_ROW_TABS : item_picks(it[i]) ? VR_ROW_ITEM
                      : it[i] >= I_INFO ? VR_ROW_FIXED : VR_ROW_INFO;
-        out->place[i] = it[i] == I_RECENTRE || it[i] == I_SHOT || it[i] == I_RESUME ? VR_PLACE_TOP
-                      : it[i] == I_PAGE_LOCK || it[i] == I_PAGE_DEFAULTS || it[i] == I_QUIT ? VR_PLACE_ACTIONS
+        out->place[i] = it[i] == I_RECENTRE || it[i] == I_QUIT || it[i] == I_RESUME ? VR_PLACE_TOP
+                      : it[i] == I_PAGE_LOCK || it[i] == I_PAGE_DEFAULTS ? VR_PLACE_ACTIONS
                       : it[i] >= I_SEC_MORE && it[i] <= I_SEC_MORE_END ? VR_PLACE_MORE : VR_PLACE_SECTION;
         if (out->kind[i] == VR_ROW_FIXED)
             out->rgb[i] = 0x9AA0A8;
