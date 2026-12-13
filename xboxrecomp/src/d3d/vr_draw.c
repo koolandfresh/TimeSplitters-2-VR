@@ -1932,13 +1932,15 @@ static float menu_content(const VrMenuView *mv, float x0, float x1, float off, i
 }
 
 /* The controls along the foot: "key|what" pairs, two spaces apart, each key
- * in a box; from x, or ending at x when `right`. Their width back. */
+ * in a box; from x, or ending at x when `right`. Their width back, measured
+ * first either way (the left set's width was never measured, so the title's
+ * line between the two sets was centred over it). */
 static float menu_hints(int L, const char *p, float x, float cy, int right)
 {
     float w = 0.0f;
     int pass;
 
-    for (pass = right ? 0 : 1; pass < 2; pass++) {
+    for (pass = 0; pass < 2; pass++) {
         const char *q = p;
         float at = pass ? (right ? x - w : x) : 0.0f;
         while (*q) {

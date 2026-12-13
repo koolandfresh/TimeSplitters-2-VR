@@ -6801,7 +6801,7 @@ static int ts2_steady_world(void)
  * that draws without stepping. */
 static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
 {
-    int mode = ts2_steady_world(), paced = 0, held = 0, want = -1;
+    int mode = ts2_steady_world(), paced = 0, held = 0, clock = 0, want = -1;
     int rate = (int)(g_ts2_frame_rate + 0.5f);      /* the menu's choice, as it is now */
     double speed = ts2_play(TS2_PLAY_SPEED);        /* GAMEPLAY's GAME SPEED */
     uint32_t ticks;
@@ -6843,7 +6843,26 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
                             "the first\n", rate == TS2_RATE_STEADY ? "Steady 60" : "Auto");
             }
         }
-        if (!paced && !held)
+        /* Everything else in VR -- cutscenes above all, and the front end
+         * and the pause menu -- by the clock too, as held: the game's own
+         * count (vblanks since its last frame, never under one) on the
+         * headset's frame timing gave frames with no vblank gone by a tick
+         * anyway, so a story cutscene's picture ran ahead of its soundtrack,
+         * which plays in real time (58-64 ticks a second at 120 Hz in the
+         * headset's log, more at 72 and 90 Hz). Never under one tick, so the
+         * frames that cannot take 0 never get it, and at the game's own
+         * speed whatever GAME SPEED says (it is for play).
+         * RECOMP_TS2_CLOCK_SCENES=0 leaves them to the game's count. */
+        if (!paced && !held && ticks && xbox_vr_enabled()) {
+            static int on = -1;
+            if (on < 0) {
+                { const char *v = getenv("RECOMP_TS2_CLOCK_SCENES"); on = !(v && *v && strcmp(v, "0") == 0); }
+                fprintf(stderr, "[TS2] VR: cutscenes, menus and the pause menu stepped by the clock, 60 "
+                        "ticks a second: %s (RECOMP_TS2_CLOCK_SCENES)\n", on ? "on" : "off");
+            }
+            clock = on;
+        }
+        if (!paced && !held && !clock)
             ticks = 0;
         /* The runtime is told, frame by frame: while this keeps the world's
          * pace it shows each frame as soon as it is ready; otherwise (the
@@ -6870,8 +6889,10 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
      * count is vblanks, on a clock of its own beside the headset's, and
      * never under one: at the same rate the two can beat, a frame given
      * two ticks and the one after it one it was not owed. */
-    if ((paced || held) && ticks) {
+    if ((paced || held || clock) && ticks) {
         double now = ts2_wall_seconds();
+        if (clock)
+            speed = 1.0;
         if (!g_ts2_owed_on) {
             g_ts2_owed_on = 1;
             g_ts2_owed = 1.0;
@@ -6881,7 +6902,7 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
         g_ts2_owed_t = now;
         if (g_ts2_owed > 3.0)
             g_ts2_owed = 3.0;
-        if (held) {
+        if (held || clock) {
             want = (int)(g_ts2_owed + 0.5);
             /* Under one owed: a frame that only draws, when GAME SPEED is
              * slower than the game and the frame before stepped. */

@@ -3,6 +3,16 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.11
+
+- Story cutscenes keep in step with their sound. In VR the picture was
+  stepped by the game's own frame count, which ran fast against the
+  headset's timing (worst at 72 and 90 Hz), so it drifted ahead of the
+  soundtrack. Cutscenes, the front end and the pause menu are now stepped
+  60 times a second by the clock, as gameplay already was.
+- The VR menu's "Update available" notice is placed between the controls
+  along the foot instead of over them.
+
 ## 1.1.10
 
 - The Minigun's rod under the barrels and its ammo feed are closed, as are
