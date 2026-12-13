@@ -35,6 +35,13 @@ int  xbox_D3D8DeviceSide(void);
 int  xbox_D3D8DeviceThreadOn(void);
 #define VR_DEVICE_RUN(fn, args) xbox_D3D8DeviceRun((fn), &(args), sizeof (args))
 
+/* AMBIENT OCCLUSION is taken out for now: no row on the GRAPHICS page, never
+ * drawn in play, neither a governor step nor a MEASURE SETTINGS step,
+ * whatever a kept vr_ao or a preset says (the kept value stays in
+ * vr_menu.conf for when it returns). RECOMP_VR_AO_TEST still draws it, for
+ * research. */
+#define VR_AO_REMOVED 1
+
 #define WHEEL_HOLD_S     0.35       /* A held this long opens the wheel */
 #define WHEEL_DEAD       0.5        /* stick radius before it points */
 #define WHEEL_HYST_DEG   6.0        /* past a wedge's edge before leaving it */
@@ -239,6 +246,15 @@ static struct VrCoreState {
     int     sight;                      /* xbox_vr_set_scope_sight: XBOX_VR_SIGHT_* */
     int     muzzle_set;                 /* xbox_vr_set_scope_muzzle */
     float   muzzle[3];
+    /* The guns as the title animates them, for the laser (vr_core_laser):
+     * each hand's root draw's model-view this frame, the one where it rests
+     * (xbox_vr_set_gun_rest), and the move from there, kept twice so the
+     * laser reads a whole one: [copy][hand]. */
+    float   gun_mv[2][16];
+    float   gun_rest_mv[2][16];
+    int     gun_rest_told, gun_at_rest, gun_rest_known[2], gun_rest_weapon;
+    double  gun_delta[2][2][16];
+    volatile int gun_delta_i, gun_delta_ok[2];
     int     spread;                     /* XBOX_VR_SPREAD_* (the GUN page) */
     float   eyepiece[3], eyepiece_w;
     double  lens_scale, lens_up, lens_back;     /* the menu's: of the eyepiece's width; metres */
@@ -2135,7 +2151,7 @@ void vr_core_log_settings(const char *when)
             lvl[S.gpu_level >= 0 && S.gpu_level <= 4 ? S.gpu_level : 4], S.aniso, fov[S.foveation & 3],
             off3[S.supersample >= 0 && S.supersample <= 2 ? S.supersample : 0],
             off3[S.sharpen >= 0 && S.sharpen <= 2 ? S.sharpen : 0], S.glows_on, S.own_lights,
-            S.light_pools, S.light_shadows, ao[S.ao >= 0 && S.ao <= 2 ? S.ao : 0],
+            S.light_pools, S.light_shadows, VR_AO_REMOVED ? "removed" : ao[S.ao >= 0 && S.ao <= 2 ? S.ao : 0],
             haze[S.haze >= 0 && S.haze <= 2 ? S.haze : 1], S.lights_half);
 }
 
@@ -2220,7 +2236,7 @@ int vr_core_shed_next(int shed)
 
     if (!(shed & VR_SHED_SHADOWS) && S.light_shadows && pools)
         return VR_SHED_SHADOWS;
-    if (!(shed & VR_SHED_AO) && S.ao > 0)
+    if (!VR_AO_REMOVED && !(shed & VR_SHED_AO) && S.ao > 0)
         return VR_SHED_AO;
     if (pools)
         return VR_SHED_POOLS;
@@ -2373,7 +2389,7 @@ int xbox_vr_ao(void)
     }
     if (test > 0)
         return test > 2 ? 2 : test;
-    if (g_shed & VR_SHED_AO)
+    if (VR_AO_REMOVED || (g_shed & VR_SHED_AO))
         return 0;
     return S.mode == XBOX_VR_MODE_STEREO && S.ao > 0 ? (S.ao > 2 ? 2 : S.ao) : 0;
 }
@@ -3363,7 +3379,9 @@ static int page_items(int page, int *it, const char **sec)
         HEAD("SHARPNESS");
         ADD(I_EYE_RES); ADD(I_MSAA); ADD(I_ANISO); ADD(I_FOVEATION); ADD(I_SUPERSAMPLE); ADD(I_SHARPEN);
         HEAD("LIGHTING");
-        ADD(I_OWN_LIGHTS); ADD(I_GLOWS); ADD(I_LIGHT_POOLS); ADD(I_LIGHT_SHADOWS); ADD(I_AO);
+        ADD(I_OWN_LIGHTS); ADD(I_GLOWS); ADD(I_LIGHT_POOLS); ADD(I_LIGHT_SHADOWS);
+        if (!VR_AO_REMOVED)
+            ADD(I_AO);
         HEAD("PICTURE");
         ADD(I_VIS_PRESET); ADD(I_VIS_BRIGHT); ADD(I_VIS_GAMMA); ADD(I_VIS_CONTRAST); ADD(I_VIS_COLOUR);
         ADD(I_VIS_WARMTH); ADD(I_HAZE);
@@ -4183,7 +4201,7 @@ static const char *item_help(int item)
     case I_DEVICE_THREAD: return "The work of turning the game's draws into the renderer's, on a processor core "
                                  "of its own beside the game's: for levels with many players. On by default "
                                  "on a Quest. Takes effect the next time the game is started.";
-    case I_LIGHTS_HALF: return "Light pools, shadows and ambient occlusion worked out at half the size, then put "
+    case I_LIGHTS_HALF: return "Light pools and shadows worked out at half the size, then put "
                                "on the picture: much less work for the GPU. Off: worked out at the full "
                                "size, a little crisper round what stands in front of a lit wall.";
     case I_PERF_EYES: case I_PERF_TIME: case I_PERF_RATE:
@@ -6460,8 +6478,6 @@ static const struct { const char *name; int field, value; } k_meas[] = {
     { "foveation high",         MF_FOV,     3 },
     { "light pools off",        MF_POOLS,   0 },
     { "light shadows off",      MF_SHADOWS, 0 },
-    { "ambient occlusion off",  MF_AO,      0 },
-    { "ambient occlusion high", MF_AO,      2 },
     { "light glows off",        MF_GLOWS,   0 },
     { "lights: the game's",     MF_OWN,     0 },
     { "sharpening quality",     MF_SHARPEN, 2 },
@@ -8231,6 +8247,109 @@ unsigned vr_core_hud_pieces(VrHudPiece out[])
     return placed;
 }
 
+/* The laser follows the gun as the title moves it about the hand (a
+ * reload's dip and its way back up, a draw, a shot's kick), as the gun's
+ * model is drawn: the gun hand's root draw's model-view this frame against
+ * the one where the title says the gun rests (xbox_vr_set_gun_rest), as one
+ * move in the title's camera space, applied to the muzzle and a point ahead
+ * of it before they go to the hand. Before, the beam left from the muzzle
+ * where the gun rests along the controller's aim whatever the gun did, and
+ * a reload left it pointing ahead of a gun turned down. A move of more than
+ * half a metre is not one this knows: none. RECOMP_VR_LASER_FOLLOWS_GUN=0:
+ * as before. */
+static void set_gun_rest_run(const void *p)
+{
+    const VrSetArgs *a = (const VrSetArgs *)p;
+
+    if (a->i[1] != S.gun_rest_weapon) {
+        S.gun_rest_weapon = a->i[1];
+        S.gun_rest_known[0] = S.gun_rest_known[1] = 0;
+    }
+    S.gun_rest_told = 1;
+    S.gun_at_rest = a->i[0];
+}
+
+void xbox_vr_set_gun_rest(int at_rest, int weapon)
+{
+    VrSetArgs a;
+
+    memset(&a, 0, sizeof a);
+    a.i[0] = at_rest;
+    a.i[1] = weapon;
+    VR_DEVICE_RUN(set_gun_rest_run, a);
+}
+
+static int laser_follows_gun(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = recomp_config_bool("RECOMP_VR_LASER_FOLLOWS_GUN", "vr_laser_follows_gun", 1);
+        fprintf(stderr, "[VR] the laser follows the gun as the title moves it (a reload, a draw): %s "
+                "(RECOMP_VR_LASER_FOLLOWS_GUN)\n", on ? "on" : "off");
+    }
+    return on;
+}
+
+/* One hand's move from where its gun rests, into copy `i`; 0 when there
+ * is none to give. The title says when the gun hand's gun rests; a pair's
+ * guns rest together (the second gun of a pair reloads with the first), so
+ * each hand's rest is taken then from its own draw. */
+static int gun_delta_hand(int hand, int i)
+{
+    VrM4 now, rest, inv, d;
+    double u = S.upm > 0.0 ? S.upm : 1.0;
+    int k;
+
+    if (!S.anchored[hand])
+        return 0;
+    if (S.gun_at_rest) {
+        memcpy(S.gun_rest_mv[hand], S.gun_mv[hand], sizeof S.gun_rest_mv[hand]);
+        S.gun_rest_known[hand] = 1;
+    }
+    if (!S.gun_rest_known[hand])
+        return 0;
+    m4_from_rows(&now, S.gun_mv[hand]);
+    m4_from_rows(&rest, S.gun_rest_mv[hand]);
+    if (!m4_inverse(&rest, &inv))
+        return 0;
+    d = m4_mul(&now, &inv);
+    if (!(d.m[0][3] * d.m[0][3] + d.m[1][3] * d.m[1][3] + d.m[2][3] * d.m[2][3] < 0.25 * u * u)) {
+        static int said;
+        if (said++ < 4)
+            fprintf(stderr, "[VR] the %s gun moved %.2f m from where it rests: the laser not moved with it\n",
+                    hand ? "right" : "left",
+                    sqrt(d.m[0][3] * d.m[0][3] + d.m[1][3] * d.m[1][3] + d.m[2][3] * d.m[2][3]) / u);
+        return 0;
+    }
+    for (k = 0; k < 16; k++)
+        S.gun_delta[i][hand][k] = d.m[k / 4][k % 4];
+    return 1;
+}
+
+/* At the end of a title frame, from its gun draws (vr_core_eye_clip): both
+ * hands, so the second gun of a pair's beam follows its own gun. */
+static void gun_delta_frame(void)
+{
+    int i = S.gun_delta_i ^ 1, ok[2] = { 0, 0 }, h;
+
+    if (S.gun_rest_told)
+        for (h = 0; h < 2; h++)
+            ok[h] = gun_delta_hand(h, i);
+    S.gun_delta_ok[0] = S.gun_delta_ok[1] = 0;
+    S.gun_delta_i = i;
+    S.gun_delta_ok[0] = ok[0];
+    S.gun_delta_ok[1] = ok[1];
+}
+
+static void gun_delta_apply(const double *d, const float in[3], float out[3])
+{
+    int k;
+
+    for (k = 0; k < 3; k++)
+        out[k] = (float)(d[k * 4] * in[0] + d[k * 4 + 1] * in[1] + d[k * 4 + 2] * in[2] + d[k * 4 + 3]);
+}
+
 /* The laser sight: from the gun's muzzle along its aim, in the room's space
  * (metres), while it is on and a gun is held in stereo play. Beam 0 is the
  * gun hand's; beam 1 the off hand's, while it holds the second gun of a
@@ -8256,6 +8375,27 @@ int vr_core_laser(int beam, VrV3 *from, VrV3 *to)
         in[0] = beam ? -S.muzzle[0] : S.muzzle[0]; in[1] = S.muzzle[1]; in[2] = S.muzzle[2];
         if (xbox_vr_gun_point(hand, in, out))
             a = pose_apply(S.cam, v3(out[0] / u, out[1] / u, out[2] / u * s));
+        /* Moved and turned as its own gun is (gun_delta_frame): the gun
+         * hand's, or the second gun of a pair's. */
+        if (S.gun_delta_ok[hand] && laser_follows_gun()) {
+            double d[16];
+            float ahead[3], p0[3], p1[3], o0[3], o1[3];
+            memcpy(d, S.gun_delta[S.gun_delta_i][hand], sizeof d);
+            ahead[0] = in[0];
+            ahead[1] = in[1];
+            ahead[2] = in[2] + (float)((S.flip_z ? 1.0 : -1.0) * u);   /* the camera's forward */
+            gun_delta_apply(d, in, p0);
+            gun_delta_apply(d, ahead, p1);
+            if (xbox_vr_gun_point(hand, p0, o0) && xbox_vr_gun_point(hand, p1, o1)) {
+                VrV3 a0 = pose_apply(S.cam, v3(o0[0] / u, o0[1] / u, o0[2] / u * s));
+                VrV3 a1 = pose_apply(S.cam, v3(o1[0] / u, o1[1] / u, o1[2] / u * s));
+                VrV3 dir = v3_sub(a1, a0);
+                if (v3_len(dir) > 1e-6) {
+                    a = a0;
+                    f = v3_norm(dir);
+                }
+            }
+        }
     }
     *from = a;
     *to = v3_add(a, v3_scale(f, 8.0));
@@ -8706,6 +8846,7 @@ int vr_core_eye_clip(const float *proj_rows, int kind, const float *mv_rows, flo
         if (mv_rows && !S.anchored[hand] && S.draw_tag != XBOX_VR_TAG_GUN_LEFT_PART &&
             S.draw_tag != XBOX_VR_TAG_GUN_RIGHT_PART) {
             S.anchored[hand] = 1;
+            memcpy(S.gun_mv[hand], mv_rows, sizeof S.gun_mv[hand]);
             vr_core_auto_gun_anchor(hand, mv_rows);
         }
         S.gun_draws[hand]++;
@@ -8775,6 +8916,7 @@ void vr_core_eye_frame(void)
     }
     S.n_nears = 0;
     S.n_scales = 0;
+    gun_delta_frame();
     S.anchored[0] = S.anchored[1] = 0;
     S.two_guns_prev = S.anchor_fresh[0] && S.anchor_fresh[1];
     S.anchor_fresh_any = S.anchor_fresh[0] || S.anchor_fresh[1];

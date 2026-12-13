@@ -37,7 +37,21 @@ static struct {
     RhiDepthState  *depth;
     RhiRasterState *raster;
     unsigned long   copies, skipped;
+    unsigned long   corner_left;    /* copies made with the lights left queued */
 } g;
+
+/* Whether a copy of the screen draws the queued lights first (below):
+ * RECOMP_D3D8_LIGHTS_AT_COPY=1 only. */
+static int lights_at_copy(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *v = getenv("RECOMP_D3D8_LIGHTS_AT_COPY");
+        on = v && *v == '1';
+    }
+    return on;
+}
 
 /* Source pixel = destination pixel * scale + offset. Scale is one when the
  * sizes agree, which they do whenever a title reads back its whole screen;
@@ -460,7 +474,19 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
         g.skipped++;
         return S_OK;
     }
-    d3d8_lights_flush("a screen copy");   /* lights late: the copy has them, as before */
+    /* Lights late, and left queued at a copy of the screen: drawn later,
+     * over what the copy is drawn back as. Drawn here, before the
+     * first-person gun, they broke the eyes' pass in two: the gun drawn
+     * after the lights took a pass of its own that loads both eyes' colour
+     * and depth again -- TimeSplitters 2's Ice Station copies its whole
+     * screen for an effect several times a frame, 0.3-1.7 ms of the GPU a
+     * title frame. A heat haze still draws them first (d3d8_haze.c).
+     * RECOMP_D3D8_LIGHTS_AT_COPY=1: drawn at every copy, into it. */
+    if (lights_at_copy())
+        d3d8_lights_flush("a screen copy");
+    else if (!g.corner_left++)
+        fprintf(stderr, "[D3D8] lights: left queued at a copy of the screen, drawn later "
+                "(RECOMP_D3D8_LIGHTS_AT_COPY=1: drawn into the copy)\n");
 
     dst_image = tex->image;
     if (!tex->copy_rtv) {

@@ -674,6 +674,10 @@ int  xbox_vr_files_remove(const char *path);
  * not in VR, and its size there: the gun is moved from that spot onto the
  * hand. Title units. */
 void xbox_vr_set_gun_anchor(int hand, float x, float y, float z);
+/* Whether the gun hand's gun rests where the title holds it (not in a
+ * reload, a draw, a put-away or a shot's kick), each title frame, and which
+ * weapon it is: the laser follows the gun's moves from there. */
+void xbox_vr_set_gun_rest(int at_rest, int weapon);
 /* The title's own size for the gun in `hand`, times the GUN page's GUN SIZE
  * (a weapon whose model is drawn too large in the hand): 1 as drawn. Its
  * muzzle, shots, laser and ammo counter go with it. */

@@ -170,8 +170,20 @@ static void screen_inset_run(const void *arg)
     static int said;
     int on = *(const int *)arg;
 
-    if (on)
-        d3d8_lights_flush("the screen's inset");   /* lights late: not on the view it copies out */
+    /* Lights late: not on the view it copies out. Left queued now: drawn
+     * later, they come after the copy all the same, and drawn here they
+     * landed before the gun and split the eyes' pass (d3d8_screencopy.c,
+     * copy_to_texture). An inset that clears still draws them at its clear.
+     * RECOMP_D3D8_LIGHTS_AT_COPY=1: drawn here again. */
+    if (on) {
+        static int old = -1;
+        if (old < 0) {
+            const char *v = getenv("RECOMP_D3D8_LIGHTS_AT_COPY");
+            old = v && *v == '1';
+        }
+        if (old)
+            d3d8_lights_flush("the screen's inset");
+    }
     g_screen_inset += on ? 1 : -1;
     if (g_screen_inset < 0)
         g_screen_inset = 0;
@@ -655,8 +667,11 @@ static void vr_scene_laser(void)
     xbox_vr_scene_laser(s->rhi_default_rtv, g_auto_ds->dsv, act_w(), act_h());
 }
 
+static void fs_trace_frame_end(void);
+
 static void present_resolve(void)
 {
+    fs_trace_frame_end();
     vr_scene_laser();
     d3d8_lights_flush("the present");   /* lights late: the last moment the frame allows */
     if (g_late_trace_n > 0)
@@ -4293,9 +4308,53 @@ static void hud_layer_fade(int indexed, uint32_t n, uint32_t first, int32_t base
     rhi_side(0);
 }
 
+/* For a few frames when the title asks (xbox_D3D8TraceFullScreen:
+ * TimeSplitters 2 at a death and as the level's end screen opens), each draw
+ * over the whole screen and how it went: the eyes, the HUD's layer, the
+ * fade the layer takes too; its blend, what it writes, its texture and
+ * texture factor. For a flash nobody has found in the values the title
+ * draws with. */
+static volatile int g_fs_trace;
+static unsigned g_fs_trace_frame, g_fs_trace_lines;
+
+void xbox_D3D8TraceFullScreen(int frames)
+{
+    g_fs_trace_frame = 0;
+    g_fs_trace = frames;
+}
+
+static void fs_trace_draw(int piece)
+{
+    const DWORD *rs;
+
+    if (g_fs_trace <= 0 || !g_vr_2d_known || !g_vr_2d_full || g_fs_trace_lines >= 600 ||
+        !(rs = d3d8_GetRenderStates()))
+        return;
+    g_fs_trace_lines++;
+    fprintf(stderr, "[D3D8] full screen +%u: %s, placement %d; blend %lu %lu-%lu op %lu, alpha "
+            "test %lu, colour write %lX, z %lu/%lu; texture %s, factor %08lX, haze %lu\n",
+            g_fs_trace_frame, piece >= 0 ? "on the HUD's layer" : piece == -2 ? "the eyes, and over the HUD's layer"
+            : "the eyes", (int)g_2d_placement, (unsigned long)rs[D3DRS_ALPHABLENDENABLE],
+            (unsigned long)rs[D3DRS_SRCBLEND], (unsigned long)rs[D3DRS_DESTBLEND],
+            (unsigned long)rs[D3DRS_BLENDOP], (unsigned long)rs[D3DRS_ALPHATESTENABLE],
+            (unsigned long)rs[D3DRS_COLORWRITEENABLE], (unsigned long)rs[D3DRS_ZENABLE],
+            (unsigned long)rs[D3DRS_ZWRITEENABLE], g_cur_textures[0] ? "yes" : "none",
+            (unsigned long)rs[D3DRS_TEXTUREFACTOR], (unsigned long)g_vr_haze_stages);
+}
+
+static void fs_trace_frame_end(void)
+{
+    if (g_fs_trace > 0) {
+        g_fs_trace--;
+        g_fs_trace_frame++;
+    }
+}
+
 static void vr_draw_now(int indexed, uint32_t n, uint32_t first, int32_t base)
 {
     int piece = vr_eyes_for_draw();
+
+    fs_trace_draw(piece);
 
     if (piece >= 0) {
         hud_layer_draw(piece, indexed, n, first, base);

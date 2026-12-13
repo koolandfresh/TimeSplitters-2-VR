@@ -656,7 +656,7 @@ static int32_t soft_rolloff(const Ds3dBuffer *b, float distance, int32_t xdk)
  * The answer glides in hle_ds3d_mix. A voice not heard for OCC_IDLE_MS
  * takes a new answer at once (nothing is playing to jump), so a sound that
  * starts behind a wall starts muffled. */
-#define OCC_EVERY_MS      100u
+#define OCC_EVERY_MS      250u   /* the answer glides over 200 ms anyway */
 #define OCC_IDLE_EVERY_MS 500u
 #define OCC_IDLE_MS       300u
 #define OCC_BUDGET        8u
@@ -668,6 +668,8 @@ static uint64_t g_occ_window;
 static uint32_t g_occ_used, g_occ_next;
 /* For the five-second line: answers had, and how many found something. */
 static uint32_t g_occ_asked, g_occ_found;
+/* ... and the time the title's function took, on the title's thread. */
+static double g_occ_ms, g_occ_worst_ms;
 static RECOMP_TLS int t_occ_inside;      /* in the title's function: no asking again */
 
 static int occlusion_on(void)
@@ -773,15 +775,27 @@ static void occlusion_poll(uint32_t only)
     {
         struct recomp_cpu saved = g_cpu;
         uint32_t ltcg = g_hle_ltcg_nargs;
+        LARGE_INTEGER t0, t1, f;
         g_hle_ltcg_nargs = 0;
         t_occ_inside = 1;
+        QueryPerformanceCounter(&t0);
         for (i = 0; i < n; i++) {
             float o = fn(ask[i].src, lis);
             got[i] = o > 0.0f ? (o < 1.0f ? o : 1.0f) : 0.0f;     /* NaN: clear */
         }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&f);
         t_occ_inside = 0;
         g_hle_ltcg_nargs = ltcg;
         g_cpu = saved;
+        if (f.QuadPart > 0) {
+            double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+            lock();
+            g_occ_ms += ms;
+            if (ms > g_occ_worst_ms)
+                g_occ_worst_ms = ms;
+            unlock();
+        }
     }
 
     now = GetTickCount64();
@@ -1166,11 +1180,15 @@ void hle_ds3d_service(void)
     /* Occlusion's line, every five seconds while there is something to say. */
     if (now - summary_ms >= 5000u) {
         uint32_t asked, found, muffled = 0, full = 0, i;
+        double took, worst;
         summary_ms = now;
         lock();
         asked = g_occ_asked;
         found = g_occ_found;
+        took = g_occ_ms;
+        worst = g_occ_worst_ms;
         g_occ_asked = g_occ_found = 0;
+        g_occ_ms = g_occ_worst_ms = 0.0;
         if (g_occ_fn)
             for (i = 0; i < VOICES; i++)
                 if (g_voices[i].key && g_voices[i].occ_now > 0.05f) {
@@ -1181,7 +1199,9 @@ void hle_ds3d_service(void)
         unlock();
         if (asked || muffled)
             fprintf(stderr, "[DS3D] occlusion: %u asked in 5 s, %u found something in the way; "
-                    "%u voices muffled now (%u fully)\n", asked, found, muffled, full);
+                    "%u voices muffled now (%u fully); the title's answers took %.1f ms on its "
+                    "thread (%.2f ms a second, the most at once %.2f ms)\n", asked, found, muffled,
+                    full, took, took / 5.0, worst);
     }
 }
 

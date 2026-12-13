@@ -743,6 +743,24 @@ const uint32_t k_ts2_dead_mode = 0x004AD810u;
  * it, by the player's number at player+4); the end screen is opened by
  * sub_000D2490. */
 const uint32_t k_ts2_level_end[3] = { 0x004AD6A4u, 0x004AE69Cu, 0x7ACu };
+/* The screen effects (ts2_fade_trace): the per-view records at 0x365398,
+ * 0x94 bytes each, the one in use by [[0x4B2F60]+0x214] (sub_000C9F10);
+ * cleared every tick (sub_000CB320) and drawn at the frame's end
+ * (sub_000CB930): +0x28..+0x34 the blended colour B, G, R, A (the level's
+ * end turns it red, its alpha the level-state timer at 0x4AD698 over the
+ * end's length, in sub_001463D0), +0x38..+0x40 an added colour, +0x18 and
+ * +0x24 two grey flashes. */
+const uint32_t k_ts2_screen_fx[4] = { 0x00365398u, 0x94u, 0x004B2F60u, 0x004AD698u };
+/* The game's mode bits, bit 1 Arcade (not Story), as the radar's test reads
+ * them (k_ts2_vr_hud's wrist note). */
+const uint32_t k_ts2_mode_bits = 0x004AD818u;
+/* VR: the effects pass's coloured rectangle over the view, sub_000CA4E0(mode,
+ * b, g, r, a), called twice by sub_000CB930 (the blended and the added
+ * colour): a quad at z 1.0 reserved in the 2D batch (sub_001C8E35) by
+ * sub_001B7430 and drawn when the batch is flushed (sub_001C98AF). In a
+ * Story death it is left out in VR while red (ts2_vr_fade_rect). */
+extern void sub_000CA4E0_gen(void);
+void sub_000CA4E0(void) { ts2_vr_fade_rect(sub_000CA4E0_gen); }
 /* VR: MapMaker's cursor moved by the stick, once a frame (k_ts2_vr_cursor). */
 extern void sub_00086E80_gen(void);
 void sub_00086E80(void) { ts2_vr_cursor_move(sub_00086E80_gen); }

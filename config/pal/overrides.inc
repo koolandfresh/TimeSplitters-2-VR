@@ -374,6 +374,9 @@ const uint32_t k_ts2_dead_skip = 0;
 const uint32_t k_ts2_dead_mode = 0;
 /* VR: the level's end screen (ts2_vr_level_end_screen): not found in this release. */
 const uint32_t k_ts2_level_end[3] = { 0, 0, 0 };
+/* The screen effects (ts2_fade_trace): not found in this release. */
+const uint32_t k_ts2_screen_fx[4] = { 0, 0, 0, 0 };
+const uint32_t k_ts2_mode_bits = 0;
 /* The menus' header logo's call to the quad drawer (ts2_ui_logo_quad): not
  * found in this release, so the header's logo is drawn as the game does. */
 const uint32_t k_ts2_menu_logo_site = 0;

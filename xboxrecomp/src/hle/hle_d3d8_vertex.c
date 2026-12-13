@@ -1475,6 +1475,7 @@ static struct {
     int said, said_layout;
 } g_gun_faces[GUN_FACES_MAX];
 static unsigned g_gun_faces_n;
+static uint32_t g_gun_faces_gen;     /* changes whenever an entry is added (the hits' cache) */
 
 void xbox_vr_add_gun_faces(uint32_t key_fnv, uint32_t key_count, uint16_t head0, uint16_t head1,
                            uint16_t head2, uint32_t flags, const uint16_t *faces, uint32_t count)
@@ -1499,6 +1500,7 @@ void xbox_vr_add_gun_faces(uint32_t key_fnv, uint32_t key_count, uint16_t head0,
     g_gun_faces[g_gun_faces_n].lo = lo;
     g_gun_faces[g_gun_faces_n].hi = hi;
     g_gun_faces_n++;
+    g_gun_faces_gen++;
 }
 
 void xbox_vr_add_gun_mesh(uint32_t key_fnv, uint32_t key_count, uint16_t head0, uint16_t head1,
@@ -1538,6 +1540,7 @@ void xbox_vr_add_gun_mesh(uint32_t key_fnv, uint32_t key_count, uint16_t head0, 
     g_gun_faces[g_gun_faces_n].pos_reg = pos_reg;
     g_gun_faces[g_gun_faces_n].uv_reg = uv_reg;
     g_gun_faces_n++;
+    g_gun_faces_gen++;
 }
 
 /* A mesh entry's draw: `off` is what the title added to its model's indices.
@@ -1654,33 +1657,33 @@ static void gun_draw_note(int tag, uint32_t xpt, uint32_t count, const uint16_t 
         fprintf(stderr, "[VR] gun draw: 256 noted, no more\n");
 }
 
-/* After a draw of `count` indices at `idx`: the faces keyed by any list in
- * it, if it is a gun's triangle list. `pushed`: the draw was gathered from
- * pushed arrays (no base vertex), as its own draw was. */
-static void gun_faces_after(uint32_t xpt, uint32_t count, const uint16_t *idx, int pushed)
-{
-    uint32_t i, k, p;
-    int tag = xbox_vr_draw_tag();
+/* Where a draw holds a key: the entry, the triangle it starts at, and the
+ * offset the title added to the model's indices there. */
+typedef struct {
+    uint16_t k;
+    uint32_t p;
+    int32_t off;
+} GunFaceHit;
 
-    if (tag < XBOX_VR_TAG_GUN_RIGHT || tag > XBOX_VR_TAG_GUN_LEFT_PART)
-        return;
-    gun_draw_note(tag, xpt, count, idx);
-    if (!g_gun_faces_n || xpt != 5u)            /* Xbox D3DPT_TRIANGLELIST */
-        return;
+#define GUN_HITS_MAX 16
+
+/* Every key in a triangle list of `count` indices, in the order they are
+ * drawn: each entry in turn, each place in the draw, past a copy once
+ * found. Returns how many, up to `max`; more than `max` gives max + 1. */
+static unsigned gun_faces_scan(uint32_t count, const uint16_t *idx, GunFaceHit *hits, unsigned max)
+{
+    uint32_t k, p;
+    unsigned n = 0;
+
     for (k = 0; k < g_gun_faces_n; k++) {
-        const uint16_t *f = g_gun_faces[k].faces;
         const uint16_t *head = g_gun_faces[k].head;
-        uint32_t n = g_gun_faces[k].count, kc = g_gun_faces[k].key_count;
+        uint32_t kc = g_gun_faces[k].key_count;
         uint16_t d1 = (uint16_t)(head[1] - head[0]), d2 = (uint16_t)(head[2] - head[0]);
-        int dark = (g_gun_faces[k].flags & XBOX_VR_GUN_FACES_DARK) != 0;
 
         if (kc > count || (kc != count && (g_gun_faces[k].flags & XBOX_VR_GUN_FACES_WHOLE_DRAW)))
             continue;
         for (p = 0; p + kc <= count; p += 3u) {
             int32_t off = (int32_t)idx[p] - (int32_t)head[0];
-            uint32_t lo = g_gun_faces[k].lo + (uint32_t)off, hi = g_gun_faces[k].hi + (uint32_t)off;
-            uint32_t stride;
-            uint16_t *moved;
 
             if ((uint16_t)(idx[p + 1] - idx[p]) != d1 || (uint16_t)(idx[p + 2] - idx[p]) != d2)
                 continue;
@@ -1688,54 +1691,150 @@ static void gun_faces_after(uint32_t xpt, uint32_t count, const uint16_t *idx, i
                 continue;
             if ((int32_t)g_gun_faces[k].lo + off < 0 || (int32_t)g_gun_faces[k].hi + off > 0xFFFF)
                 continue;
-            if (!g_gun_faces[k].said) {
-                g_gun_faces[k].said = 1;
-                fprintf(stderr, "[VR] gun faces: %u triangles drawn with a gun's draw "
-                        "(key %08X/%u, at index %u of %u, offset %d)\n", n / 3u,
-                        g_gun_faces[k].key_fnv, kc, p, count, off);
-            }
-            if (g_gun_faces[k].verts) {
-                /* Its own vertices: from the title's buffer only (pushed arrays
-                 * have no one vertex to copy). */
-                if (!pushed && (!dark || hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 1))) {
-                    gun_mesh_draw(k, xpt, off);
-                    if (dark)
-                        hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 0);
-                }
-                p += kc - 3u;
-                continue;
-            }
-            moved = malloc((size_t)n * sizeof *moved);
-            if (!moved)
-                return;
-            if (dark && !hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 1)) {
-                free(moved);            /* no black without the title's states: not drawn */
-                continue;
-            }
-            if (pushed) {
-                uint8_t *gathered = push_gather(lo, hi + 1u - lo, &stride);
-
-                if (gathered) {
-                    for (i = 0; i < n; i++)
-                        moved[i] = (uint16_t)((uint32_t)f[i] + (uint32_t)off - lo);
-                    hle_d3d8_shadow_draw_indexed(xpt, n, moved, gathered, stride, 0);
-                }
-                free(gathered);
-            } else {
-                const void *verts = stream0_vertices(g_base_vertex, hi + 1u, &stride);
-
-                if (verts) {
-                    for (i = 0; i < n; i++)
-                        moved[i] = (uint16_t)((uint32_t)f[i] + (uint32_t)off);
-                    hle_d3d8_shadow_set_first_vertex(g_base_vertex);
-                    hle_d3d8_shadow_draw_indexed(xpt, n, moved, verts, stride, 1);
-                }
-            }
-            if (dark)
-                hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 0);
-            free(moved);
+            if (n >= max)
+                return max + 1u;
+            hits[n].k = (uint16_t)k;
+            hits[n].p = p;
+            hits[n].off = off;
+            n++;
             p += kc - 3u;                       /* past this copy of the list */
         }
+    }
+    return n;
+}
+
+/* The scan's answer for a draw seen before. The same gun sends the same
+ * indices every frame, and looking for every key at every triangle of a
+ * 1215-index draw was 8% of the headset's CPU in Ice Station (a profile):
+ * now once per distinct draw, then a hash of its indices to find it again.
+ * Keyed by that hash, the count and the registry's generation; a draw with
+ * more than GUN_HITS_MAX keys is scanned every time.
+ * RECOMP_VR_GUN_HIT_CACHE=0 scans every draw as before. */
+#define GUN_HIT_CACHE 64
+static struct {
+    uint32_t h, count, gen;
+    unsigned n;
+    int used;
+    GunFaceHit hits[GUN_HITS_MAX];
+} g_gun_hit_cache[GUN_HIT_CACHE];
+
+static unsigned gun_faces_find(uint32_t count, const uint16_t *idx, GunFaceHit *hits)
+{
+    static int on = -1;
+    static unsigned long looked, found;
+    uint32_t h;
+    unsigned n, slot;
+
+    if (on < 0) {
+        const char *v = getenv("RECOMP_VR_GUN_HIT_CACHE");
+        on = !(v && v[0] == '0');
+    }
+    if (!on)
+        return gun_faces_scan(count, idx, hits, GUN_HITS_MAX);
+    h = gun_faces_hash(idx, count, 0);
+    slot = (h ^ count) % GUN_HIT_CACHE;
+    looked++;
+    if (g_gun_hit_cache[slot].used && g_gun_hit_cache[slot].h == h &&
+        g_gun_hit_cache[slot].count == count && g_gun_hit_cache[slot].gen == g_gun_faces_gen) {
+        found++;
+        if (looked % 200000u == 0)
+            fprintf(stderr, "[VR] gun faces: %lu of %lu gun draws answered from the cache\n",
+                    found, looked);
+        n = g_gun_hit_cache[slot].n;
+        memcpy(hits, g_gun_hit_cache[slot].hits, n * sizeof *hits);
+        return n;
+    }
+    n = gun_faces_scan(count, idx, hits, GUN_HITS_MAX);
+    if (n <= GUN_HITS_MAX) {
+        g_gun_hit_cache[slot].h = h;
+        g_gun_hit_cache[slot].count = count;
+        g_gun_hit_cache[slot].gen = g_gun_faces_gen;
+        g_gun_hit_cache[slot].n = n;
+        g_gun_hit_cache[slot].used = 1;
+        memcpy(g_gun_hit_cache[slot].hits, hits, n * sizeof *hits);
+    }
+    return n;
+}
+
+/* After a draw of `count` indices at `idx`: the faces keyed by any list in
+ * it, if it is a gun's triangle list. `pushed`: the draw was gathered from
+ * pushed arrays (no base vertex), as its own draw was. */
+static void gun_faces_after(uint32_t xpt, uint32_t count, const uint16_t *idx, int pushed)
+{
+    GunFaceHit hits[GUN_HITS_MAX + 1];
+    uint32_t i;
+    unsigned h, nh;
+    int tag = xbox_vr_draw_tag();
+
+    if (tag < XBOX_VR_TAG_GUN_RIGHT || tag > XBOX_VR_TAG_GUN_LEFT_PART)
+        return;
+    gun_draw_note(tag, xpt, count, idx);
+    if (!g_gun_faces_n || xpt != 5u)            /* Xbox D3DPT_TRIANGLELIST */
+        return;
+    nh = gun_faces_find(count, idx, hits);
+    if (nh > GUN_HITS_MAX) {
+        /* More keys than one answer holds: the first GUN_HITS_MAX, said once. */
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[VR] gun faces: a draw with more than %d keys in it; the first %d drawn\n",
+                    GUN_HITS_MAX, GUN_HITS_MAX);
+        nh = GUN_HITS_MAX;
+    }
+    for (h = 0; h < nh; h++) {
+        unsigned k = hits[h].k;
+        int32_t off = hits[h].off;
+        const uint16_t *f = g_gun_faces[k].faces;
+        uint32_t n = g_gun_faces[k].count, kc = g_gun_faces[k].key_count;
+        uint32_t lo = g_gun_faces[k].lo + (uint32_t)off, hi = g_gun_faces[k].hi + (uint32_t)off;
+        uint32_t stride;
+        uint16_t *moved;
+        int dark = (g_gun_faces[k].flags & XBOX_VR_GUN_FACES_DARK) != 0;
+
+        if (!g_gun_faces[k].said) {
+            g_gun_faces[k].said = 1;
+            fprintf(stderr, "[VR] gun faces: %u triangles drawn with a gun's draw "
+                    "(key %08X/%u, at index %u of %u, offset %d)\n", n / 3u,
+                    g_gun_faces[k].key_fnv, kc, hits[h].p, count, off);
+        }
+        if (g_gun_faces[k].verts) {
+            /* Its own vertices: from the title's buffer only (pushed arrays
+             * have no one vertex to copy). */
+            if (!pushed && (!dark || hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 1))) {
+                gun_mesh_draw(k, xpt, off);
+                if (dark)
+                    hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 0);
+            }
+            continue;
+        }
+        moved = malloc((size_t)n * sizeof *moved);
+        if (!moved)
+            return;
+        if (dark && !hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 1)) {
+            free(moved);            /* no black without the title's states: not drawn */
+            continue;
+        }
+        if (pushed) {
+            uint8_t *gathered = push_gather(lo, hi + 1u - lo, &stride);
+
+            if (gathered) {
+                for (i = 0; i < n; i++)
+                    moved[i] = (uint16_t)((uint32_t)f[i] + (uint32_t)off - lo);
+                hle_d3d8_shadow_draw_indexed(xpt, n, moved, gathered, stride, 0);
+            }
+            free(gathered);
+        } else {
+            const void *verts = stream0_vertices(g_base_vertex, hi + 1u, &stride);
+
+            if (verts) {
+                for (i = 0; i < n; i++)
+                    moved[i] = (uint16_t)((uint32_t)f[i] + (uint32_t)off);
+                hle_d3d8_shadow_set_first_vertex(g_base_vertex);
+                hle_d3d8_shadow_draw_indexed(xpt, n, moved, verts, stride, 1);
+            }
+        }
+        if (dark)
+            hle_d3d8_shadow_black(hle_d3d8_shadow_device(), 0);
+        free(moved);
     }
 }
 

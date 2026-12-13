@@ -1,6 +1,7 @@
 package org.xboxrecomp.app;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.graphics.Color;
@@ -138,16 +139,27 @@ public class BuildActivity extends Activity {
             File kit = unpackKit();
             File out = new File(getFilesDir(), "libgame.so");
             JSONObject spec = new JSONObject(readAll(new File(kit, "android-build.json")));
+            // The copy to build from: the one chosen, or, when that was a
+            // disc image the player has deleted, the game unpacked from it.
+            String from = source;
+            if (imageGone(this, source, spec.optString("xbe", "default.xbe"))) {
+                from = gameFromImage(this).getPath();
+                Log.i("xboxrecomp-build", "the disc image " + source + " is gone: the game unpacked "
+                      + "from it (" + from + ") is used instead");
+            }
             File stamp = new File(getFilesDir(), "build/stamp.json");
             if (out.isFile() && stamp.isFile()) {
                 JSONObject s = new JSONObject(readAll(stamp));
-                if (source.equals(s.optString("source")) &&
+                String built = s.optString("source");
+                // Built from the image, or from what was unpacked from it
+                // after it went: the same game either way.
+                if ((source.equals(built) || from.equals(built)) &&
                         spec.optString("kit_version").equals(s.optString("kit"))) {
-                    play(s.optString("game_dir", source));
+                    play(s.optString("game_dir", from));
                     return;
                 }
             }
-            build(kit);
+            build(kit, from);
         } catch (Exception e) {
             fail("The game could not be prepared: " + e.getMessage());
         }
@@ -194,15 +206,37 @@ public class BuildActivity extends Activity {
         return kit;
     }
 
-    private void build(File kit) throws Exception {
+    /* Where a disc image's files are unpacked to, and the game runs from. */
+    static File gameFromImage(Context c) {
+        return new File(c.getExternalFilesDir(null), "game-from-image");
+    }
+
+    /* A disc image chosen before that is no longer there (the player may
+     * delete it once the game is built), whose game was unpacked whole: the
+     * unpacking's own mark (device_build.py, game_folder) is written only
+     * once every file is out, and the boot XBE is there. The game, and any
+     * later build, then go on from those files; a missing image matters only
+     * when they are missing too. */
+    static boolean imageGone(Context c, String source, String xbe) {
+        if (source == null)
+            return false;
+        File f = new File(source);
+        String n = f.getName().toLowerCase();
+        if (!(n.endsWith(".iso") || n.endsWith(".xiso")) || f.exists())
+            return false;
+        File g = gameFromImage(c);
+        return new File(g, ".extracted-from").isFile() && new File(g, xbe).isFile();
+    }
+
+    private void build(File kit, String from) throws Exception {
         String libdir = getApplicationInfo().nativeLibraryDir;
         File work = new File(getFilesDir(), "build");
         work.mkdirs();
-        File gameOut = new File(getExternalFilesDir(null), "game-from-image");
+        File gameOut = gameFromImage(this);
         ProcessBuilder pb = new ProcessBuilder(
             libdir + "/libpyexec.so", "-u",
             new File(kit, "toolkit/tools/android/device_build.py").getPath(),
-            "--kit", kit.getPath(), "--source", source,
+            "--kit", kit.getPath(), "--source", from,
             "--work", work.getPath(), "--game-out", gameOut.getPath(),
             "--libdir", libdir, "--out", new File(getFilesDir(), "libgame.so").getPath());
         Map<String, String> env = pb.environment();
@@ -236,7 +270,7 @@ public class BuildActivity extends Activity {
         }
         JSONObject o = new JSONObject(result);
         if ("ok".equals(o.getString("result")))
-            play(o.optString("game_dir", source));
+            play(o.optString("game_dir", from));
         else
             fail(o.optString("message", "The build failed."));
     }

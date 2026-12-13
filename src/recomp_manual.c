@@ -3679,6 +3679,9 @@ static void ts2_logo_vr_init(void)
 
 static int ts2_local_player_count(void);      /* below: this console's players (3D sound) */
 static void ts2_sound_occlusion_frame(void);  /* below: sounds heard through walls */
+static void ts2_fade_trace(void);   /* below: the screen effects around a death, logged */
+static void ts2_vr_fade_rect(void (*rect)(void));   /* below: the Story death's red, left out */
+
 static void ts2_present(void (*present)(void))
 {
     static int interp_said;
@@ -3777,6 +3780,7 @@ static void ts2_present(void (*present)(void))
     ts2_options_poll();
     ts2_rooms_frame();
     ts2_sound_occlusion_frame();
+    ts2_fade_trace();
 }
 
 /* ── TimeSplitters 2 in VR (xboxrecomp src/vr, include/xbox_vr.h) ──────
@@ -6221,6 +6225,120 @@ static int ts2_vr_playing(void)
     return k_ts2_vr.camera_mode && TS2_MEM32(k_ts2_vr.camera_mode) == 0 &&
            (!k_ts2_vr.ticks || TS2_MEMF(k_ts2_vr.ticks) != 0.0f || g_ts2_draw_only) &&
            !g_ts2_seccam && !ts2_vr_level_end_screen();
+}
+
+/* What the game asks its screen effects for around a death, frame by
+ * frame, so that a fade seen to jump in the headset can be told apart: a
+ * jump in these values is the game's, smooth values with a jump seen are
+ * the renderer's. From the VR player's death (movement state 4) or the
+ * level's end (level state 4), every frame for the first 90, then every
+ * tenth, for at most 6 seconds; the first eight deaths of a run. The
+ * values: the blended colour (B G R A, +0x28..+0x34), the added colour
+ * (+0x38..+0x40), the two grey flashes (+0x18, +0x24), the level state and
+ * its timer, the VR mode. Off unless RECOMP_TS2_FADE_TRACE=1. */
+extern const uint32_t k_ts2_screen_fx[4];   /* the records, their size, the index, the level timer */
+extern const uint32_t k_ts2_level_end[3];
+static uint32_t ts2_vr_player(void);
+static int ts2_vr_ok(uint32_t va, uint32_t n);
+static double ts2_vr_seconds(void);
+
+void xbox_D3D8TraceFullScreen(int frames);   /* xboxrecomp d3d8_device.c */
+
+/* A death in Story: the effects pass's coloured rectangle (sub_000CA4E0(mode,
+ * b, g, r, a), which turns the view red as the level ends,
+ * k_ts2_screen_fx) is left out in VR while it is red. Queued in the game's
+ * 2D batch, it reached the headset only in the odd frame, so the red
+ * flashed instead of rising. Only red at a death or a level's end: any
+ * other colour, and Arcade's end, are left as they are.
+ * RECOMP_TS2_DEATH_RED=1 draws it as before. */
+extern const uint32_t k_ts2_mode_bits;
+
+static void ts2_vr_fade_rect(void (*rect)(void))
+{
+    static int keep = -1;
+    uint32_t player, level;
+
+    if (keep < 0) {
+        const char *v = getenv("RECOMP_TS2_DEATH_RED");
+        keep = v && *v == '1';
+    }
+    if (keep || !k_ts2_mode_bits || !k_ts2_level_end[0] || !xbox_vr_enabled() ||
+        (TS2_MEM32(k_ts2_mode_bits) & 2u)) {
+        rect();
+        return;
+    }
+    player = ts2_vr_player();
+    level = TS2_MEM32(k_ts2_level_end[0]);
+    if (!((player && TS2_MEM32(player + 0x158u) == 4u   /* TS2P_STATE */) || level == 4u)) {
+        rect();
+        return;
+    }
+    {
+        /* Its colour, as the caller pushed it after the mode: b, g, r (bytes). */
+        uint32_t b = TS2_MEM32(g_esp + 8u) & 0xFFu, g = TS2_MEM32(g_esp + 12u) & 0xFFu,
+                 r = TS2_MEM32(g_esp + 16u) & 0xFFu;
+        if (!(r >= 64u && g < 32u && b < 32u)) {
+            rect();
+            return;
+        }
+    }
+    {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[TS2-VR] a death in Story: the red over the view left out "
+                    "(RECOMP_TS2_DEATH_RED=1 draws it)\n");
+    }
+}
+
+static void ts2_fade_trace(void)
+{
+    static int on = -1, deaths, frame, was_stereo;
+    int stereo;
+    static double start;
+    uint32_t player, view, rec, level, idx;
+    int dead;
+
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TS2_FADE_TRACE");
+        on = v && *v == '1';
+    }
+    if (!on || !k_ts2_screen_fx[0] || !k_ts2_level_end[0] || !xbox_vr_enabled())
+        return;
+    player = ts2_vr_player();
+    level = TS2_MEM32(k_ts2_level_end[0]);
+    dead = (player && TS2_MEM32(player + 0x158u) == 4u   /* TS2P_STATE */) || level == 4u;
+    if (!dead) {
+        frame = 0;
+        return;
+    }
+    if (frame == 0) {
+        if (deaths >= 8)
+            return;
+        deaths++;
+        start = ts2_vr_seconds();
+    }
+    frame++;
+    /* And how the renderer draws what covers the screen: from the death,
+     * and again as the view goes to the virtual screen for the end. */
+    stereo = xbox_vr_mode() == XBOX_VR_MODE_STEREO;
+    if (frame == 1 || (was_stereo && !stereo))
+        xbox_D3D8TraceFullScreen(45);
+    was_stereo = stereo;
+    if (ts2_vr_seconds() - start > 6.0 || (frame > 90 && frame % 10 != 0))
+        return;
+    view = TS2_MEM32(k_ts2_screen_fx[2]);
+    if (!view || !ts2_vr_ok(view, 0x218))
+        return;
+    if ((idx = TS2_MEM32(view + 0x214)) > 3u)
+        return;
+    rec = k_ts2_screen_fx[0] + k_ts2_screen_fx[1] * idx;
+    fprintf(stderr, "[TS2-VR] fade %.3f +%d: blend %d %d %d a%d, add %d %d %d, grey %d %d; "
+            "level %u timer %.3f; %s\n", ts2_vr_seconds(), frame,
+            (int32_t)TS2_MEM32(rec + 0x28), (int32_t)TS2_MEM32(rec + 0x2C), (int32_t)TS2_MEM32(rec + 0x30),
+            (int32_t)TS2_MEM32(rec + 0x34), (int32_t)TS2_MEM32(rec + 0x38), (int32_t)TS2_MEM32(rec + 0x3C),
+            (int32_t)TS2_MEM32(rec + 0x40), (int32_t)TS2_MEM32(rec + 0x18), (int32_t)TS2_MEM32(rec + 0x24),
+            level, (double)TS2_MEMF(k_ts2_screen_fx[3]),
+            xbox_vr_mode() == XBOX_VR_MODE_STEREO ? "stereo" : "screen");
 }
 
 static int ts2_vr_live(uint32_t player)
@@ -15614,6 +15732,7 @@ static float g_ts2_vr_muzzle[64][3];
 static unsigned char g_ts2_vr_muzzle_set[64];
 static uint32_t g_ts2_vr_muzzle_key[64];    /* the weapon's model id it was learned for */
 static int ts2_vr_vm_point(uint32_t player, int h, float p[3]);
+static int ts2_vr_vm_settled_off(uint32_t player, int w, float off[3]);
 
 /* ---- Muzzles kept between runs ----
  *
@@ -16162,7 +16281,21 @@ static void ts2_vr_shot(void (*spawn_shot)(void))
                  * shots wrote the right gun's muzzle a gun's width to the
                  * side -- the laser jumped across at every alternate shot.
                  * RECOMP_TS2_VR_MUZZLE_ANY_HAND=1 learns from both. */
-                if (w >= 0 && w < 64 && (vr_hand == XBOX_VR_HAND_RIGHT || ts2_muzzle_any_hand())) {
+                /* And only with the gun where it rests: the game moves its
+                 * first-person gun through a reload, a draw and a put-away,
+                 * and a shot as the gun came back up from a reload wrote a
+                 * muzzle centimetres off, which the laser sight then left
+                 * from (it moved at every reload). The muzzle is taken back
+                 * by the gun's offset from where it settles; a gun tilted
+                 * over, or not yet seen settled, teaches nothing.
+                 * RECOMP_TS2_VR_MUZZLE_SETTLED=0: every shot, as before. */
+                float off[3] = { 0.0f, 0.0f, 0.0f };
+                int learn = w >= 0 && w < 64 && (vr_hand == XBOX_VR_HAND_RIGHT || ts2_muzzle_any_hand());
+                if (learn && vr_hand == XBOX_VR_HAND_RIGHT && !ts2_vr_vm_settled_off(player, w, off))
+                    learn = 0;
+                for (k = 0; k < 3; k++)
+                    v[k] -= off[k];
+                if (learn) {
                     memcpy(g_ts2_vr_muzzle[w], v, sizeof v);
                     g_ts2_vr_muzzle_set[w] = 1;
                     g_ts2_vr_muzzle_key[w] = ts2_weapon_key(w);
@@ -16580,6 +16713,87 @@ static int ts2_vr_hand_weapon(uint32_t player, int h)
     int w = arms ? (int)TS2_MEM32(arms + (h ? TS2A_GUN1 : TS2A_GUN0) + TS2G_WEAPON) : -1;
 
     return w >= 0 && w < 64 ? w : -1;
+}
+
+/* Where hand 1's first-person gun rests, for the muzzle learned at its
+ * shots (ts2_vr_shot). The game places that object (the hand record's
+ * +0x44) at +0x58 across, +0x5C up, +0x60 back in the view's space and
+ * turns it by +0x70 degrees (tilted up to 67 as the gun is drawn and put
+ * away), and moves it through a reload and back a little at each shot.
+ * Untilted and still for 8 frames is where this gun rests: learnt from the
+ * object, as the scope's lens does, since the weapon table's view position
+ * need not be the same. Followed once a frame from the view model. */
+static struct {
+    int   weapon, still, known;
+    float was[3], rest[3];
+} g_ts2_vm_rest = { -1, 0, 0, { 0, 0, 0 }, { 0, 0, 0 } };
+
+static void ts2_vr_vm_rest_track(uint32_t player)
+{
+    uint32_t obj = TS2_MEM32(ts2_vr_hand_record(player, 1) + TS2H_OBJECT);
+    int w = ts2_vr_hand_weapon(player, 1), k;
+    float moved = 0.0f, pos[3];
+
+    if (w != g_ts2_vm_rest.weapon) {
+        g_ts2_vm_rest.weapon = w;
+        g_ts2_vm_rest.still = g_ts2_vm_rest.known = 0;
+    }
+    if (w < 0 || !ts2_vr_ok(obj, 0x80)) {
+        xbox_vr_set_gun_rest(0, w);
+        return;
+    }
+    for (k = 0; k < 3; k++) {
+        pos[k] = TS2_MEMF(obj + 0x58u + 4u * (uint32_t)k);
+        moved += (pos[k] - g_ts2_vm_rest.was[k]) * (pos[k] - g_ts2_vm_rest.was[k]);
+        g_ts2_vm_rest.was[k] = pos[k];
+    }
+    g_ts2_vm_rest.still = fabsf(TS2_MEMF(obj + 0x70)) < 1.0f && moved < 1e-8f ? g_ts2_vm_rest.still + 1 : 0;
+    if (g_ts2_vm_rest.still >= 8) {
+        for (k = 0; k < 3; k++)
+            g_ts2_vm_rest.rest[k] = pos[k];
+        g_ts2_vm_rest.known = 1;
+    }
+    /* The laser follows the gun from there (xbox_vr_set_gun_rest): a
+     * reload's dip and back, as the gun is drawn. */
+    xbox_vr_set_gun_rest(g_ts2_vm_rest.still >= 8, w);
+}
+
+/* Hand 1's gun now, from where it rests (off, the view's space), for a
+ * shot of weapon w: 0 when it is turned away (a draw, a put-away or a
+ * reload's tilt), not yet seen at rest, or further off than any shot's
+ * kick puts it -- a shot then teaches no muzzle. */
+static int ts2_vr_vm_settled_off(uint32_t player, int w, float off[3])
+{
+    static int on = -1;
+    uint32_t obj = TS2_MEM32(ts2_vr_hand_record(player, 1) + TS2H_OBJECT);
+    float d2 = 0.0f;
+    int k;
+
+    off[0] = off[1] = off[2] = 0.0f;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_TS2_VR_MUZZLE_SETTLED");
+        on = !(v && *v == '0');
+        fprintf(stderr, "[TS2-VR] muzzles learned only with the gun at rest: %s "
+                "(RECOMP_TS2_VR_MUZZLE_SETTLED)\n", on ? "on" : "off, every shot");
+    }
+    if (!on)
+        return 1;
+    if (w != g_ts2_vm_rest.weapon || !g_ts2_vm_rest.known || !ts2_vr_ok(obj, 0x80) ||
+        !(fabsf(TS2_MEMF(obj + 0x70)) < 1.0f))
+        return 0;
+    for (k = 0; k < 3; k++) {
+        off[k] = TS2_MEMF(obj + 0x58u + 4u * (uint32_t)k) - g_ts2_vm_rest.rest[k];
+        d2 += off[k] * off[k];
+    }
+    if (!(d2 < 0.06f * 0.06f)) {
+        static int said;
+        if (said++ < 6)
+            fprintf(stderr, "[TS2-VR] a shot with the gun %.3f from where it rests: no muzzle learned "
+                    "from it\n", (double)sqrtf(d2));
+        off[0] = off[1] = off[2] = 0.0f;
+        return 0;
+    }
+    return 1;
 }
 
 /* ---- 4b. A pair of guns, each on its own trigger ----
@@ -18030,6 +18244,7 @@ static void ts2_vr_view_model(void (*view_model)(void))
         g_esp += 4;                        /* ret */
         return;
     }
+    ts2_vr_vm_rest_track(player);           /* where the gun rests, for its muzzle */
     /* Each hand's anchor, from the weapon in it (hand 1 right, hand 0 left). */
     for (h = 0; h < 2; h++) {
         float p[3];
@@ -21540,9 +21755,13 @@ static void ts2_own_sound_place(void (*place)(void))
  * Near and far: within 1 m nothing is cast (the player's own sounds and
  * guns, a hand reaching through a wall); past 24 m the answer fades to 0
  * at 30 m, and nothing is cast beyond, where the game's falloff has made
- * the sound faint anyway. At most 64 segments a frame: past that a query
- * is given the answer of the last sound cast within 1 m of it (within six
- * frames), else 0.
+ * the sound faint anyway. A sound within 1 m of one cast in the last six
+ * frames takes that answer, with nothing cast: a fight's many shots and
+ * footsteps from one spot cost one query. At most 16 segments (four
+ * sounds) a frame: past that a query is given such an answer, else 0. The
+ * casts run on the game's own thread, inside its DirectSound calls, and
+ * with a full set of bots (Ice Station, 1000-1700 queries every five
+ * seconds) the 64 a frame allowed before left the frame over its time.
  *
  * Answered only while the game is in play in first person (ts2_vr_playing:
  * not in a menu, a pause, a cutscene or the level's end screen), with one
@@ -21560,7 +21779,7 @@ extern const uint32_t k_ts2_sound_occlusion[3];  /* room count, the hit records,
 #define TS2_OCCL_NEAR       1.0f    /* metres: nothing cast within */
 #define TS2_OCCL_SHORT      0.3f    /* metres: each segment stops this short of its end */
 #define TS2_OCCL_EAR        0.1f    /* metres: the ears and the crown from the eye */
-#define TS2_OCCL_RAYS_FRAME 64      /* segments cast a frame at most */
+#define TS2_OCCL_RAYS_FRAME 16      /* segments cast a frame at most */
 #define TS2_OCCL_CACHE      16
 #define TS2_OCCL_LIFT       1.1f    /* metres: the sound end raised outdoors */
 #define TS2_OCCL_OUTDOORS   0.5f    /* the answer outdoors, of what it is indoors */
@@ -21678,11 +21897,14 @@ static int ts2_occl_cast(uint32_t room, const float from[3], const float to[3])
     return rec != 0;
 }
 
-/* The answer kept for a sound near `at` (within 1 m, six frames), else 0. */
-static float ts2_occl_recall(const float at[3])
+/* The answer kept for a sound near `at` (within 1 m, six frames), else 0;
+ * *had says whether there was one. */
+static float ts2_occl_recall_had(const float at[3], int *had)
 {
     float best = 1.0f, v = 0.0f, d;
     int i;
+
+    *had = 0;
 
     for (i = 0; i < TS2_OCCL_CACHE; i++) {
         if (g_ts2_occl_frame - g_ts2_occl_seen[i].frame > 6u)
@@ -21693,9 +21915,17 @@ static float ts2_occl_recall(const float at[3])
         if (d < best) {
             best = d;
             v = g_ts2_occl_seen[i].v;
+            *had = 1;
         }
     }
     return v;
+}
+
+static float ts2_occl_recall(const float at[3])
+{
+    int had;
+
+    return ts2_occl_recall_had(at, &had);
 }
 
 static float ts2_sound_occlusion(const float source[3], const float listener[3])
@@ -21731,8 +21961,12 @@ static float ts2_sound_occlusion(const float source[3], const float listener[3])
     dist = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (!(dist >= TS2_OCCL_NEAR * u) || !(dist < TS2_OCCL_FAR * u))
         return 0.0f;
-    if (g_ts2_occl_rays + 4 > TS2_OCCL_RAYS_FRAME)
-        return ts2_occl_recall(src);
+    {
+        int had;
+        float kept = ts2_occl_recall_had(src, &had);
+        if (had || g_ts2_occl_rays + 4 > TS2_OCCL_RAYS_FRAME)
+            return kept;
+    }
 
     /* Across the line: level (y up), and up square to both. */
     for (k = 0; k < 3; k++)

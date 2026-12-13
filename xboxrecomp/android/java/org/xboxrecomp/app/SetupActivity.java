@@ -64,7 +64,9 @@ public class SetupActivity extends Activity {
         super.onCreate(state);
         UpdateCheck.start(this);                          // in the background (UpdateCheck.java)
         String saved =getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GAME, null);
-        if (hasGame(saved)) {
+        // A disc image chosen before and deleted since: the game unpacked
+        // from it is still here (BuildActivity.imageGone), so it goes on.
+        if (hasGame(saved) || BuildActivity.imageGone(this, saved, bootXbe())) {
             start(saved);
             return;
         }

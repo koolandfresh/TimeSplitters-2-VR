@@ -3,6 +3,27 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.12
+
+- Faster frames on the busiest maps (Ice Station with the most bots). The
+  extra faces drawn on held guns were looked for in every gun draw every
+  frame; each draw is now searched once and the answer kept. The VR
+  lights stay queued when the game copies the screen, so they no longer
+  split the frame into extra passes.
+- The laser sight follows the gun as the game moves it about the hand (a
+  reload's dip and return, a draw), from where the gun rests. With a pair,
+  each laser follows its own gun.
+- Story: the red the game puts over the view at a death is left out in
+  VR. Drawn through the game's 2D batch it reached the headset only in the
+  odd frame, so it flashed instead of fading in. Arcade is unchanged.
+- Android: a disc image may be deleted after the first build. When the
+  chosen `.iso` is gone, the game starts from the files unpacked from it,
+  and a rebuild after an update builds from them; setup comes back only if
+  those are missing too.
+- Sound through walls: each sound is checked every 250 ms instead of every
+  100 ms (the change glides over 200 ms anyway).
+- Ambient occlusion is removed from the graphics menu.
+
 ## 1.1.11
 
 - Story cutscenes keep in step with their sound. In VR the picture was
