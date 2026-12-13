@@ -117,7 +117,23 @@ typedef struct RecompAudioFilter {
 
    The ears are worked out as the device takes the sound, not when it is
    submitted (audio_output_sdl.c, "pull"): a voice with them on hears each
-   new mix within the device's own buffer, however much it has queued. */
+   new mix within the device's own buffer, however much it has queued.
+
+   distant (0..1) is how far off the sound is, for its distance low-pass: 0 at
+   or inside its minimum distance (no filter), 1 at its maximum (the highs
+   down to RECOMP_EAR_FAR_HZ), by the log of the distance between.
+
+   occluded (0..1) is how much solid stands between the sound and the
+   listener (xbox_ds3d_set_occlusion_fn, include/xbox_ds3d.h), already
+   smoothed: it pulls the same low-pass's corner toward
+   RECOMP_EAR_OCCLUDED_HZ, so one filter carries both. 0 leaves the filter
+   exactly as distance alone sets it.
+
+   place = 1 says `at` is the sound in the listener's frame (x right, y up,
+   z ahead, metres), as the title placed it, before any head roll. The
+   mixer then places measured ears again from `at` by the head's newest
+   pose against the title's camera (recomp_audio_output_set_head), as the
+   device takes the sound; with no pose to hand it hears them as given. */
 typedef struct RecompAudioEars {
     int   on;
     float delay[2];                 /* seconds: left ear, right ear */
@@ -126,7 +142,32 @@ typedef struct RecompAudioEars {
     int   measured;
     float dir[3];
     float round;
+    float distant;              /* not named far: windows.h defines far as nothing */
+    int   place;
+    float at[3];
+    float occluded;
 } RecompAudioEars;
+/* The distance low-pass's corners: open (no filter), at a sound's maximum
+   distance, and behind walls (occluded 1, whatever the distance): a wall
+   passes the lows and takes most of what is above about 1 kHz. */
+#define RECOMP_EAR_OPEN_HZ     20000.0f
+#define RECOMP_EAR_FAR_HZ      4000.0f
+#define RECOMP_EAR_OCCLUDED_HZ 1600.0f
+
+/* The head now against the camera the title placed its sounds from: its
+   axes and its position in that camera's frame (x right, y up, z ahead;
+   metres). The leaning and the turning since the title's frame, which the
+   title's own placement does not have. */
+typedef struct RecompAudioHead {
+    float right[3], up[3], ahead[3];
+    float pos[3];
+} RecompAudioHead;
+/* Fills *out and returns 1 when a pose applies to the 3D voices now, else
+   0. Called from the device's own thread, often: it must never block. */
+typedef int (*RecompAudioHeadFn)(RecompAudioHead *out);
+/* Where the mixer asks for the head (NULL: nowhere, every voice heard as
+   placed). A backend without the head model ignores it. */
+void recomp_audio_output_set_head(RecompAudioHeadFn fn);
 /* Whether measured ears are there to be heard (audio_hrtf.h): 0 on a
    backend or build without them. */
 int recomp_audio_output_hrtf_ready(void);

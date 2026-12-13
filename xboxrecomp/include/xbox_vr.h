@@ -91,18 +91,40 @@ void xbox_vr_set_camera_from_head(int on);
  * the title's camera -- a step or lean since the last recentre. Returns 0
  * when the head is not tracked. */
 int  xbox_vr_head_point(float out[3]);
-/* 3D SOUND (the GENERAL page, Measured unless changed): while VR runs with
- * it on, a 3D voice is heard through the head model
- * (src/hle/hle_dsound_3d.c) instead of the left/right pan: 1 through
- * measured ears, 2 through the round head, 0 off. *roll is the head's tilt
- * about where it faces, radians, + with the right ear up (the title's
- * camera turns with the head but does not tilt with it). Safe from the
- * sound's own thread. */
+/* 3D SOUND: while VR runs, a 3D voice is heard through the head model
+ * (src/hle/hle_dsound_3d.c) instead of the left/right pan. Always 1,
+ * measured ears: the menu has no choice for it, and a saved vr_3d_sound
+ * from an older build is read as 1. RECOMP_VR_3D_SOUND in the environment
+ * gives the others for comparison: 2 the round head, 0 off (the pan).
+ * *roll is the head's tilt about where it faces, radians, + with the right
+ * ear up (the title's camera turns with the head but does not tilt with
+ * it). Safe from the sound's own thread. */
 int  xbox_vr_ears(float *roll);
 /* ROOM ECHO (the GENERAL page, on unless turned off): 1 while VR runs with
  * it on, when the room a title gives for its level (xbox_DSoundSetRoom) is
  * heard in place of its own. */
 int  xbox_vr_room_echo(void);
+/* The head now against the camera of the frame being drawn: its axes and
+ * where it is, in that camera's frame (x right, y up, z forward, as
+ * xbox_vr_hand_aim), metres. A title places its 3D sounds from its camera
+ * once a frame, and in VR that camera has the head's turn as it was when
+ * the frame began and nothing of its lean or roll; the mixer places each
+ * 3D voice again from this as the device plays it (hle_dsound_3d.c,
+ * "head now"). Returns 1 only while VR runs, the head is tracked, the
+ * camera follows the head (xbox_vr_set_camera_from_head) and the title has
+ * said there is one player on this console (xbox_vr_set_local_players):
+ * with more, a sound may be placed from another player's camera. Never
+ * waits: safe from the audio device's own thread. */
+typedef struct XboxVrSoundHead {
+    float right[3], up[3], ahead[3];
+    float pos[3];
+} XboxVrSoundHead;
+int  xbox_vr_sound_head(XboxVrSoundHead *out);
+/* How many players this console has (split screen), 0 for not known (the
+ * start). The toolkit cannot see it; a title says so whenever it may have
+ * changed (once a frame is fine). Today it decides only whether 3D sound
+ * follows the head (xbox_vr_sound_head), which needs exactly one. */
+void xbox_vr_set_local_players(int count);
 /* A title's own room for where its player is (DSI3DL2LISTENER's fields, in
  * its units: hundredths of a dB, seconds, percent, Hz), heard in place of
  * the room the title sets itself (IDirectSound_SetI3DL2Listener) while

@@ -712,6 +712,12 @@ extern "C" int recomp_audio_output_hrtf_ready(void)
     return 0;
 }
 
+/* Nor the head's pose for it. */
+extern "C" void recomp_audio_output_set_head(RecompAudioHeadFn fn)
+{
+    (void)fn;
+}
+
 extern "C" void recomp_audio_output_clear_mix(uint32_t slot)
 {
     /* The slot's next voice gets the default mapping and the submitted rate.

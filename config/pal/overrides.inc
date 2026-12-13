@@ -370,3 +370,23 @@ const Ts2Vr k_ts2_vr = { 0 };
 
 /* VR: the death camera's skip query (ts2_vr_dead_skip): not found in this release. */
 const uint32_t k_ts2_dead_skip = 0;
+/* ... nor the game type it reads (the respawn hold-off): off here. */
+const uint32_t k_ts2_dead_mode = 0;
+/* VR: the level's end screen (ts2_vr_level_end_screen): not found in this release. */
+const uint32_t k_ts2_level_end[3] = { 0, 0, 0 };
+/* The menus' header logo's call to the quad drawer (ts2_ui_logo_quad): not
+ * found in this release, so the header's logo is drawn as the game does. */
+const uint32_t k_ts2_menu_logo_site = 0;
+/* VR: the player's own sounds at the head and the gun (ts2_own_sound_start): the sound
+ * slots not found in this release, so its sounds are left as they are. */
+const uint32_t k_ts2_sound_slots[3] = { 0, 0, 0 };
+/* VR: the echo room by room (ts2_room_echo_frame): the level's room table
+ * not found in this release, so each level keeps its one echo. */
+const uint32_t k_ts2_room_table[2] = { 0, 0 };
+/* VR: sounds heard through walls (ts2_sound_occlusion): the room count and
+ * the ray cast's hit records not found in this release, so it is off. */
+const uint32_t k_ts2_sound_occlusion[3] = { 0, 0, 0 };
+
+/* Texts in each language's string table (the five tables laid end to end;
+ * ts2_vr_quest_text reads no further). */
+const int k_ts2_text_count = 2770;

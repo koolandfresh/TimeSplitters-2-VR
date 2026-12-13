@@ -25,8 +25,12 @@ typedef struct RecompReverb RecompReverb;
 RecompReverb *recomp_reverb_create(uint32_t rate);
 void recomp_reverb_destroy(RecompReverb *r);
 
-/* The room; NULL, or a room level of -10000 and below, is silence. Takes
- * effect from the next sample, the tail of the old room ringing on. */
+/* The room; NULL, or a room level of -10000 and below, is silence. The
+ * first room is taken at once; after that every level and delay glides to
+ * the new room over tens of milliseconds (delays a little longer), the tail
+ * of the old room ringing on, so a title may set a new room every frame of
+ * a crossfade, delays included, without a click (audio_reverb.c). Silence
+ * fades the wet sound out the same way. */
 void recomp_reverb_set_room(RecompReverb *r, const RecompI3dl2 *room);
 
 /* Nonzero while there is a room to hear. */

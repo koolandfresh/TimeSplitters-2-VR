@@ -313,7 +313,7 @@ static struct VrCoreState {
      * while the title's crouch is the head's (xbox_vr_set_camera_lift). */
     int     crouch_head, crouch_on, stand_set;
     int     steps;                      /* STEPS MOVE YOU: the title walks its player by the head (xbox_vr_take_head_step) */
-    int     ears;                       /* 3D SOUND: 0 off, 1 measured ears, 2 the round head (xbox_vr_ears) */
+    int     ears;                       /* 3D SOUND: 1 measured ears, always (ears_setting; 0 and 2 for comparison) */
     int     room;                       /* ROOM ECHO: each level's echo, where the title gives one (xbox_vr_room_echo) */
     float   ear_roll;                   /* ...and the head's roll for it: radians, + with the right ear up */
     int     spacewarp;                  /* SPACEWARP (GRAPHICS page): 0 off, 1 on, 2 motion, 3 motion B */
@@ -431,6 +431,29 @@ static struct VrCoreState g_def;
 
 static void menu_store_try_apply(void);
 
+/* 3D SOUND (xbox_vr_ears) is measured ears, always: 3D sound is how VR is
+ * heard, so the menu offers no other, and a vr_3d_sound saved by an older
+ * build (0 off, 2 the round head) is read as 1 -- the settings file and
+ * the menu's store are not asked. RECOMP_VR_3D_SOUND in the environment
+ * alone gives the other two back, to compare: 0 the left/right pan, 2 the
+ * round head. The round head is otherwise only the fallback for a build
+ * with no measured set (hle_dsound_3d.c). */
+static int ears_setting(void)
+{
+    const char *e = getenv("RECOMP_VR_3D_SOUND");
+    int n = (e && *e) ? atoi(e) : 1;
+
+    if (n != 0 && n != 2)
+        n = 1;
+    if (n == 1)
+        fprintf(stderr, "[VR] 3D sound: measured ears, the only setting (RECOMP_VR_3D_SOUND=0 "
+                "or 2 hears the pan or the round head, for comparison)\n");
+    else
+        fprintf(stderr, "[VR] 3D sound: %s, from RECOMP_VR_3D_SOUND=%d (for comparison only)\n",
+                n == 2 ? "the round head" : "off, the left/right pan", n);
+    return n;
+}
+
 static void read_settings(void)
 {
     int i, k;
@@ -482,9 +505,7 @@ static void read_settings(void)
     S.vignette = recomp_config_int("RECOMP_VR_VIGNETTE", "vr_vignette", 0);
     S.crouch_head = recomp_config_bool("RECOMP_VR_CROUCH_HEAD", "vr_crouch_head", 1);
     S.steps = recomp_config_bool("RECOMP_VR_STEPS", "vr_steps", 1);
-    S.ears = recomp_config_int("RECOMP_VR_3D_SOUND", "vr_3d_sound", 1);
-    if (S.ears < 0 || S.ears > 2)
-        S.ears = 1;
+    S.ears = ears_setting();
     S.room = recomp_config_bool("RECOMP_VR_ROOM_ECHO", "vr_room_echo", 1);
     /* On when asked, or by the research switch's probe (recomp_env.txt),
      * whose number is then the mode. */
@@ -649,6 +670,8 @@ void vr_core_recenter(void)
             S.body.p.x, S.body.p.y, S.body.p.z, q_yaw(S.body.q) * 180.0 / M_PI);
 }
 
+static void sound_head_publish(void);
+
 /* The camera of the frame being drawn: the body, or the body turned by the
  * head when the title steers by it. */
 static void update_camera(void)
@@ -671,6 +694,7 @@ static void update_camera(void)
     c.p.y -= S.cam_lift;
     S.cam = c;
     S.gen++;
+    sound_head_publish();       /* the head against this camera, for 3D sound */
 }
 
 /* ── the scope ─────────────────────────────────────────────────────────
@@ -1575,7 +1599,9 @@ enum {
     I_WRIST_LOWERED, I_WRIST_HAND0, I_WRIST_HAND1,
     I_SAVE_PICK, I_SAVE_DELETE, I_TRASH_PICK, I_TRASH_RESTORE, I_BACKUP_NOW, I_BACKUP_PICK,
     I_BACKUP_RESTORE,
-    I_MENU_SHAPE, I_MENU_DIST, I_MENU_SIZE, I_STEPS, I_EARS, I_ROOM,
+    I_MENU_SHAPE, I_MENU_DIST, I_MENU_SIZE, I_STEPS,
+    I_EARS,                            /* not shown: 3D sound has one setting (ears_setting) */
+    I_ROOM,
     I_HAND, I_SCREEN_DIST, I_SCREEN_SIZE, I_ADVANCED, I_ADV_MORE, I_SW_MODE, I_HUD_LAYER,
     I_PAGE_LOCK, I_PAGE_DEFAULTS,      /* the two buttons at the top of every page */
     I_SWAP_CROUCH,                     /* SWAP CROUCH AND USE */
@@ -1969,7 +1995,6 @@ static void menu_store_apply(void)
     S.vignette = (int)menu_store_num("RECOMP_VR_VIGNETTE", "vr_vignette", S.vignette);
     S.crouch_head = (int)menu_store_num("RECOMP_VR_CROUCH_HEAD", "vr_crouch_head", S.crouch_head) ? 1 : 0;
     S.steps = (int)menu_store_num("RECOMP_VR_STEPS", "vr_steps", S.steps) ? 1 : 0;
-    S.ears = (int)clampd(menu_store_num("RECOMP_VR_3D_SOUND", "vr_3d_sound", S.ears), 0.0, 2.0);
     S.room = (int)menu_store_num("RECOMP_VR_ROOM_ECHO", "vr_room_echo", S.room) ? 1 : 0;
     S.left_handed = (int)menu_store_num("RECOMP_VR_LEFT_HANDED", "vr_left_handed", S.left_handed) ? 1 : 0;
     S.screen_dist = (float)clampd(menu_store_num("RECOMP_VR_SCREEN_DISTANCE", "vr_screen_distance",
@@ -2453,7 +2478,9 @@ static void menu_store_save(const char *why)
     fprintf(fp, "vr_perf_preset=%d\nvr_perf_slot_at=%d\n", S.perf_preset, S.perf_slot_at);
     fprintf(fp, "vr_crouch_head=%d\nvr_crouch_depth=%.2f\nvr_haptics=%d\n", S.crouch_head,
             S.crouch_depth, S.haptics);
-    fprintf(fp, "vr_steps=%d\nvr_3d_sound=%d\nvr_room_echo=%d\n", S.steps, S.ears, S.room);
+    /* vr_3d_sound is always 1 (ears_setting): written so that an older
+     * build reading this file hears measured ears too. */
+    fprintf(fp, "vr_steps=%d\nvr_3d_sound=1\nvr_room_echo=%d\n", S.steps, S.room);
     fprintf(fp, "vr_left_handed=%d\nvr_screen_distance=%.2f\nvr_screen_width=%.0f\nvr_menu_advanced=%d\n",
             S.left_handed, (double)S.screen_dist, (double)S.screen_deg, S.menu_adv);
     if (S.dev_menu)
@@ -3056,17 +3083,6 @@ static int breath_index(void)
 static const float k_haptic_gain[4] = { 0.0f, 0.5f, 1.0f, 1.6f };
 static const char *const k_filter[3] = { "Off", "Normal", "Quality" };
 static const char *const k_off_low_high[3] = { "Off", "Low", "High" };
-/* 3D SOUND's choices in the order shown, and the setting each is (S.ears):
- * 1, measured, is the default, and what a saved "on" from before was. */
-static const char *const k_ears_names[3] = { "Off", "Round head", "Measured" };
-static const int k_ears_at[3] = { 0, 2, 1 };
-static int ears_index(void)
-{
-    int k;
-    for (k = 0; k < 3 && k_ears_at[k] != S.ears; k++)
-        ;
-    return k < 3 ? k : 2;
-}
 /* HEAT HAZE: VR's own (each flame's shimmer at it in the world, sharp in
  * each eye: d3d8_haze.c), the game's (its grid of screen cells, bent from a
  * copy of the screen), or none. */
@@ -3361,7 +3377,7 @@ static int page_items(int page, int *it, const char **sec)
         HEAD("VOLUME");                 /* the title's own volumes */
         rl_title_in(&r, PLAY_AT + P_AUDIO, "VOLUME");
         HEAD("SOUND AROUND YOU");
-        ADD(I_EARS); ADD(I_ROOM);
+        ADD(I_ROOM);                    /* 3D sound itself is always on: no row (ears_setting) */
         rl_title_cards(&r, PLAY_AT + P_AUDIO, own);    /* its other sound rows: subtitles */
         break;
     }
@@ -3683,7 +3699,6 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
     case I_MENU_SIZE:   L("Menu size"); V("%.0f%%", S.menu_scale * 100.0); break;
     case I_CROUCH:      L("Crouch in real life"); ONOFF(S.crouch_head); break;
     case I_STEPS:       L("Walk in your room to move"); ONOFF(S.steps); break;
-    case I_EARS:        L("Sound around you"); V("%s", k_ears_names[ears_index()]); break;
     case I_ROOM:        L("Room echo"); ONOFF(S.room); break;
     case I_HAND:        L("Gun hand"); V("%s", S.left_handed ? "Left" : "Right"); break;
     case I_SWAP_CROUCH: L("Swap crouch and use"); ONOFF(crouch_swapped()); break;
@@ -4070,11 +4085,6 @@ static const char *item_help(int item)
     case I_STEPS:       return "Stepping or leaning in the room moves you in the game, and its walls stop you "
                                "as they stop the stick: your head cannot go into them. Off: your head moves "
                                "freely about where you stand, and can look through walls.";
-    case I_EARS:        return "How sounds reach your ears. Measured: through recordings of a real dummy "
-                               "head's ears, so a sound above, below or behind you is heard there. Round "
-                               "head: a simpler model, left and right, with a sound behind you duller. In "
-                               "both, the far ear hears a sound a moment later, and tilting your head tilts "
-                               "what you hear. Off: sounds are placed left and right by loudness alone.";
     case I_ROOM:        return "Each level gets the echo of its kind of place: stone halls and factories "
                                "ring, the open air hardly at all. Off: dry, as the game was made.";
     case I_CROUCH_DEPTH: return "How far your head drops below standing before the game crouches. The note "
@@ -4410,7 +4420,6 @@ static void item_ctl(int item, VrMenuView *out, int i)
     case I_MENU_SIZE:   SLIDE(S.menu_scale, 0.7, 1.3); break;
     case I_CROUCH:      SWITCH(S.crouch_head); break;
     case I_STEPS:       SWITCH(S.steps); break;
-    case I_EARS:        OPTS(k_ears_names, 3, ears_index()); break;
     case I_ROOM:        SWITCH(S.room); break;
     case I_SPACEWARP:   OPTS(k_sw_modes, 2, S.spacewarp ? 1 : 0); break;
     case I_SW_MODE:     OPTS(k_sw_modes, 4, S.spacewarp >= 0 && S.spacewarp <= 3 ? S.spacewarp : 0); break;
@@ -4679,7 +4688,6 @@ static int item_default(int item)
     case I_MENU_SIZE:     S.menu_scale = d->menu_scale; break;
     case I_CROUCH:        S.crouch_head = d->crouch_head; break;
     case I_STEPS:         S.steps = d->steps; break;
-    case I_EARS:          S.ears = d->ears; break;
     case I_ROOM:          S.room = d->room; break;
     case I_SPACEWARP:
     case I_SW_MODE:       S.spacewarp = d->spacewarp; break;
@@ -4868,7 +4876,6 @@ static void menu_change(int dir)
     case I_MENU_SIZE:  S.menu_scale = clampd(S.menu_scale + 0.05 * dir, 0.7, 1.3); break;
     case I_CROUCH:     S.crouch_head = !S.crouch_head; break;
     case I_STEPS:      S.steps = !S.steps; break;
-    case I_EARS:       S.ears = k_ears_at[(ears_index() + (dir < 0 ? 2 : 1)) % 3]; break;
     case I_ROOM:       S.room = !S.room; break;
     case I_SPACEWARP:  S.spacewarp = !S.spacewarp; break;
     case I_SW_MODE:    S.spacewarp = (S.spacewarp + dir + 4) % 4; break;
@@ -8920,6 +8927,116 @@ int xbox_vr_ears(float *roll)
 int xbox_vr_room_echo(void)
 {
     return S.room && S.active;
+}
+
+/* 3D sound by the head now (xbox_vr_sound_head). The head against the
+ * camera is worked out here, on whichever thread moved either (the views
+ * each headset frame, the title's camera each of its frames), and read on
+ * the audio device's thread many times a second. A sequence count guards
+ * it: odd while it is being written, and a reader that sees it change
+ * under it tries again, a few times, then goes without for that block --
+ * neither side ever waits. Two writers at once (the views and the title's
+ * camera, on two threads) is possible: the one that finds the other
+ * writing leaves it, since the other's is as new. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+/* x86 and x64: stores and loads keep their order on the processor, so the
+ * compiler must only be kept from moving them. */
+#define SOUND_FENCE()       _ReadWriteBarrier()
+#define SOUND_TAKE(p)       (_InterlockedExchange((volatile long *)(p), 1L) == 0L)
+#define SOUND_GIVE(p)       ((void)_InterlockedExchange((volatile long *)(p), 0L))
+#else
+#define SOUND_FENCE()       __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define SOUND_TAKE(p)       (__atomic_exchange_n((p), 1L, __ATOMIC_ACQUIRE) == 0L)
+#define SOUND_GIVE(p)       __atomic_store_n((p), 0L, __ATOMIC_RELEASE)
+#endif
+
+static struct {
+    volatile long seq, writing;
+    volatile int  ok;
+    volatile float v[12];               /* right, up, ahead, pos: XboxVrSoundHead's order */
+} g_sound_head;
+static volatile int g_local_players;    /* xbox_vr_set_local_players: 0 not said */
+
+static void sound_head_publish(void)
+{
+    static int said = -1;
+    float v[12];
+    int ok = S.active && S.v.valid && S.cam_from_head && S.ears && g_local_players == 1, k;
+
+    if (ok) {
+        /* The head in the camera's frame; the title's axes have z ahead
+         * where tracking space has -z, so every z is turned round. */
+        VrPose h = pose_mul(pose_inv(S.cam), S.v.head);
+        VrV3 r = q_rotate(h.q, v3(1, 0, 0)), u = q_rotate(h.q, v3(0, 1, 0));
+        VrV3 a = q_rotate(h.q, v3(0, 0, -1));
+        v[0] = (float)r.x; v[1] = (float)r.y;  v[2] = (float)-r.z;
+        v[3] = (float)u.x; v[4] = (float)u.y;  v[5] = (float)-u.z;
+        v[6] = (float)a.x; v[7] = (float)a.y;  v[8] = (float)-a.z;
+        v[9] = (float)h.p.x; v[10] = (float)h.p.y; v[11] = (float)-h.p.z;
+    }
+    if (!SOUND_TAKE(&g_sound_head.writing))
+        return;
+    g_sound_head.seq++;                 /* odd: being written */
+    SOUND_FENCE();
+    g_sound_head.ok = ok;
+    if (ok)
+        for (k = 0; k < 12; k++)
+            g_sound_head.v[k] = v[k];
+    SOUND_FENCE();
+    g_sound_head.seq++;                 /* even: whole */
+    SOUND_GIVE(&g_sound_head.writing);
+    /* Said when it changes, which is when play starts or stops (the camera
+     * follows the head only in play) or the players change. */
+    if (S.active && ok != said) {
+        said = ok;
+        fprintf(stderr, "[VR] 3D sound follows the head as it is heard: %s\n",
+                ok ? "on (one player on this console, the camera following the head)"
+                   : g_local_players == 1 ? "off (the camera is the title's own: a menu, a cutscene, "
+                                            "or the head is not tracked)"
+                   : g_local_players > 1 ? "off (more than one player on this console)"
+                                         : "off (the title has not said how many players this "
+                                           "console has: xbox_vr_set_local_players)");
+    }
+}
+
+int xbox_vr_sound_head(XboxVrSoundHead *out)
+{
+    float v[12];
+    long s1, s2;
+    int tries, ok, k;
+
+    for (tries = 0; tries < 4; tries++) {
+        s1 = g_sound_head.seq;
+        SOUND_FENCE();
+        if (s1 & 1L)
+            continue;
+        ok = g_sound_head.ok;
+        for (k = 0; k < 12; k++)
+            v[k] = g_sound_head.v[k];
+        SOUND_FENCE();
+        s2 = g_sound_head.seq;
+        if (s1 != s2)
+            continue;
+        if (!ok)
+            return 0;
+        memcpy(out->right, v, sizeof out->right);
+        memcpy(out->up, v + 3, sizeof out->up);
+        memcpy(out->ahead, v + 6, sizeof out->ahead);
+        memcpy(out->pos, v + 9, sizeof out->pos);
+        return 1;
+    }
+    return 0;
+}
+
+void xbox_vr_set_local_players(int count)
+{
+    if (count < 0)
+        count = 0;
+    if (count == g_local_players)
+        return;
+    g_local_players = count;
+    sound_head_publish();
 }
 
 /* The head in camera space, in the title's units and axes (as

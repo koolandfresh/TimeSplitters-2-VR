@@ -136,8 +136,8 @@ void sub_000F0EC0(void) { ts2_options_item(sub_000F0EC0_gen); }
  * table of functions): its slabs' places, from the tables at 0x2CCAA8 (the
  * tops; the bottoms at 0x2CCB50, the items' +0x58 at 0x2CCBF8), [slots][slot]
  * as it indexes them, and its slabs from window + 0x3B0, 0x3B4 apart. The
- * items left after Controls and Preferences are taken out are spread
- * evenly over its row (ts2_options_pause, ts2_options_restack). */
+ * items left after Controls and Preferences are taken out are centred on
+ * its row and spaced evenly (ts2_options_pause, ts2_options_restack). */
 extern void sub_000D6FB0_gen(void);
 void sub_000D6FB0(void) { ts2_options_pause(sub_000D6FB0_gen); }
 /* The pause menu's ring of health and armour arcs, sub_000D1DD0: called by
@@ -263,8 +263,12 @@ extern void sub_001ACD10_gen(void);   /* PAL 0x001AD150, -0x440 */
 void sub_001ACD10(void) { ts2_ui_enter(); sub_001ACD10_gen(); ts2_ui_leave(); }
 extern void sub_001ACD90_gen(void);   /* PAL 0x001AD1D0, -0x440 */
 void sub_001ACD90(void) { ts2_ui_enter(); sub_001ACD90_gen(); ts2_ui_leave(); }
+/* The quad drawer: also where the menus' header draws the small title
+ * logo, returning to 0x000897D6, left out while only its VR lettering would
+ * show (ts2_ui_logo_quad). */
+const uint32_t k_ts2_menu_logo_site = 0x000897D6u;
 extern void sub_001B7110_gen(void);   /* PAL 0x001B7520, -0x410 */
-void sub_001B7110(void) { ts2_ui_enter(); sub_001B7110_gen(); ts2_ui_leave(); }
+void sub_001B7110(void) { ts2_ui_logo_quad(sub_001B7110_gen); }
 
 /* Where TimeSplitters 2 (USA, this XBE) draws what: the PAL table with each
  * site moved to the USA return address of the same call -- the shift of its
@@ -728,6 +732,17 @@ void sub_000DA280(void) { ts2_vr_pad_pressed(sub_000DA280_gen); }
 /* VR: the death camera's skip (ts2_vr_dead_skip): the held query in the
  * dead state's update sub_00145E10, called at 0x00145FE1 for action 2. */
 const uint32_t k_ts2_dead_skip = 0x00145FE6u;
+/* ... and the game type it reads there (0x00145F89) to set the death
+ * camera's length: 600 ticks for types 3, 4, 5, 6, 8 and 0x10, 180 for the
+ * rest (the respawn hold-off, ts2_vr_dead_skip). */
+const uint32_t k_ts2_dead_mode = 0x004AD810u;
+/* VR: the level's end screen (ts2_vr_level_end_screen): the level state,
+ * 4 at a level's end (a death in Story, the level won or failed, an Arcade
+ * match over) and 5 to 8 after it, and the per-player menu records, 0x7AC
+ * bytes each, bit 0 of the first word the menu open (as sub_000CBFF0 reads
+ * it, by the player's number at player+4); the end screen is opened by
+ * sub_000D2490. */
+const uint32_t k_ts2_level_end[3] = { 0x004AD6A4u, 0x004AE69Cu, 0x7ACu };
 /* VR: MapMaker's cursor moved by the stick, once a frame (k_ts2_vr_cursor). */
 extern void sub_00086E80_gen(void);
 void sub_00086E80(void) { ts2_vr_cursor_move(sub_00086E80_gen); }
@@ -912,3 +927,37 @@ void sub_0012A5F0(void) { ts2_vr_instance_draw(sub_0012A5F0_gen, sub_001C98AF); 
  * (ts2_vr_lock_marks). */
 extern void sub_000C3E60_gen(void);
 void sub_000C3E60(void) { ts2_vr_lock_marks(sub_000C3E60_gen); }
+
+/* VR: the player's own sounds at the head and the gun (ts2_own_sound_start, _place).
+ * sound_start is sub_001C6210 (cdecl, ten arguments: the second the
+ * position's pointer or 0, the eighth the flags; the slot's index back, 1
+ * to 64, or -1), which copies the position into its slot; sound_place is
+ * sub_001C6090, the position's pointer in esi (the caller's at the start,
+ * the slot's +4 on every later frame, from sub_001C67C0). The slots: from
+ * 0x00451F68, 0x2C bytes each, 64 of them. */
+const uint32_t k_ts2_sound_slots[3] = { 0x00451F68u, 0x2Cu, 64u };
+extern void sub_001C6210_gen(void);
+void sub_001C6210(void) { ts2_own_sound_start(sub_001C6210_gen); }
+extern void sub_001C6090_gen(void);
+void sub_001C6090(void) { ts2_own_sound_place(sub_001C6090_gen); }
+
+/* VR: the echo room by room (ts2_room_echo_frame). The level's rooms: the
+ * pointer to their table at 0x003534D4 (0xB0 bytes a room, from index 1;
+ * +0x6C the room's box, its least corner then its greatest), set as the
+ * level loads by sub_00021050, and their count at 0x004B33DC, by which
+ * sub_0001E270 finds the rooms a point is in. */
+const uint32_t k_ts2_room_table[2] = { 0x003534D4u, 0x004B33DCu };
+
+/* VR: sounds heard through walls (ts2_sound_occlusion), through the level
+ * ray cast above (k_ts2_vr_ray_cast). The number of rooms at 0x004B33DC
+ * (no level loaded while 0); the cast's two records of its last hit, 0x14
+ * bytes each from 0x0039B11C (written by the mesh test sub_0012AFA0 and
+ * copied by sub_0012AF40, read back by the game through sub_0012AF80),
+ * kept and put back around each query; and the object kinds (+0xC) left
+ * out of the test, 0x78 as the AI code's casts pass it (0x0005D057,
+ * 0x0005D195, 0x00062ABD): characters (8) and kinds 0x10, 0x20, 0x40. */
+const uint32_t k_ts2_sound_occlusion[3] = { 0x004B33DCu, 0x0039B11Cu, 0x78u };
+
+/* Texts in each language's string table (the five tables laid end to end;
+ * ts2_vr_quest_text reads no further). */
+const int k_ts2_text_count = 2770;

@@ -49,11 +49,13 @@
  *     listener's right. Left/right placement is right; the console's head
  *     shadowing, interaural delay and front/back coloration are not there.
  *     In VR, 3D SOUND puts a head model in the pan's place on the SDL
- *     backend (head_model, below): each ear's delay, then either measured
- *     ears (the default: a dummy head's measured filters, audio_hrtf.h,
- *     which also tell above from below) or the round head (each ear's head
- *     shadow, and a dulling of sounds behind). Not the console's own HRTF,
- *     which is in the DSP image this runtime does not run.
+ *     backend (head_model, below): each ear's delay, then measured ears (a
+ *     dummy head's measured filters, audio_hrtf.h, which also tell above
+ *     from below), or, in a build without them, the round head (each ear's
+ *     head shadow, and a dulling of sounds behind); and distance cues and
+ *     the head's newest pose (hle_ds3d_mix's "3D SOUND in VR"). Not the
+ *     console's own HRTF, which is in the DSP image this runtime does not
+ *     run.
  *   - The room. A title that sets none worth hearing (TimeSplitters 2 sets
  *     -10000) may give its own for where its player is (xbox_DSoundSetRoom,
  *     heard while VR's ROOM ECHO is on).
@@ -83,6 +85,8 @@ HLE_GROUP(audio)
 #include "audio_path.h"
 #include "hle_dsound_3d.h"
 #include "xbox_vr.h"                /* xbox_vr_ears: 3D SOUND */
+#include "xbox_ds3d.h"              /* xbox_ds3d_set_occlusion_fn */
+#include "audio_ears.h"
 
 int xbox_EnvSwitch(const char *name, int default_on);
 
@@ -159,6 +163,13 @@ typedef struct Voice {
      * multi (pitch and filter) envelope [1]. */
     uint32_t eg[2][10];
     int eg_set[2];
+    /* Occlusion (xbox_ds3d_set_occlusion_fn): the title's last answer, what
+     * is heard now (gliding toward it in hle_ds3d_mix), when it was last
+     * asked and last glided, and the voice's own volume at its last mix
+     * (hundredths of a dB), to leave out voices too quiet to matter. */
+    float occ_target, occ_now;
+    uint64_t occ_asked_ms, occ_glide_ms;
+    int32_t mix_volume;
 } Voice;
 
 static Voice g_voices[VOICES];
@@ -300,8 +311,8 @@ static Vec3 cross3(Vec3 a, Vec3 b)
  * Made for TimeSplitters 2 in VR, where a sound is to be heard from where
  * it is relative to the player. The pan below (the console's HRTF stood in
  * for by loudness) tells left from right and nothing else: a sound behind
- * is heard as one ahead. With 3D SOUND on in the VR menu
- * (xbox_vr_ears), a 3D voice is heard instead as by two ears on a head of
+ * is heard as one ahead. In VR (xbox_vr_ears, always on there), a 3D
+ * voice is heard instead as by two ears on a head of
  * RECOMP_EAR_HEAD_RADIUS, one each side; the mixer does the hearing
  * (audio_output_sdl.c, RecompAudioEars), this works out what each ear gets.
  * For each ear, theta is the angle between the sound and the ear's own
@@ -334,7 +345,9 @@ static Vec3 cross3(Vec3 a, Vec3 b)
  * direction by the head's roll (xbox_vr_ears): with the head on one side, a
  * sound above is heard on the ear that is now nearer to it.
  *
- * Measured ears (3D SOUND's Measured, the default): the same delay, but in
+ * Measured ears (what VR always hears; the round head above is only the
+ * fallback for a build with no measured set, and RECOMP_VR_3D_SOUND=2's,
+ * for comparison): the same delay, but in
  * place of the shadow, the level and the rear, each ear hears the sound
  * through the filter measured at a real dummy head's ear for its direction
  * (audio_hrtf.h), which also tells above from below and ahead from behind.
@@ -345,8 +358,8 @@ static Vec3 cross3(Vec3 a, Vec3 b)
 #define EAR_SHADOW_AT   2.61799388f   /* 150 degrees: the deepest shadow */
 #define EAR_SHADOW_TOP  1.25f         /* the facing ear: at most +2 dB */
 #define EAR_FAR_LEVEL   0.5f          /* -6 dB at the ear facing away */
-#define EAR_NEAR_IN     0.15f         /* metres: in the head... */
-#define EAR_NEAR_OUT    0.5f          /* ...and from here out, round it */
+#define EAR_NEAR_IN     RECOMP_EAR_NEAR_IN    /* metres: in the head... */
+#define EAR_NEAR_OUT    RECOMP_EAR_NEAR_OUT   /* ...and from here out, round it */
 
 static float ear_shadow(float theta)
 {
@@ -363,12 +376,17 @@ static void head_model(Vec3 unit, float metres, float roll, int measured,
     float su = tl > 0.0f ? dot3(unit, g_listener.top) / tl : 0.0f;
     float sf = fl > 0.0f ? dot3(unit, g_listener.front) / fl : 0.0f;
     float across = sr * cosf(roll) + su * sinf(roll);     /* along the line from left ear to right */
-    float up = su * cosf(roll) - sr * sinf(roll);         /* along the head's own up */
     float ahead = ear_shadow(1.5707963f);                 /* a sound straight ahead, either ear */
     float round = (metres - EAR_NEAR_IN) / (EAR_NEAR_OUT - EAR_NEAR_IN);
     float level[2];
     int e;
 
+    /* Where the sound is in the listener's frame, metres, before any roll:
+     * what the mixer places the measured ears from again by the head's
+     * newest pose (RecompAudioEars.place; hle_ds3d_mix sets that). */
+    ears->at[0] = sr * metres;
+    ears->at[1] = su * metres;
+    ears->at[2] = sf * metres;
     if (!(round > 0.0f)) round = 0.0f;
     if (round > 1.0f) round = 1.0f;
     for (e = 0; e < 2; e++) {                             /* 0 the left ear, 1 the right */
@@ -387,15 +405,9 @@ static void head_model(Vec3 unit, float metres, float roll, int measured,
     ears->rear = sf < 0.0f ? -sf * round : 0.0f;
     ears->on = 1;
     if (measured) {
-        /* The measured filters carry the shadow, the level and the rear. */
-        float n = sqrtf(across * across + up * up + sf * sf);
-        ears->measured = 1;
-        ears->dir[0] = n > 0.0f ? across / n : 0.0f;
-        ears->dir[1] = n > 0.0f ? up / n : 0.0f;
-        ears->dir[2] = n > 0.0f ? sf / n : 1.0f;
-        ears->round = round;
-        ears->shadow[0] = ears->shadow[1] = 1.0f;
-        ears->rear = 0.0f;
+        /* The measured filters carry the shadow, the level and the rear
+         * (audio_ears.h, which the mixer also places them with). */
+        recomp_ears_measured(ears, sr, su, sf, metres, roll);
         level[0] = level[1] = 1.0f;
     }
     *level_left = level[0];
@@ -410,6 +422,13 @@ static int32_t gain_to_atten(float gain)
     return (int32_t)lrintf(2000.0f * log10f(gain));
 }
 
+/* Whether the voice is heard through its own rolloff curve (SetRolloffCurve). */
+static int has_curve(const Ds3dBuffer *b)
+{
+    return b->curve && b->curve_points && guest_readable(b->curve, b->curve_points * 4u) &&
+           b->max_distance > b->min_distance;
+}
+
 /* Distance attenuation, hundredths of a dB (<= 0). */
 static int32_t distance_atten(const Voice *v, const Ds3dBuffer *b, float distance)
 {
@@ -422,8 +441,7 @@ static int32_t distance_atten(const Voice *v, const Ds3dBuffer *b, float distanc
         return -10000;
     if (d > b->max_distance)
         d = b->max_distance;
-    if (b->curve && b->curve_points && guest_readable(b->curve, b->curve_points * 4u) &&
-        b->max_distance > b->min_distance) {
+    if (has_curve(b)) {
         float per = (float)b->curve_points / (b->max_distance - b->min_distance);
         float at = (d - b->min_distance) * per;
         uint32_t n = (uint32_t)at, count = b->curve_points;
@@ -498,6 +516,320 @@ static int speaker_of(uint32_t bin)
     }
 }
 
+/* ── 3D SOUND in VR: distance and the head now ──────────────────
+ *
+ * Three things the console never did, for a 3D voice heard through the
+ * head model (xbox_vr_ears) and nothing else: music, menus and every 2D
+ * voice, and every voice outside VR, are mixed exactly as before.
+ *
+ *   distance low-pass  air and distance take a far sound's highs. The ears'
+ *             low-pass (audio_output_sdl.c, ears_run) is open at or inside
+ *             the sound's minimum distance and closes to RECOMP_EAR_FAR_HZ
+ *             at its maximum, by the log of the distance between (each
+ *             doubling of distance dulls it by the same step, as it is
+ *             heard). A maximum past FAR_SPAN times the minimum is taken as
+ *             that, so a sound the title lets carry for ever still dulls.
+ *             RECOMP_DS3D_DISTANCE_LOWPASS=0 turns it off.
+ *   distance echo  a far sound reaches the listener mostly as the room's
+ *             echo, a near one mostly direct. The room send falls WET_SLOPE
+ *             times as many dB as the dry sound does with distance, and at
+ *             most WET_LIFT dB less than it: both still fall, so the whole
+ *             sound gets quieter with distance, but a far one is wetter.
+ *             The same cone and the same room level as before.
+ *             RECOMP_DS3D_DISTANCE_WET=0 turns it off.
+ *   head now  the title places its sounds from its camera once a frame,
+ *             and its camera has the head's turn as it was at the frame's
+ *             start, not its lean or its roll. The mixer places each 3D
+ *             voice's measured ears again as the device takes its sound,
+ *             by the head's newest pose against that camera (head_now,
+ *             xbox_vr_sound_head), which VR gives only while the camera
+ *             follows the head with one player on this console.
+ *             RECOMP_DS3D_HEAD_NOW=0 turns it off.
+ *   soft rolloff  the XDK's inverse-distance arithmetic, -20 log10(1 +
+ *             rolloff (d / min - 1)) dB, is a free field's: with rolloff 1,
+ *             6 dB less for every doubling of distance, from the minimum
+ *             distance on. A sound 16 times its minimum away is down 24 dB
+ *             and lost under anything near; in a room, where walls and floor
+ *             give back much of what a far sound loses, it would not be. So
+ *             the XDK's own figure is taken, then scaled by
+ *               w = SOFT_NEAR + (1 - SOFT_NEAR) u^2,
+ *             u being where the distance lies between the minimum (0) and
+ *             SOFT_END (1) by its log: SOFT_END is the maximum distance, or
+ *             SOFT_SPAN times the minimum if the maximum is further (a title
+ *             that leaves the maximum at its default of a billion). At the
+ *             minimum the fall is half the XDK's (3 dB a doubling with
+ *             rolloff 1), the curve meets the XDK's at SOFT_END and is the
+ *             XDK's from there on, so at and past the maximum every sound
+ *             is as loud as the title made it. With rolloff 1 and SOFT_END
+ *             256 times the minimum: -3 dB at 2x (the XDK -6), -10 at 8x
+ *             (-18), -15 at 16x (-24), -28 at 64x (-36), -48 at 256x (-48).
+ *             Inside the minimum, nothing changes (0 dB); w is at most 1 and
+ *             the XDK's figure at most 0, so no sound is ever louder than the
+ *             title's own level at its minimum distance, and the title's
+ *             rolloff factor still scales the whole fall. A voice with its
+ *             own rolloff curve (SetRolloffCurve) or muted at its maximum
+ *             (DSBCAPS_MUTE3DATMAXDISTANCE, past it) is left as the title
+ *             made it. RECOMP_DS3D_SOFT_ROLLOFF=0 gives the XDK's curve.
+ *   occlusion  a title that can tell what stands between a sound and the
+ *             listener registers a function (include/xbox_ds3d.h); its
+ *             answer, 0 clear to 1 behind solid walls, glides per voice
+ *             at OCC_GLIDE_MS for the whole way, and at 1 the direct sound
+ *             is OCC_DIRECT dB quieter and its highs go through the distance
+ *             low-pass's own filter, its corner pulled to
+ *             RECOMP_EAR_OCCLUDED_HZ (RecompAudioEars.occluded), while the
+ *             room send loses only OCC_SEND dB: what comes round the corner
+ *             is mostly the room's echo, as through a doorway. Asked only on
+ *             a guest thread (occlusion_poll). RECOMP_DS3D_OCCLUSION=0 turns
+ *             it off. */
+#define WET_SLOPE   0.7f
+#define WET_LIFT    600            /* hundredths of a dB: at most 6 dB wetter */
+#define FAR_SPAN    256.0f
+#define SOFT_NEAR   0.5f           /* the share of the XDK's fall just past the minimum */
+#define SOFT_SPAN   256.0f
+#define OCC_DIRECT  800            /* hundredths of a dB at full occlusion: -8 dB */
+#define OCC_SEND    300            /* the room send: -3 dB */
+#define OCC_GLIDE_MS 200.0f        /* clear to fully occluded, or back */
+
+static int vr_cue(int *cached, const char *name, const char *what)
+{
+    if (*cached < 0) {
+        *cached = xbox_EnvSwitch(name, 1);
+        fprintf(stderr, "[DS3D] %s: %s (%s=0 turns it off)\n", what, *cached ? "on" : "off", name);
+    }
+    return *cached;
+}
+
+static int g_cue_lowpass = -1, g_cue_wet = -1, g_cue_head = -1, g_cue_soft = -1;
+
+/* 0 at or inside the minimum distance, 1 at the maximum, by log distance. */
+static float distance_far(const Ds3dBuffer *b, float distance)
+{
+    float lo = b->min_distance, hi = b->max_distance, t;
+
+    if (!(lo > 0.0f) || !(distance > lo))
+        return 0.0f;
+    if (hi > lo * FAR_SPAN)
+        hi = lo * FAR_SPAN;
+    if (!(hi > lo))
+        return 0.0f;
+    t = logf(distance / lo) / logf(hi / lo);
+    return t > 1.0f ? 1.0f : t;
+}
+
+/* The room send's distance attenuation for a dry one of `dist`. */
+static int32_t distance_wet(int32_t dist)
+{
+    int32_t lift = (int32_t)lrintf(-(1.0f - WET_SLOPE) * (float)dist);
+    return dist + (lift < WET_LIFT ? lift : WET_LIFT);
+}
+
+/* The soft rolloff (above): the XDK's distance attenuation `xdk` for this
+ * voice at `distance`, made gentler between the minimum and SOFT_END. */
+static int32_t soft_rolloff(const Ds3dBuffer *b, float distance, int32_t xdk)
+{
+    float lo = b->min_distance, end = b->max_distance, u, w;
+
+    if (xdk >= 0 || xdk <= -10000 || has_curve(b) || !(lo > 0.0f))
+        return xdk;
+    if (end > lo * SOFT_SPAN)
+        end = lo * SOFT_SPAN;
+    if (!(end > lo) || !(distance > lo) || !(distance < end))
+        return xdk;
+    u = logf(distance / lo) / logf(end / lo);
+    w = SOFT_NEAR + (1.0f - SOFT_NEAR) * u * u;
+    return (int32_t)lrintf((float)xdk * w);
+}
+
+/* ── Occlusion (xbox_ds3d_set_occlusion_fn) ──────────────────────
+ *
+ * The title's function is asked from occlusion_poll, which runs only on a
+ * guest thread, at the end of the DirectSound 3D calls the title makes
+ * anyway: a voice's SetPosition and SetAllParameters ask for that voice,
+ * the listener's (immediate) SetPosition and SetAllParameters and
+ * CommitDeferredSettings sweep the voices round-robin. One voice is asked
+ * at most every OCC_EVERY_MS while it is being heard (OCC_IDLE_EVERY_MS
+ * while it is not: it may be about to start), and all voices together at
+ * most OCC_BUDGET times in any OCC_WINDOW_MS. Asked only for 3D voices in
+ * world space whose volume and distance leave them above OCC_QUIET, and
+ * only while the head model is on (the effect is heard through it).
+ *
+ * The answer glides in hle_ds3d_mix. A voice not heard for OCC_IDLE_MS
+ * takes a new answer at once (nothing is playing to jump), so a sound that
+ * starts behind a wall starts muffled. */
+#define OCC_EVERY_MS      100u
+#define OCC_IDLE_EVERY_MS 500u
+#define OCC_IDLE_MS       300u
+#define OCC_BUDGET        8u
+#define OCC_WINDOW_MS     16u
+#define OCC_QUIET         (-4800)  /* hundredths of a dB */
+
+static XboxDs3dOcclusionFn volatile g_occ_fn;
+static uint64_t g_occ_window;
+static uint32_t g_occ_used, g_occ_next;
+/* For the five-second line: answers had, and how many found something. */
+static uint32_t g_occ_asked, g_occ_found;
+static RECOMP_TLS int t_occ_inside;      /* in the title's function: no asking again */
+
+static int occlusion_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = xbox_EnvSwitch("RECOMP_DS3D_OCCLUSION", 1);
+    return on;
+}
+
+void xbox_ds3d_set_occlusion_fn(XboxDs3dOcclusionFn fn)
+{
+    uint32_t i;
+    lock();
+    g_occ_fn = fn;
+    if (!fn)
+        for (i = 0; i < VOICES; i++)
+            g_voices[i].occ_target = 0.0f;     /* glide back to clear */
+    unlock();
+    if (fn)
+        fprintf(stderr, "[DS3D] occlusion: the title gives what stands between a sound and the "
+                "listener; %s (RECOMP_DS3D_OCCLUSION=0 turns it off)\n",
+                occlusion_on() ? "3D voices in VR are muffled behind walls (-8 dB, highs to "
+                                 "1600 Hz, the room echo -3 dB, glided over 200 ms)"
+                               : "off");
+    else
+        fprintf(stderr, "[DS3D] occlusion: the title's function taken away\n");
+}
+
+/* Whether this voice is due an answer now. One too quiet to matter is not
+ * looked at again until it would next be due. Under the lock. */
+static int occlusion_due(Voice *v, const Ds3dListener *l, uint64_t now)
+{
+    const Ds3dBuffer *b = v->pending_set ? &v->pending : &v->now;
+    int idle = !v->used_ms || now - v->used_ms > OCC_IDLE_MS;
+    uint32_t every = idle ? OCC_IDLE_EVERY_MS : OCC_EVERY_MS;
+
+    if (!v->key || !v->is3d || b->mode != DS3DMODE_NORMAL)
+        return 0;
+    if (v->occ_asked_ms && now - v->occ_asked_ms < every)
+        return 0;
+    if (v->mix_volume + distance_atten(v, b, len3(sub3(b->position, l->position))) <= OCC_QUIET) {
+        v->occ_asked_ms = now;
+        return 0;
+    }
+    return 1;
+}
+
+/* Asks the title's function, on this guest thread: for voice `only`, or,
+ * with 0, a sweep of whichever voices are due, round-robin. */
+static void occlusion_poll(uint32_t only)
+{
+    struct { uint32_t key; float src[3]; } ask[OCC_BUDGET];
+    float lis[3], got[OCC_BUDGET], roll;
+    XboxDs3dOcclusionFn fn = g_occ_fn;
+    const Ds3dListener *l;
+    uint32_t n = 0, i, room;
+    uint64_t now;
+
+    if (!fn || t_occ_inside || !enabled() || !occlusion_on() || recomp_audio_path_apu() ||
+        !xbox_vr_ears(&roll))
+        return;
+    now = GetTickCount64();
+    lock();
+    if (now / OCC_WINDOW_MS != g_occ_window) {
+        g_occ_window = now / OCC_WINDOW_MS;
+        g_occ_used = 0;
+    }
+    room = OCC_BUDGET - (g_occ_used < OCC_BUDGET ? g_occ_used : OCC_BUDGET);
+    l = g_listener_pending_set ? &g_listener_pending : &g_listener;
+    lis[0] = l->position.x; lis[1] = l->position.y; lis[2] = l->position.z;
+    if (only) {
+        Voice *v = find(only);
+        if (room && v && occlusion_due(v, l, now)) {
+            v->occ_asked_ms = now;
+            ask[n++].key = v->key;
+        }
+    } else {
+        uint32_t scanned;
+        for (scanned = 0; scanned < VOICES && n < room; scanned++) {
+            Voice *v = &g_voices[g_occ_next];
+            g_occ_next = (g_occ_next + 1u) % VOICES;
+            if (occlusion_due(v, l, now)) {
+                v->occ_asked_ms = now;
+                ask[n++].key = v->key;
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const Voice *v = find(ask[i].key);
+        const Ds3dBuffer *b = v->pending_set ? &v->pending : &v->now;
+        ask[i].src[0] = b->position.x; ask[i].src[1] = b->position.y; ask[i].src[2] = b->position.z;
+    }
+    g_occ_used += n;
+    unlock();
+    if (!n)
+        return;
+
+    /* The title's function may run its own lifted code: every guest
+     * register is put back afterwards, so the DirectSound call this is the
+     * end of returns what it would have, and an LTCG thunk's frame is set
+     * aside as HLE_CALL_ORIGINAL sets it aside. */
+    {
+        struct recomp_cpu saved = g_cpu;
+        uint32_t ltcg = g_hle_ltcg_nargs;
+        g_hle_ltcg_nargs = 0;
+        t_occ_inside = 1;
+        for (i = 0; i < n; i++) {
+            float o = fn(ask[i].src, lis);
+            got[i] = o > 0.0f ? (o < 1.0f ? o : 1.0f) : 0.0f;     /* NaN: clear */
+        }
+        t_occ_inside = 0;
+        g_hle_ltcg_nargs = ltcg;
+        g_cpu = saved;
+    }
+
+    now = GetTickCount64();
+    lock();
+    for (i = 0; i < n; i++) {
+        Voice *v = find(ask[i].key);
+        if (!v)
+            continue;
+        v->occ_target = got[i];
+        if (!v->used_ms || now - v->used_ms > OCC_IDLE_MS)
+            v->occ_now = got[i];              /* not playing: nothing to glide over */
+        g_occ_asked++;
+        if (got[i] > 0.05f)
+            g_occ_found++;
+    }
+    unlock();
+}
+
+/* The voice's occlusion as heard now: glided toward the title's last answer
+ * by the time since the last mix. Under the lock. */
+static float occlusion_glide(Voice *v, uint64_t now)
+{
+    if (v->occ_now != v->occ_target) {
+        float step = v->occ_glide_ms ? (float)(now - v->occ_glide_ms) / OCC_GLIDE_MS : 1.0f;
+        float d = v->occ_target - v->occ_now;
+        if (fabsf(d) <= step)
+            v->occ_now = v->occ_target;
+        else
+            v->occ_now += d > 0.0f ? step : -step;
+    }
+    v->occ_glide_ms = now;
+    return v->occ_now;
+}
+
+/* The mixer's head (recomp_audio_output_set_head), from VR's: on the
+ * device's own thread, never waiting. */
+static int head_now(RecompAudioHead *out)
+{
+    XboxVrSoundHead h;
+    if (!xbox_vr_sound_head(&h))
+        return 0;
+    memcpy(out->right, h.right, sizeof out->right);
+    memcpy(out->up, h.up, sizeof out->up);
+    memcpy(out->ahead, h.ahead, sizeof out->ahead);
+    memcpy(out->pos, h.pos, sizeof out->pos);
+    return 1;
+}
+
 int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int force,
                  RecompAudioMix *mix, uint32_t *route)
 {
@@ -509,7 +841,7 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
     int32_t vols[MAX_BINS];
     uint32_t count, k;
     int three_d, audible = 0;
-    int32_t dist = 0, cone = 0, front = 0, rear = -10000;
+    int32_t dist = 0, wet_dist = 0, cone = 0, front = 0, rear = -10000;
     float ear_left = 1.0f, ear_right = 1.0f, ratio = 1.0f, distance = 0.0f, roll = 0.0f;
     int ears_mode;
     uint64_t now = GetTickCount64();
@@ -542,15 +874,50 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
         if (distance > 0.0f) {
             unit.x /= distance; unit.y /= distance; unit.z /= distance;
         }
-        dist = distance_atten(v, b, distance);
+        dist = wet_dist = distance_atten(v, b, distance);
         cone = cone_atten(b, cone_angle(b->cone_orientation, unit));
         ratio = doppler_ratio(b, unit);
         if ((ears_mode = xbox_vr_ears(&roll)) != 0) {
             /* 3D SOUND: the head model, in place of the pan below; through
-             * measured ears (mode 1) where the mixer has them. */
+             * measured ears (mode 1) where the mixer has them, else the
+             * round head (mode 2, or no measured set in this build). */
+            int measured = ears_mode == 1 && recomp_audio_output_hrtf_ready();
             head_model(unit, distance * b->distance_factor * g_listener.distance_factor, roll,
-                       ears_mode == 1 && recomp_audio_output_hrtf_ready(),
-                       &mix->ears, &ear_left, &ear_right);
+                       measured, &mix->ears, &ear_left, &ear_right);
+            /* The distance cues, occlusion and the head now (above). */
+            if (vr_cue(&g_cue_soft, "RECOMP_DS3D_SOFT_ROLLOFF",
+                       "3D voices in VR fall off with distance more gently between their "
+                       "minimum and maximum (half the XDK's fall at first, the same at the "
+                       "maximum)"))
+                dist = wet_dist = soft_rolloff(b, distance, dist);
+            if (vr_cue(&g_cue_lowpass, "RECOMP_DS3D_DISTANCE_LOWPASS",
+                       "3D voices in VR lose their highs with distance (to 4000 Hz at "
+                       "their maximum)"))
+                mix->ears.distant = distance_far(b, distance);
+            if (vr_cue(&g_cue_wet, "RECOMP_DS3D_DISTANCE_WET",
+                       "3D voices in VR send more of themselves to the room echo with "
+                       "distance (0.7 of the dry sound's fall, at most 6 dB more)"))
+                wet_dist = distance_wet(dist);
+            if (v != &none && (v->occ_now > 0.0f || v->occ_target > 0.0f)) {
+                float o = occlusion_glide(v, now);
+                if (o > 0.0f) {
+                    dist -= (int32_t)lrintf((float)OCC_DIRECT * o);
+                    wet_dist -= (int32_t)lrintf((float)OCC_SEND * o);
+                    mix->ears.occluded = o;
+                }
+            } else if (v != &none) {
+                v->occ_glide_ms = now;
+            }
+            if (measured && vr_cue(&g_cue_head, "RECOMP_DS3D_HEAD_NOW",
+                                   "3D voices in VR placed again by the head's newest turn and "
+                                   "lean as the device plays them (one player on this console)")) {
+                static int given;
+                if (!given) {
+                    given = 1;
+                    recomp_audio_output_set_head(head_now);
+                }
+                mix->ears.place = 1;
+            }
         } else {
             /* Left/right, standing in for the HRTF: the source's component
              * along the listener's right (top x front, as the XDK takes it). */
@@ -590,9 +957,10 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
 
         if (bin == BIN_I3DL2) {
             /* The send into the room: the bin's level, the 3D distance and
-             * cone (the XDK adds them to this bin as to the speakers), and
+             * cone (the XDK adds them to this bin as to the speakers; in VR
+             * the distance falls slower here, distance_wet), and
              * SetI3DL2Source's room level. */
-            if (three_d) atten += dist + cone;
+            if (three_d) atten += wet_dist + cone;
             if (v->i3dl2_set) atten += v->i3dl2_room > 0 ? 0 : v->i3dl2_room;
             if (voice_volume + atten > -ATTEN_SILENT) {
                 mix->reverb[c] += powf(10.0f, (float)atten / 2000.0f);
@@ -650,10 +1018,13 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
                 (double)levels[0][2], (double)levels[0][4], (double)levels[0][5]);
         if (mix->ears.on)
             fprintf(stderr, "[DS3D] voice %08X heard by the head model: delay %.2f/%.2f ms, "
-                    "highs x%.2f/x%.2f, behind %.2f, roll %.0f degrees\n", key,
+                    "highs x%.2f/x%.2f, behind %.2f, roll %.0f degrees, far %.2f, "
+                    "occluded %.2f (asked %.2f), room send at %d, %s\n", key,
                     (double)(mix->ears.delay[0] * 1000.0f), (double)(mix->ears.delay[1] * 1000.0f),
                     (double)mix->ears.shadow[0], (double)mix->ears.shadow[1],
-                    (double)mix->ears.rear, (double)(roll * 57.29578f));
+                    (double)mix->ears.rear, (double)(roll * 57.29578f), (double)mix->ears.distant,
+                    (double)mix->ears.occluded, (double)v->occ_target,
+                    wet_dist, mix->ears.place ? "placed again by the head now" : "as placed");
         fflush(stderr);
         v->trace_ms = now;
     }
@@ -678,8 +1049,10 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
         mix->filter.frequency = f;
         mix->filter.one_over_q = q;
     }
-    if (v != &none)
+    if (v != &none) {
         v->used_ms = now;
+        v->mix_volume = voice_volume;
+    }
     unlock();
     mix->ratio = three_d ? ratio : 1.0f;
     return 1;
@@ -733,10 +1106,32 @@ void xbox_DSoundSetRoom(const XboxDSoundRoom *room)
     unlock();
 }
 
+static void log_room(const RecompI3dl2 *room, int own)
+{
+    fprintf(stderr, "[DS3D] I3DL2 room %d (HF %d), decay %.2f s (HF x%.2f), "
+            "reflections %d after %.3f s, reverb %d after %.3f s, diffusion %.0f, "
+            "density %.0f%s\n", room->room, room->room_hf, (double)room->decay_time,
+            (double)room->decay_hf_ratio, room->reflections,
+            (double)room->reflections_delay, room->reverb, (double)room->reverb_delay,
+            (double)room->diffusion, (double)room->density,
+            own ? " (the title's own for its level, ROOM ECHO)" : "");
+}
+
+/* The room line. A title that crossfades from one room to the next sets a
+ * new room every frame of the fade (TimeSplitters 2: about 24 for one
+ * change), and may set the same one again every frame after. So the line is
+ * written once a room has stood for ROOM_SETTLE_MS, and only when it differs
+ * from the one last written; RECOMP_DS3D_TRACE=1 still writes every set. */
+#define ROOM_SETTLE_MS 250u
+
 void hle_ds3d_service(void)
 {
+    static RecompI3dl2 waiting, logged;
+    static int waiting_own, logged_own = -1, have_waiting;
+    static uint64_t waiting_ms, summary_ms;
     RecompI3dl2 room;
     int dirty, own, any;
+    uint64_t now = GetTickCount64();
     /* Asked outside the lock: VR's settings are its own. */
     int echo = xbox_vr_room_echo();
     lock();
@@ -748,15 +1143,45 @@ void hle_ds3d_service(void)
     g_room_shown_own = own;
     unlock();
     if (dirty) {
-        if (tracing() || own)
-            fprintf(stderr, "[DS3D] I3DL2 room %d (HF %d), decay %.2f s (HF x%.2f), "
-                    "reflections %d after %.3f s, reverb %d after %.3f s, diffusion %.0f, "
-                    "density %.0f%s\n", room.room, room.room_hf, (double)room.decay_time,
-                    (double)room.decay_hf_ratio, room.reflections,
-                    (double)room.reflections_delay, room.reverb, (double)room.reverb_delay,
-                    (double)room.diffusion, (double)room.density,
-                    own ? " (the title's own for its level, ROOM ECHO)" : "");
+        if (tracing()) {
+            log_room(&room, own);
+        } else if (own && any) {
+            if (!have_waiting || memcmp(&waiting, &room, sizeof room) != 0 || waiting_own != own)
+                waiting_ms = now;
+            waiting = room;
+            waiting_own = own;
+            have_waiting = 1;
+        }
         recomp_audio_output_set_reverb(any ? &room : NULL);
+    }
+    if (have_waiting && now - waiting_ms >= ROOM_SETTLE_MS) {
+        have_waiting = 0;
+        if (logged_own != waiting_own || memcmp(&logged, &waiting, sizeof waiting) != 0) {
+            log_room(&waiting, waiting_own);
+            logged = waiting;
+            logged_own = waiting_own;
+        }
+    }
+
+    /* Occlusion's line, every five seconds while there is something to say. */
+    if (now - summary_ms >= 5000u) {
+        uint32_t asked, found, muffled = 0, full = 0, i;
+        summary_ms = now;
+        lock();
+        asked = g_occ_asked;
+        found = g_occ_found;
+        g_occ_asked = g_occ_found = 0;
+        if (g_occ_fn)
+            for (i = 0; i < VOICES; i++)
+                if (g_voices[i].key && g_voices[i].occ_now > 0.05f) {
+                    muffled++;
+                    if (g_voices[i].occ_now > 0.95f)
+                        full++;
+                }
+        unlock();
+        if (asked || muffled)
+            fprintf(stderr, "[DS3D] occlusion: %u asked in 5 s, %u found something in the way; "
+                    "%u voices muffled now (%u fully)\n", asked, found, muffled, full);
     }
 }
 
@@ -925,12 +1350,14 @@ static void stream_frequency(uint32_t key, uint32_t frequency)
 HLE_ORIGINAL(IDirectSoundBuffer_SetPosition);
 HLE_EXPORT(IDirectSoundBuffer_SetPosition)
 {
+    uint32_t key = HLE_ARG(0);
     Vec3 p = { arg_float(1), arg_float(2), arg_float(3) };
     Ds3dBuffer *live, *b = begin_3d(HLE_ARG(0), HLE_ARG(4), &live);
     if (b) { b->position = p; }
     if ((b = live) != NULL) { b->position = p; }
     unlock();
     PASS(IDirectSoundBuffer_SetPosition);
+    occlusion_poll(key);
 }
 
 HLE_ORIGINAL(IDirectSoundBuffer_SetVelocity);
@@ -1057,7 +1484,7 @@ HLE_EXPORT(IDirectSoundBuffer_SetRolloffCurve)
 HLE_ORIGINAL(IDirectSoundBuffer_SetAllParameters);
 HLE_EXPORT(IDirectSoundBuffer_SetAllParameters)
 {
-    uint32_t p = HLE_ARG(1);
+    uint32_t key = HLE_ARG(0), p = HLE_ARG(1);
     if (p && guest_readable(p, 0x40u)) {
         Ds3dBuffer *live, *b = begin_3d(HLE_ARG(0), HLE_ARG(2), &live);
         if (b) read_all_parameters(b, p);
@@ -1065,6 +1492,7 @@ HLE_EXPORT(IDirectSoundBuffer_SetAllParameters)
         unlock();
     }
     PASS(IDirectSoundBuffer_SetAllParameters);
+    occlusion_poll(key);
 }
 
 HLE_ORIGINAL(IDirectSoundBuffer_SetMixBins);
@@ -1086,12 +1514,14 @@ HLE_EXPORT(IDirectSoundBuffer_SetMixBinVolumes_8)
 HLE_ORIGINAL(IDirectSoundStream_SetPosition);
 HLE_EXPORT(IDirectSoundStream_SetPosition)
 {
+    uint32_t key = HLE_ARG(0);
     Vec3 p = { arg_float(1), arg_float(2), arg_float(3) };
     Ds3dBuffer *live, *b = begin_3d(HLE_ARG(0), HLE_ARG(4), &live);
     if (b) { b->position = p; }
     if ((b = live) != NULL) { b->position = p; }
     unlock();
     PASS(IDirectSoundStream_SetPosition);
+    occlusion_poll(key);
 }
 
 HLE_ORIGINAL(IDirectSoundStream_SetVelocity);
@@ -1218,7 +1648,7 @@ HLE_EXPORT(IDirectSoundStream_SetRolloffCurve)
 HLE_ORIGINAL(IDirectSoundStream_SetAllParameters);
 HLE_EXPORT(IDirectSoundStream_SetAllParameters)
 {
-    uint32_t p = HLE_ARG(1);
+    uint32_t key = HLE_ARG(0), p = HLE_ARG(1);
     if (p && guest_readable(p, 0x40u)) {
         Ds3dBuffer *live, *b = begin_3d(HLE_ARG(0), HLE_ARG(2), &live);
         if (b) read_all_parameters(b, p);
@@ -1226,6 +1656,7 @@ HLE_EXPORT(IDirectSoundStream_SetAllParameters)
         unlock();
     }
     PASS(IDirectSoundStream_SetAllParameters);
+    occlusion_poll(key);
 }
 
 HLE_ORIGINAL(IDirectSoundStream_SetMixBins);
@@ -1265,12 +1696,15 @@ HLE_EXPORT(IDirectSoundStream_SetPitch)
 HLE_ORIGINAL(IDirectSound_SetPosition);
 HLE_EXPORT(IDirectSound_SetPosition)
 {
+    uint32_t apply = HLE_ARG(4);
     Vec3 p = { arg_float(1), arg_float(2), arg_float(3) };
     Ds3dListener *live, *l = begin_listener(HLE_ARG(4), &live);
     l->position = p;
     if ((l = live) != NULL) { l->position = p; }
     unlock();
     PASS(IDirectSound_SetPosition);
+    if (!(apply & DS3D_DEFERRED))
+        occlusion_poll(0u);
 }
 
 HLE_ORIGINAL(IDirectSound_SetVelocity);
@@ -1331,7 +1765,7 @@ HLE_EXPORT(IDirectSound_SetDopplerFactor)
 HLE_ORIGINAL(IDirectSound_SetAllParameters);
 HLE_EXPORT(IDirectSound_SetAllParameters)
 {
-    uint32_t p = HLE_ARG(1);
+    uint32_t p = HLE_ARG(1), apply = HLE_ARG(2);
     if (p && guest_readable(p, 0x40u)) {
         Ds3dListener *live, *l = begin_listener(HLE_ARG(2), &live);
         read_listener(l, p);
@@ -1339,6 +1773,8 @@ HLE_EXPORT(IDirectSound_SetAllParameters)
         unlock();
     }
     PASS(IDirectSound_SetAllParameters);
+    if (!(apply & DS3D_DEFERRED))
+        occlusion_poll(0u);
 }
 
 /* The room (DSI3DL2LISTENER, the same fields in the same order as
@@ -1563,6 +1999,8 @@ HLE_EXPORT(IDirectSound_CommitDeferredSettings)
     PASS(IDirectSound_CommitDeferredSettings);
     if (recomp_audio_path_apu())
         hle_ds3d_service();
+    else
+        occlusion_poll(0u);
 }
 
 /* Creation: DSBUFFERDESC { dwSize, dwFlags, dwBufferBytes, lpwfxFormat,

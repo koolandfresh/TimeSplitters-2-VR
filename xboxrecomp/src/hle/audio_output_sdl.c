@@ -28,6 +28,7 @@
 #include "audio_health.h"
 #include "audio_reverb.h"
 #include "audio_hrtf.h"
+#include "audio_ears.h"
 
 #include <SDL3/SDL.h>
 
@@ -51,6 +52,9 @@ typedef struct {
     /* A voice made with the head model on: its sound waits here, heard by
      * the ears as the device takes it (pull_state, below). NULL otherwise. */
     struct pull_state *pull;
+    /* A pull voice's own volume (the submission's), when it is heard in
+     * the ears' levels rather than as SDL's stream gain (ramp_3d). */
+    float    vol;
     /* The voice's reverb send, for the native path's room (the bus below):
      * the same submissions at the same rate and ratio as the voice, so SDL
      * resamples the two alike and the send reaches the room in step with
@@ -99,6 +103,7 @@ typedef struct {
     float    hist[2][2 * HT];
     float    h[2][HT];
     float    dir[3], round;
+    float    lp_y, lp_a;             /* the distance low-pass: its output, its coefficient */
 } ear_state;
 
 /* A voice with the head model on is heard through it as the device takes
@@ -143,6 +148,10 @@ typedef struct {
     ear_state ears;
     const RecompHrtf *hrtf;
     uint32_t hrtf_rate;
+    /* A 3D voice's reverb send where the last submission ended, so a new
+     * level glides across the next instead of stepping (ramp_3d). */
+    float    send_at[2];
+    int      send_live;
 } slot_mix;
 
 /* A mix-in buffer's submix. Mixing is linear, so a voice routed into one is
@@ -363,6 +372,78 @@ static SDL_AudioDeviceID bus_open(float gain)
     return bus;
 }
 
+/* ── 3D voices: glides, and the head now ──────────────────────────
+ *
+ * A 3D voice heard through the ears (in VR) changes level every frame of
+ * the title's as it and the listener move. The ears' levels already glide
+ * across each block (ears_run); two other levels did not:
+ *
+ *   - its volume, which SDL applies as the stream's gain, one value for
+ *     each block the device takes: a change stepped at the block's start.
+ *     A pull voice's volume is now part of the ears' levels instead
+ *     (pull_publish), so it glides with them, at the same moment.
+ *   - its reverb send, worked out with its sound as it is submitted: one
+ *     level for each submission. It now glides from where the last one
+ *     ended (mix_pcm).
+ *
+ * RECOMP_AUDIO_3D_RAMP=0 steps both again. 2D voices (music, menus) are
+ * mixed as they always were, whichever it is. */
+static int ramp_3d(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_AUDIO_3D_RAMP");
+        on = !(e && strcmp(e, "0") == 0);
+        fprintf(stderr, "[audio-output] 3D voices' volume and room send glide across each block: "
+                "%s (RECOMP_AUDIO_3D_RAMP=0 steps them)\n", on ? "on" : "off");
+    }
+    return on;
+}
+
+/* The head's newest pose against the title's camera (audio_output.h,
+ * recomp_audio_output_set_head), and the ears placed again by it: the
+ * sound's place in the listener's frame (RecompAudioEars.at) less the
+ * head's lean, turned into the head's own axes -- which carry its roll,
+ * so none is added. A sound the title puts at its camera (within half a
+ * metre: the player's own) stays at the middle of the head, as placed:
+ * the lean is taken off it in full only from a metre out. */
+#define EAR_LEAN_IN  0.5f
+#define EAR_LEAN_OUT 1.0f
+
+static RecompAudioHeadFn g_head_fn;
+
+void recomp_audio_output_set_head(RecompAudioHeadFn fn)
+{
+    __atomic_store_n(&g_head_fn, fn, __ATOMIC_RELEASE);
+}
+
+static int ears_by_head(const RecompAudioEars *in, RecompAudioEars *out)
+{
+    RecompAudioHeadFn fn = __atomic_load_n(&g_head_fn, __ATOMIC_ACQUIRE);
+    RecompAudioHead h;
+    float d[3], at, w, x, y, z, m;
+    uint32_t k;
+
+    if (!fn || !in->on || !in->measured || !in->place || !fn(&h))
+        return 0;
+    at = sqrtf(in->at[0] * in->at[0] + in->at[1] * in->at[1] + in->at[2] * in->at[2]);
+    w = (at - EAR_LEAN_IN) / (EAR_LEAN_OUT - EAR_LEAN_IN);
+    if (!(w > 0.0f)) w = 0.0f;
+    if (w > 1.0f) w = 1.0f;
+    for (k = 0; k < 3u; k++)
+        d[k] = in->at[k] - w * h.pos[k];
+    x = d[0] * h.right[0] + d[1] * h.right[1] + d[2] * h.right[2];
+    y = d[0] * h.up[0] + d[1] * h.up[1] + d[2] * h.up[2];
+    z = d[0] * h.ahead[0] + d[1] * h.ahead[1] + d[2] * h.ahead[2];
+    m = sqrtf(x * x + y * y + z * z);
+    *out = *in;
+    if (m > 0.0f)
+        recomp_ears_measured(out, x / m, y / m, z / m, m, 0.0f);
+    else
+        recomp_ears_measured(out, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    return 1;
+}
+
 /* ── The head model (RecompAudioEars) ────────────────────────────
  *
  * One channel in, two ears out, a block at a time, for a mono voice on a
@@ -382,9 +463,54 @@ static SDL_AudioDeviceID bus_open(float gain)
  * Measured ears (audio_hrtf.h): each ear's measured filter for the sound's
  * direction, blended toward no filter as the sound nears the head's middle.
  * When the direction moves, the block is heard through both the old filters
- * and the new, faded from one to the other across it. */
+ * and the new, faded from one to the other across it.
+ *
+ * Before either, the distance low-pass (RecompAudioEars.distant): one pole,
+ * y += a (x - y), heard by both ears alike. Its corner falls from
+ * RECOMP_EAR_OPEN_HZ to RECOMP_EAR_FAR_HZ by equal steps of pitch as `distant`
+ * goes from 0 to 1, and a is lifted toward 1 by however near `distant` is to 0,
+ * so at 0 it is exactly 1 -- no filter -- with nothing to jump over on the
+ * way. a glides across each block from where the last one left it, as the
+ * delays and levels do.
+ *
+ * Occlusion (RecompAudioEars.occluded, 0..1) is the same filter, not a
+ * second one after it: the corner distance gives is moved toward
+ * RECOMP_EAR_OCCLUDED_HZ by that share of the way in pitch (a corner
+ * already below it stays). The lift toward no filter is then taken from
+ * where the corner ended up, so a near sound behind a wall is filtered too.
+ * With occluded 0 the arithmetic is the distance's alone, unchanged. */
 #define EAR_REAR_HZ   3000.0f
 #define EAR_REAR_KEEP 0.5f
+
+static float far_coefficient(float distant, float occluded, uint32_t rate)
+{
+    float t = distant, fc, af, ao, a;
+
+    if (occluded > 0.0f && rate) {
+        float o = occluded > 1.0f ? 1.0f : occluded;
+        if (!(t > 0.0f)) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        fc = RECOMP_EAR_OPEN_HZ * powf(RECOMP_EAR_FAR_HZ / RECOMP_EAR_OPEN_HZ, t);
+        if (fc > RECOMP_EAR_OCCLUDED_HZ)
+            fc *= powf(RECOMP_EAR_OCCLUDED_HZ / fc, o);
+        /* How far down the distance scale that corner is, for the lift. */
+        t = logf(fc / RECOMP_EAR_OPEN_HZ) / logf(RECOMP_EAR_FAR_HZ / RECOMP_EAR_OPEN_HZ);
+        if (t > 1.0f) t = 1.0f;
+        af = 1.0f - expf(-6.2831853f * fc / (float)rate);
+        ao = 1.0f - expf(-6.2831853f * RECOMP_EAR_OPEN_HZ / (float)rate);
+        a = af + (1.0f - ao) * (1.0f - t);
+        return a > 1.0f ? 1.0f : a;
+    }
+    if (!(t > 0.0f) || !rate)
+        return 1.0f;
+    if (t > 1.0f)
+        t = 1.0f;
+    fc = RECOMP_EAR_OPEN_HZ * powf(RECOMP_EAR_FAR_HZ / RECOMP_EAR_OPEN_HZ, t);
+    af = 1.0f - expf(-6.2831853f * fc / (float)rate);
+    ao = 1.0f - expf(-6.2831853f * RECOMP_EAR_OPEN_HZ / (float)rate);
+    a = af + (1.0f - ao) * (1.0f - t);
+    return a > 1.0f ? 1.0f : a;
+}
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -431,7 +557,8 @@ static void ears_run(ear_state *st, const RecompAudioEars *ears, const float gai
     float dfrom[2], dstep[2], gfrom[2], gstep[2];
     float b0[2], b1[2], a1[2], rear_k = 0.0f, rear_keep = 1.0f;
     float hn[2][HT];
-    int measured = ears->measured && hrtf, fresh = !st->live, fade = 0;
+    float lp_to = far_coefficient(ears->distant, ears->occluded, rate), lp_from, lp_step;
+    int measured = ears->measured && hrtf, fresh = !st->live, fade = 0, lp;
     uint32_t f, e, k;
 
     if (!frames || !rate)
@@ -439,7 +566,12 @@ static void ears_run(ear_state *st, const RecompAudioEars *ears, const float gai
     if (fresh) {
         memset(st, 0, sizeof *st);
         st->live = 1;
+        st->lp_a = lp_to;
     }
+    lp_from = st->lp_a;
+    lp_step = (lp_to - lp_from) / (float)frames;
+    st->lp_a = lp_to;
+    lp = lp_from < 1.0f || lp_to < 1.0f;
     /* Only the difference between the ears is heard: the delay both share
      * (a quarter of a millisecond for a sound ahead) is taken off, so the
      * nearer ear reads whole frames and only the far one is read between
@@ -500,6 +632,12 @@ static void ears_run(ear_state *st, const RecompAudioEars *ears, const float gai
 
     for (f = 0; f < frames; f++) {
         float x = in[f], fade_w = (float)(f + 1u) / (float)frames;
+        if (lp) {
+            st->lp_y += (lp_from + lp_step * (float)(f + 1u)) * (x - st->lp_y);
+            x = st->lp_y;
+        } else {
+            st->lp_y = x;           /* open: kept level with the sound, to close smoothly */
+        }
         if (!measured) {
             st->rear_low += rear_k * (x - st->rear_low);
             x = st->rear_low + rear_keep * (x - st->rear_low);
@@ -563,6 +701,7 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
     float into[2][RECOMP_FOLD_MAX_CHANNELS];
     uint32_t n = g_out_channels, k;
     float *sendp = NULL, *mono = NULL;
+    float sfrom[2] = { 0.0f, 0.0f }, sstep[2] = { 0.0f, 0.0f };
     int ears = !mono_only && mix->ears.on && n == 2u && channels == 1u && rate > 0u;
 
     if (need > cap) {
@@ -594,6 +733,15 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
         sendp = sendbuf;
         *send_out = sendbuf;
     }
+    /* The send's level: a 3D voice's (its ears on) from where the last
+     * submission left it (ramp_3d); any other's as it is, unchanged. */
+    for (c = 0; c < 2u; c++) {
+        int glide = mix->ears.on && m->send_live && frames && ramp_3d();
+        sfrom[c] = glide ? m->send_at[c] : mix->reverb[c];
+        sstep[c] = glide ? (mix->reverb[c] - sfrom[c]) / (float)frames : 0.0f;
+        m->send_at[c] = mix->reverb[c];
+    }
+    m->send_live = mix->ears.on && sendp;
 
     for (c = 0; c < 2u; c++)
         for (k = 0; k < n; k++) {
@@ -622,7 +770,7 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
                 for (k = 0; k < n; k++)
                     o[k] += x * into[c][k];
             if (sendp)
-                sendp[(size_t)f * n] += x * mix->reverb[c];
+                sendp[(size_t)f * n] += x * (sfrom[c] + sstep[c] * (float)(f + 1u));
         }
     }
     if (mono_only) {
@@ -631,11 +779,13 @@ static float *mix_pcm(slot_mix *m, const RecompAudioMix *mix, const uint8_t *pcm
     }
     if (ears) {
         float gain[2] = { into[0][0], into[0][1] };
+        RecompAudioEars now;
         if (m->hrtf_rate != rate) {
             m->hrtf = recomp_hrtf_at(rate);
             m->hrtf_rate = rate;
         }
-        ears_run(&m->ears, &mix->ears, gain, m->hrtf, rate, mono, buf, frames);
+        ears_run(&m->ears, ears_by_head(&mix->ears, &now) ? &now : &mix->ears, gain, m->hrtf,
+                 rate, mono, buf, frames);
     } else {
         m->ears.live = 0;
     }
@@ -676,15 +826,16 @@ static uint32_t pull_waiting(pull_state *p)
     return n;
 }
 
-/* The slot's newest mix, for the next block the device takes. */
-static void pull_publish(pull_state *p, const RecompAudioMix *mix)
+/* The slot's newest mix, for the next block the device takes; `vol` is the
+ * voice's own volume where the ears' levels carry it (ramp_3d), else 1. */
+static void pull_publish(pull_state *p, const RecompAudioMix *mix, float vol)
 {
     float gain[2];
     ear_gains(mix, gain);
     pthread_mutex_lock(&p->lock);
     p->ears = mix->ears;
-    p->gain[0] = gain[0];
-    p->gain[1] = gain[1];
+    p->gain[0] = gain[0] * vol;
+    p->gain[1] = gain[1] * vol;
     pthread_mutex_unlock(&p->lock);
 }
 
@@ -724,9 +875,13 @@ static void SDLCALL pull_more(void *userdata, SDL_AudioStream *stream, int addit
 {
     pull_state *p = (pull_state *)userdata;
     uint32_t want = additional > 0 ? (uint32_t)additional / MIX_FRAME_BYTES : 0u;
+    RecompAudioEars now;
+    const RecompAudioEars *ears;
 
     (void)total;
     pthread_mutex_lock(&p->lock);
+    /* Placed by the head as it is now, where there is a pose for it. */
+    ears = (p->count && want && ears_by_head(&p->ears, &now)) ? &now : &p->ears;
     while (want && p->count) {
         uint32_t n = want < p->count ? want : p->count, i;
         if (n > PULL_BLOCK)
@@ -737,7 +892,7 @@ static void SDLCALL pull_more(void *userdata, SDL_AudioStream *stream, int addit
         p->count -= n;
         want -= n;
         if (p->ears.on) {
-            ears_run(&p->st, &p->ears, p->gain, p->hrtf, p->rate, p->in, p->out, n);
+            ears_run(&p->st, ears, p->gain, p->hrtf, p->rate, p->in, p->out, n);
         } else {
             p->st.live = 0;
             for (i = 0; i < n; i++) {
@@ -1266,7 +1421,7 @@ void recomp_audio_output_set_mix(uint32_t slot, const RecompAudioMix *mix)
         /* A pull voice hears it from the next block the device takes, not
          * from the next submission. */
         if (g_voices[slot].pull && effective_mix(slot, g_voices[slot].channels, &eff))
-            pull_publish(g_voices[slot].pull, &eff);
+            pull_publish(g_voices[slot].pull, &eff, ramp_3d() ? g_voices[slot].vol : 1.0f);
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -1479,6 +1634,7 @@ int recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t bytes
         v->channels = channels;
         v->bits_per_sample = bits_per_sample;
         v->mixed = mixed_now;
+        g_mixes[slot].send_live = 0;    /* a new sound: its send starts where it is */
     }
     if (v->mixed && v->mix_applied != g_mixes[slot].generation) {
         float ratio = eff.ratio;
@@ -1501,7 +1657,10 @@ int recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t bytes
             v->big_gain_steps++;     /* more than about half a dB */
     }
     v->last_gain = gain;
-    SDL_SetAudioStreamGain(v->stream, gain);
+    /* A pull voice's volume glides with its ears' levels (ramp_3d): SDL's
+     * gain is then 1, and pull_publish carries it. */
+    v->vol = gain;
+    SDL_SetAudioStreamGain(v->stream, v->pull && ramp_3d() ? 1.0f : gain);
 
     /* A send stream once the voice sends to a room, started as far behind
      * as the voice has queued so the two line up. */
@@ -1573,7 +1732,7 @@ int recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t bytes
         const float *mono = mix_pcm(&g_mixes[slot], &eff, pcm, bytes, channels,
                                     bits_per_sample, sample_rate, &out_bytes,
                                     v->send ? &send : NULL, 1);
-        pull_publish(v->pull, &eff);
+        pull_publish(v->pull, &eff, ramp_3d() ? gain : 1.0f);
         if (!mono || !pull_append(v->pull, mono, out_bytes / 4u)) {
             drop_buffer(slot, "submit");
             pthread_mutex_unlock(&g_lock);

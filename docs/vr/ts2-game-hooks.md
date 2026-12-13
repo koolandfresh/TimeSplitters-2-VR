@@ -1091,6 +1091,37 @@ its listener: it places every sound relative to a camera itself.
   Factory, 65 Scrapyard; then 100 MapMaker's maps (`tileset`), 101 the
   front end, 102 MapMaker's editor, 103 loading, 104 the credits, 105 the
   story's front end, 106 the intro.
+- **Through walls** (SOUND OCCLUSION, `ts2_sound_occlusion`, USA): the
+  toolkit asks, from inside the game's DirectSound calls, how much level
+  lies between listener and sound. The points it has are DirectSound's
+  (above: against the camera, z negated), so they are taken back into the
+  world through the camera's view 3x3 ([+0x208]) and eye (+0x27C). The test
+  is the level ray cast `sub_00020160(room, from, step, endless, hit,
+  normal, room_out, skip, flags, list)`: a wrapper of
+  `sub_0001FE80(1, ...)`, which walks the rooms the segment crosses
+  (`sub_0001F8D0`) and in each tests the room's walls and the objects
+  listed in it (`sub_00154DF0`; lists at `0x496920`/`0x496CA0` by room,
+  rebuilt each frame by `sub_0014A230`). `endless` 0 makes it a segment;
+  `skip` leaves out objects whose kind (+0xC) shares a bit with it (8 is
+  characters, sent to `sub_00040F30`; the AI's casts to path points pass
+  0x78, the camera's -3); `flags` matters only for characters; the return
+  is the record hit, or 0. No material is read: the mesh test
+  (`sub_0012AFA0`) tests collision groups 0 and 2 of each model, never
+  group 1, with one-sided faces (`sub_000B9E20`: hit from the front only;
+  group 2 of a kind-0x10000 object from both), and its hit record is
+  model, part, group, cell, face. So nothing marks a surface see-through;
+  a fence in a model's group 1 is not met, one in group 0 is a wall.
+  Globals it writes:
+  the last hit's two 0x14-byte records from `0x39B11C` (`sub_0012AFA0`,
+  `sub_0012AF40`; read back with `sub_0012AF80`), and with characters
+  tested `0x35666C`/`0x356670`; an object's stale rotation is rebuilt into
+  it (`sub_0014D830`). Four segments a sound (eye, both ears, crown, to
+  points round the sound), weighted 0.4/0.2/0.2/0.2; nothing within 1 m,
+  fading out from 24 to 30 m, at most 64 segments a frame. Outdoors (open
+  sky over the listener by the same cast straight up, or a room the echo
+  calls open or vast) the sound end is raised 1.1 m and the answer halved.
+  `RECOMP_TS2_SOUND_OCCLUSION=0` off; `RECOMP_TS2_SOUND_OCCLUSION_TRACE=1`
+  logs what the segments meet (record, kind, type, room, group, distance).
 
 ## Prototype switches (all off by default)
 

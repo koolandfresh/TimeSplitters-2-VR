@@ -3,6 +3,41 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.10
+
+- The Minigun's rod under the barrels and its ammo feed are closed, as are
+  its grip, carrying handle and side rails.
+- Sounds behind walls are muffled and quieter, with their echo still heard
+  round the corner. Outdoors the muffling is gentler, as low ground and
+  open space let more through.
+- Distant sounds fade out more gently, so gunfire and voices across a level
+  stay audible at mid range; nearby sounds are no louder than before.
+- Moving between rooms changes the echo smoothly, with no clicks.
+- The pause menu's OPTIONS page has its three entries evenly spaced and
+  centred, as the game spaces its other pause pages.
+- In VR the game's own messages name the Quest: saves go to "Quest
+  Storage", memory card messages read "Quest Storage (Cards)".
+- The Soviet S47 is held at three quarters of the game's size, as it was
+  far too large in the hand.
+- The Minigun's right side is complete, mirrored from its left.
+- After a death in Arcade and multiplayer, the triggers no longer skip the
+  death camera, so firing as you die no longer respawns you before you see
+  who killed you. A or X still skip it, after the first second and a half.
+- The end-of-level screen opens straight onto the virtual screen, instead
+  of sliding in over the 3D world first.
+- The "VR" under the logo no longer peeks over the top of the menus as a
+  menu screen changes.
+- Your own character's sounds, such as pain and death cries, now follow
+  your head instead of staying where they started.
+- 3D sound is always on: the setting is gone and every sound is heard
+  through the measured ears. Far sounds are duller and echo more, volume
+  changes no longer click, and sounds stay put as you lean or turn your
+  head.
+- Your gunfire comes from the gun in your hand, and each gun of a pair from
+  its own hand.
+- The echo changes with the room you are in: small rooms sound tight, open
+  areas and huge spaces nearly dry, and it fades smoothly between rooms.
+
 ## 1.1.9
 
 - Held guns are more solid: the grip covers now match the game's own
