@@ -45,8 +45,9 @@ Claude was used for development; without it this project would not exist. It sti
 - TimeSplitters 2, the **USA** Xbox release: a disc image (`.iso`) or a
   folder with the disc's files. The PAL release is not supported yet, and
   the app says so if it is given one.
-- A way to install the APK: SideQuest on a PC, `adb`, or SideQuest on the
-  headset itself if you download the APK there.
+- On a Quest, a way to install the APK: SideQuest on a PC, `adb`, or
+  SideQuest on the headset itself if you download the APK there.
+- On a PC, Windows 10 or 11 (64-bit), and a few GB free for the build.
 
 ### Checking your copy
 
@@ -77,6 +78,12 @@ To check it on a PC:
 
 ## Install and play
 
+Both downloads are on the [releases page](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest):
+`ts2vr-<version>.apk` for the Quest, `ts2vr-pc-<version>-windows-x86_64.zip`
+for a PC. Both have the same version number.
+
+### On a Meta Quest
+
 1. Install the APK on the headset: with SideQuest, or
    `adb install -r ts2vr-<version>.apk`.
 2. Copy your disc image or the disc's folder onto the headset over USB, into
@@ -85,6 +92,23 @@ To check it on a PC:
    Sources, allow it to read your files, and pick your copy of the game.
 4. The first start builds the game on the headset, which takes a few
    minutes. After that it starts straight into the game.
+
+### On a PC
+
+1. Unzip `ts2vr-pc-<version>-windows-x86_64.zip` into a folder of its own,
+   somewhere you can write to (not Program Files).
+2. Start `ts2vr-pc.exe` and pick your disc image or the disc's folder. It
+   builds the game on your PC, which takes a few minutes the first time.
+3. Start your headset's PC VR app (Virtual Desktop, SteamVR or Quest Link),
+   then press Play in the launcher.
+
+Everything stays in that folder: the built game, your saves, MapMaker maps
+and settings. Windows may warn that the program is unrecognised, as it is not
+signed: choose More info, then Run anyway. To update, the VR menu's Update row
+downloads the new zip into `updates\`: close the game and unzip it over the
+folder.
+
+### Playing
 
 Click both sticks for the VR menu. Hold the Meta button to recentre.
 
