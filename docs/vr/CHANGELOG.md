@@ -3,6 +3,20 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.1.13
+
+- Gameplay AMMO defaults to Normal again. It was kept in the menu's
+  settings file as `title_ammo`, the name MapMaker's ITEMS AMMO is kept
+  under too, so MapMaker's Normal (2) was read back as Endless: every
+  saved menu gave endless ammo. Its row is now kept as
+  `title_gameplay_ammo` (an earlier choice of No reload or Endless has to
+  be made again).
+- The Randomizer's MUSIC shared `title_music` with MapMaker's MUSIC and is
+  now kept as `title_randomizer_music`.
+- The toolkit lets a title give a row its own saved name
+  (`xbox_vr_row_saved_as`), and says in the log when two rows are kept
+  under one name.
+
 ## 1.1.12
 
 - Faster frames on the busiest maps (Ice Station with the most bots). The

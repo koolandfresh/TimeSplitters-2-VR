@@ -554,6 +554,13 @@ void xbox_vr_page_option(const char *heading, const char *label, float *value,
 #define XBOX_VR_PAGE_AUDIO    106
 #define XBOX_VR_PAGE_SCREEN   107
 void xbox_vr_title_page_at(int page, const char *name, const char *about);
+/* The name a row is kept under in vr_menu.conf, where its label alone
+ * would be another page's row's too: the row with this heading and label,
+ * registered after this call, is kept as `key` (up to 47 characters, kept
+ * by the caller) and not as title_<label>. Up to 16. Two rows kept under one
+ * name read each other's value -- a choice of 2 on one page could be the
+ * other's third -- and are said in the log when the second is added. */
+void xbox_vr_row_saved_as(const char *heading, const char *label, const char *key);
 void xbox_vr_page_choice_at(int page, const char *heading, const char *label, float *value,
                             const char *const *names, int count);
 void xbox_vr_page_option_at(int page, const char *heading, const char *label, float *value,

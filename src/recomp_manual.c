@@ -6637,6 +6637,11 @@ static void ts2_play_init(void)
     }
     ts2_vr_storage_name();              /* "Xbox hard disk" reads "Quest Storage" (VR only) */
     ts2_vr_quest_text();                /* every other "Xbox" reads "Quest" (VR only) */
+    /* Kept under a name of its own: as title_ammo it was MapMaker's ITEMS
+     * AMMO's too, whose Normal (2) read back here as Endless, so every
+     * player with a saved menu had endless ammo. Its old value is not read:
+     * Normal until chosen again. */
+    xbox_vr_row_saved_as("YOU", "AMMO", "title_gameplay_ammo");
     for (i = 0; i < TS2_PLAY_COUNT; i++) {
         const char *v = getenv(k_ts2_play[i].env);
         g_ts2_play_at[i] = (float)k_ts2_play[i].as_is;
@@ -8184,6 +8189,8 @@ static void ts2_rando_menu(void)
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "ENEMY NUMBERS", &g_rando_numbers, k_rando_numbers, 3);
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "TOUGHNESS", &g_rando_tough, k_rando_tough, 4);
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "LEVEL TWIST", &g_rando_twist, k_rando_twist_counts, 3);
+    /* Kept under a name of its own: as title_music it was MapMaker's too. */
+    xbox_vr_row_saved_as("WHAT CHANGES", "MUSIC", "title_randomizer_music");
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "MUSIC", &g_rando_music, k_rando_music_names, 2);
     {
         /* What each row does, in the menu's right-hand column. */

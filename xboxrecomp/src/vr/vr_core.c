@@ -1722,8 +1722,12 @@ static struct {
     const float *when;                  /* shown only while *when is when_eq (xbox_vr_page_shown_when) */
     float when_eq;
     float def;                          /* a kept value's own, as the title gave it (PAGE DEFAULTS) */
+    char key[48];                       /* its name in vr_menu.conf (title_<label>, or the title's) */
 } g_title_opt[TITLE_OPTS];
 static int g_title_opts;
+/* The names the title has given rows (xbox_vr_row_saved_as). */
+static struct { const char *heading, *label, *key; } g_row_key[16];
+static int g_row_keys;
 
 static double clampd(double v, double lo, double hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -2068,7 +2072,7 @@ static void menu_store_apply(void)
         for (t = 0; t < g_title_opts; t++) {
             if (g_title_opt[t].kind || g_title_opt[t].nokeep)
                 continue;               /* a button or a line, or the title's: nothing kept */
-            title_opt_key(g_title_opt[t].label, key, sizeof key);
+            snprintf(key, sizeof key, "%s", g_title_opt[t].key);
             if ((v = menu_store_get(key)) != NULL) {
                 float x = (float)atof(v);
                 *g_title_opt[t].value = x < g_title_opt[t].lo ? g_title_opt[t].lo :
@@ -2455,7 +2459,7 @@ int vr_core_gun_piece_hidden(int hand, unsigned prog, unsigned count)
 
 static void menu_store_save(const char *why)
 {
-    char path[600], key[40];
+    char path[600];
     FILE *fp;
     int t;
 
@@ -2529,8 +2533,7 @@ static void menu_store_save(const char *why)
     for (t = 0; t < g_title_opts; t++) {
         if (g_title_opt[t].kind || g_title_opt[t].nokeep)
             continue;
-        title_opt_key(g_title_opt[t].label, key, sizeof key);
-        fprintf(fp, "%s=%g\n", key, (double)*g_title_opt[t].value);
+        fprintf(fp, "%s=%g\n", g_title_opt[t].key, (double)*g_title_opt[t].value);
     }
     fclose(fp);
     /* What was written is what a title option registered later reads. */
@@ -2607,10 +2610,28 @@ static void title_opt_add_kept(const char *label, float *value, float lo, float 
     g_title_opt[g_title_opts].heading = heading;
     g_title_opt[g_title_opts].nokeep = !keep;
     g_title_opt[g_title_opts].def = *value;     /* before the kept choice, below */
+    {
+        /* Its name in vr_menu.conf: the title's for it, else title_<label>;
+         * and one another row is kept under already said (the GAMEPLAY
+         * page's AMMO and MapMaker's were both title_ammo: MapMaker's
+         * Normal, 2, came back as Endless). */
+        int k;
+        char *key = g_title_opt[g_title_opts].key;
+        title_opt_key(label, key, sizeof g_title_opt[0].key);
+        for (k = 0; k < g_row_keys; k++)
+            if (heading && strcmp(g_row_key[k].heading, heading) == 0 && strcmp(g_row_key[k].label, label) == 0) {
+                snprintf(key, sizeof g_title_opt[0].key, "%s", g_row_key[k].key);
+                break;
+            }
+        for (k = 0; k < g_title_opts && keep; k++)
+            if (!g_title_opt[k].kind && !g_title_opt[k].nokeep && strcmp(g_title_opt[k].key, key) == 0)
+                fprintf(stderr, "[VR] menu: the rows %s (%s) and %s (%s) are both kept as %s; "
+                        "they read each other's value (xbox_vr_row_saved_as)\n", g_title_opt[k].label,
+                        g_title_opt[k].heading ? g_title_opt[k].heading : "-", label, heading ? heading : "-", key);
+    }
     if (keep) {
-        char key[40];
+        const char *key = g_title_opt[g_title_opts].key;
         const char *v;
-        title_opt_key(label, key, sizeof key);
         if ((v = menu_store_get(key)) != NULL) {
             float f = (float)atof(v);
             *value = f < lo ? lo : f > hi ? hi : f;
@@ -2618,6 +2639,16 @@ static void title_opt_add_kept(const char *label, float *value, float lo, float 
         }
     }
     g_title_opts++;
+}
+
+void xbox_vr_row_saved_as(const char *heading, const char *label, const char *key)
+{
+    if (!heading || !label || !key || !*key || g_row_keys >= (int)(sizeof g_row_key / sizeof g_row_key[0]))
+        return;
+    g_row_key[g_row_keys].heading = heading;
+    g_row_key[g_row_keys].label = label;
+    g_row_key[g_row_keys].key = key;
+    g_row_keys++;
 }
 
 static void title_opt_add(const char *label, float *value, float lo, float hi, float step,
