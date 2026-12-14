@@ -29,12 +29,16 @@ import java.net.UnknownHostException;
  * in src/vr/vr_openxr.c): the latest release of the project the title names
  * in the menu's foot (xbox_vr_menu_link "github.com/<owner>/<repo>").
  *
- * The first press asks GitHub for the latest release. When its version is
- * newer than this build's, the next press downloads its APK into the app's
- * files folder (updates/) and hands it to the system's installer, which asks
- * to confirm. The release is signed with the same key, so it installs over
- * this one and the app's data (saves, settings) stays. If the install does
- * not go through, the APK stays in updates/ to install another way.
+ * A press asks GitHub for the latest release. When its version is newer
+ * than this build's, the notes of every release since this build's are
+ * kept (notes()), for the VR menu's WHAT'S NEW window to show; nothing is
+ * downloaded until its INSTALL is pressed (pressInstall), which downloads
+ * the release's APK into the app's files folder (updates/) and hands it to
+ * the system's installer, which asks to confirm. The release is signed with
+ * the same key, so it installs over this one and the app's data (saves,
+ * settings) stays. If the install does not go through, the APK stays in
+ * updates/ to install another way. A release may carry other downloads
+ * (the PC version's .zip): only its .apk is taken.
  *
  * Everything runs on a thread of its own; status() is what the row shows.
  */
@@ -45,6 +49,7 @@ public final class Updater {
     private static volatile String said = "";
     private static volatile boolean busy;
     private static volatile String version, url, file;   // the newer release found
+    private static volatile String notes = "";            // what changed since this build (notes())
     private static volatile long size;
     private static BroadcastReceiver receiver;
 
@@ -55,22 +60,36 @@ public final class Updater {
         return said;
     }
 
-    /* The row pressed: check, or install what the last check found. */
+    /* Check for a newer release (the row, or the foot's notice): its notes
+     * are kept for the window, nothing is downloaded. */
     public static void press(final String repo) {
         run(repo, false);
     }
 
-    /* The menu foot's "Update available" pressed: check and, when there is
-     * a newer release, download and install it in one go. */
+    /* The window's INSTALL: download and install the release the last check
+     * found (checking first if none was). */
     public static void pressInstall(final String repo) {
         run(repo, true);
+    }
+
+    /* What changed since this build, release by release, newest first, as
+     * plain text: a line starting with '#' is a release's heading, "- " a
+     * point. "" until a check finds a newer release. */
+    public static String notes() {
+        return notes;
+    }
+
+    /* The newer release's version ("1.2.0"), or "". */
+    public static String latest() {
+        String v = version;
+        return url != null && v != null ? v : "";
     }
 
     private static void run(final String repo, final boolean go) {
         if (busy)
             return;
         busy = true;
-        final boolean install = url != null;
+        final boolean install = go && url != null;
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -161,12 +180,87 @@ public final class Updater {
                 version = v;
                 file = name;
                 size = a.optLong("size");
+                String n;
+                try {
+                    n = news(repo, mine);
+                } catch (Exception e) {
+                    Log.e(TAG, "update: no release notes: " + e);
+                    n = "";
+                }
+                if (n.isEmpty())
+                    n = "#Version " + v + "\n" + plain(r.optString("body", ""));
+                notes = n;
                 url = a.getString("browser_download_url");
-                said = cut(v + ": press again");
+                said = cut("v" + v + " available");
                 return;
             }
         }
         said = cut("No APK in " + tag);
+    }
+
+    /* The notes of every published release newer than `mine`, newest first:
+     * each release's "New in" part (its body up to "### Install"), as plain
+     * text. At most the last 30 releases. */
+    private static String news(String repo, String mine) throws Exception {
+        HttpURLConnection c = open("https://api.github.com/repos/" + repo + "/releases?per_page=30");
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        try (InputStream in = c.getInputStream()) {
+            byte[] b = new byte[16384];
+            int k;
+            while ((k = in.read(b)) > 0 && body.size() < (4 << 20))
+                body.write(b, 0, k);
+        } finally {
+            c.disconnect();
+        }
+        JSONArray all = new JSONArray(body.toString("UTF-8"));
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject r = all.getJSONObject(i);
+            if (r.optBoolean("draft") || r.optBoolean("prerelease"))
+                continue;
+            String tag = r.optString("tag_name", "");
+            String v = tag.startsWith("v") || tag.startsWith("V") ? tag.substring(1) : tag;
+            if (v.isEmpty() || (mine != null && compare(v, mine) <= 0))
+                continue;
+            if (out.length() > 0)
+                out.append('\n');
+            out.append("#Version ").append(v).append('\n').append(plain(r.optString("body", "")));
+        }
+        return out.toString();
+    }
+
+    /* A release's body as the window shows it: from its "New in" line (the
+     * whole body where there is none) to "### Install", without the
+     * markdown: bold and code marks gone, links as their text, "* " points
+     * as "- ", headings as plain lines. Blank lines kept, one at a time. */
+    static String plain(String md) {
+        String[] lines = md.replace("\r", "").split("\n");
+        int from = 0;
+        for (int i = 0; i < lines.length; i++)
+            if (lines[i].trim().toLowerCase().startsWith("new in")) {
+                from = i + 1;
+                break;
+            }
+        StringBuilder out = new StringBuilder();
+        boolean blank = true;
+        for (int i = from; i < lines.length; i++) {
+            String l = lines[i].trim();
+            if (l.toLowerCase().startsWith("### install"))
+                break;
+            if (l.isEmpty()) {
+                if (!blank)
+                    out.append('\n');
+                blank = true;
+                continue;
+            }
+            l = l.replaceAll("\\[([^\\]]*)\\]\\([^)]*\\)", "$1")
+                 .replace("**", "").replace("`", "").replaceAll("^#+\\s*", "");
+            if (l.startsWith("* ") || l.startsWith("+ "))
+                l = "- " + l.substring(2);
+            out.append(l).append('\n');
+            blank = false;
+        }
+        return out.toString().trim();
     }
 
     private static void install() throws Exception {
@@ -220,6 +314,7 @@ public final class Updater {
             s.commit(PendingIntent.getBroadcast(ctx, id, i, flags).getIntentSender());
         }
         url = null;
+        notes = "";
     }
 
     /* The installer's answers: its confirmation to show, then the result. */

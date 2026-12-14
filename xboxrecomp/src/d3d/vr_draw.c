@@ -988,8 +988,8 @@ static struct {
     int          face_of[F_COUNT];      /* the atlas's face for each */
     float        scale_of[F_COUNT];     /* its glyphs' size, of their texels */
     float        s;                     /* pixels a design unit */
-    MenuQuad     q[4][MQ_ALL];          /* 3: the rail's tabs, clipped to the rail */
-    int          nq[4];
+    MenuQuad     q[5][MQ_ALL];          /* 3: the rail's tabs, clipped to the rail; 4: WHAT'S NEW */
+    int          nq[5];
     float        scroll, scroll_to;
     int          scroll_page;
     int          manual, manual_sel;    /* the scroll bar put the rows there, the highlight then */
@@ -2067,6 +2067,174 @@ static void menu_about(const VrMenuView *mv, int page_lit)
     }
 }
 
+/* The WHAT'S NEW window (mv->news_open), over the whole panel on a layer
+ * of its own (4, drawn last): the notes of the releases since this build,
+ * wrapped, NW_LH apart, scrolled by whole lines (mv->news_scroll; the
+ * furthest kept for vr_core.c, vr_draw_menu_news_max), with arrows to
+ * scroll by, and INSTALL and NOT NOW. While it is open it is all the
+ * pointer can reach: the panel's own controls are not added to the hits. */
+#define NW_X0 250.0f
+#define NW_X1 (VR_MENU_W - 250.0f)
+#define NW_Y0 70.0f
+#define NW_Y1 (P_Y1 - 30.0f)
+#define NW_LH 25.0f
+#define NW_LINES 700
+static int g_news_max;
+
+int vr_draw_menu_news_max(void)
+{
+    return g_news_max;
+}
+
+static void menu_news(const VrMenuView *mv)
+{
+    const int L = 4;
+    static char line[NW_LINES][160];
+    static unsigned char kind[NW_LINES];        /* 0 text, 1 a release's heading, 3 a point, 2 its rest */
+    float tx = NW_X0 + 40.0f, ax = NW_X1 - 46.0f, tw = ax - 24.0f - tx;
+    float ty0 = NW_Y0 + 118.0f, ty1 = NW_Y1 - 92.0f, by0 = NW_Y1 - 72.0f, by1 = NW_Y1 - 28.0f;
+    int shown = (int)((ty1 - ty0) / NW_LH), nl = 0, first, k;
+
+    g_nhit_next = 0;                    /* the window alone takes the pointer */
+    fill_box(L, P_X0, P_Y0, P_X1, P_Y1, 22.0f, 0x000000, 0.62f);
+    fill_box(L, NW_X0 + 4.0f, NW_Y0 + 10.0f, NW_X1 - 4.0f, NW_Y1 + 10.0f, 20.0f, 0x000000, 0.55f);
+    box(L, NW_X0, NW_Y0, NW_X1, NW_Y1, 20.0f, C_PANEL, 1.0f, C_PANEL_ED, 1.0f, 1.0f, 1.0f);
+    hit_add(VR_HIT_NEWS, -1, 4, NW_X0, NW_Y0, NW_X1, NW_Y1, 0, 0, 0);
+    text(L, F_GROUP, tx, NW_Y0 + 38.0f, C_DIM, 1.0f, "WHAT'S NEW", 2.0f);
+    text(L, F_ABOUT, tx, NW_Y0 + 76.0f, C_TEXT, 1.0f, mv->news_title, 0.0f);
+    fill_box(L, tx, NW_Y0 + 96.0f, NW_X1 - 40.0f, NW_Y0 + 97.0f, 0.0f, C_RAIL_ED, 1.0f);
+
+    if (!mv->news_ready || !mv->news_text) {
+        /* Still asking, or nothing newer: what the updater says. */
+        text_wrap(L, F_BODY, tx, ty0 + 10.0f, NW_X1 - 40.0f - tx, NW_LH, ty1, C_TEXT2,
+                  mv->news_status[0] ? mv->news_status : "Checking...");
+        g_news_max = 0;
+    } else {
+        /* The notes, a paragraph a line of the text, wrapped at words. */
+        const char *t = mv->news_text;
+        while (*t && nl < NW_LINES) {
+            const char *e = strchr(t, '\n');
+            size_t len = e ? (size_t)(e - t) : strlen(t);
+            char para[1200];
+            int head = t[0] == '#', point = len >= 2 && t[0] == '-' && t[1] == ' ';
+            const char *q;
+            float indent = point ? 18.0f : 0.0f;
+            int f = head ? F_BTN_B : F_BODY, firstl = 1;
+
+            if (len >= sizeof para)
+                len = sizeof para - 1;
+            memcpy(para, t + head, len - (size_t)head);
+            para[len - (size_t)head] = 0;
+            t = e ? e + 1 : t + strlen(t);
+            if (!para[0]) {
+                line[nl][0] = 0;
+                kind[nl++] = 0;
+                continue;
+            }
+            if (head && nl > 0 && line[nl - 1][0] && nl < NW_LINES) {
+                line[nl][0] = 0;        /* a gap above each release */
+                kind[nl++] = 0;
+            }
+            q = point ? para + 2 : para;
+            while (*q && nl < NW_LINES) {
+                size_t take = 0, n2 = 0;
+                const char *w = q;
+                char buf[160];
+                for (;;) {
+                    const char *we = w;
+                    while (*we && *we != ' ')
+                        we++;
+                    n2 = (size_t)(we - q);
+                    if (n2 >= sizeof buf)
+                        break;
+                    memcpy(buf, q, n2);
+                    buf[n2] = 0;
+                    if (take && text_w(f, buf, 0.0f) > tw - indent)
+                        break;
+                    take = n2;
+                    if (!*we)
+                        break;
+                    w = we + 1;
+                }
+                if (!take)
+                    take = n2 < sizeof buf ? n2 : sizeof buf - 1;
+                memcpy(line[nl], q, take);
+                line[nl][take] = 0;
+                kind[nl] = head ? 1 : point ? (firstl ? 3 : 2) : 0;
+                nl++;
+                firstl = 0;
+                q += take;
+                while (*q == ' ')
+                    q++;
+            }
+        }
+        g_news_max = nl > shown ? nl - shown : 0;
+        first = mv->news_scroll < 0 ? 0 : mv->news_scroll > g_news_max ? g_news_max : mv->news_scroll;
+        for (k = 0; k < shown && first + k < nl; k++) {
+            int i = first + k;
+            float base = ty0 + NW_LH * (float)k + 16.0f;
+            if (kind[i] == 1)
+                text(L, F_BTN_B, tx, base, C_ACCENT, 1.0f, line[i], 0.0f);
+            else if (kind[i] == 3) {
+                fill_box(L, tx + 3.0f, base - 8.0f, tx + 9.0f, base - 2.0f, 3.0f, C_DIM, 1.0f);
+                text(L, F_BODY, tx + 18.0f, base, C_TEXT2, 1.0f, line[i], 0.0f);
+            } else
+                text(L, F_BODY, tx + (kind[i] == 2 ? 18.0f : 0.0f), base, C_TEXT2, 1.0f, line[i], 0.0f);
+        }
+        if (g_news_max > 0) {
+            /* The arrows, and between them how far down it is. */
+            float ay0 = ty0, ay1 = ty1, cx = ax + 14.0f, tt, tb;
+            int k2;
+            for (k2 = 0; k2 < 2; k2++) {
+                float y0 = k2 ? ay1 - 36.0f : ay0, y1 = y0 + 36.0f, cy = (y0 + y1) * 0.5f, d = k2 ? 4.0f : -4.0f;
+                int can = k2 ? first < g_news_max : first > 0;
+                int over = mv->ptr_on && mv->ptr_x >= ax && mv->ptr_x <= ax + 28.0f && mv->ptr_y >= y0 &&
+                           mv->ptr_y <= y1;
+                uint32_t c = !can ? C_OFF : over ? C_RING : C_TEXT2;
+                box(L, ax, y0, ax + 28.0f, y1, 8.0f, C_BTN, 1.0f, over ? C_RING : C_BTN_ED, 1.0f, 1.0f, 1.0f);
+                capsule(L, cx - 6.0f, cy - d, cx, cy + d, 2.2f, c, 1.0f);
+                capsule(L, cx, cy + d, cx + 6.0f, cy - d, 2.2f, c, 1.0f);
+                hit_add(VR_HIT_NEWS, -1, k2 ? 3 : 2, ax, y0, ax + 28.0f, y1, 0, 0, 0);
+            }
+            fill_box(L, cx - 3.0f, ay0 + 44.0f, cx + 3.0f, ay1 - 44.0f, 3.0f, C_WELL, 1.0f);
+            tt = ay0 + 44.0f;
+            tb = ay1 - 44.0f;
+            {
+                float span = tb - tt, th = span * (float)shown / (float)nl, top;
+                if (th < 24.0f)
+                    th = 24.0f;
+                top = tt + (span - th) * (float)first / (float)g_news_max;
+                fill_box(L, cx - 3.0f, top, cx + 3.0f, top + th, 3.0f, C_DIM, 1.0f);
+            }
+        }
+    }
+
+    /* INSTALL (only with a release to install) and NOT NOW, right-aligned,
+     * and the controls' keys on the left. */
+    {
+        float x1 = NW_X1 - 40.0f, cy = (by0 + by1) * 0.5f;
+        int b;
+        for (b = 1; b >= 0; b--) {
+            const char *lab = b ? "Not now" : "Install";
+            float w = text_w(F_BTN_B, lab, 0.0f) + 48.0f, x0 = x1 - w;
+            int over = mv->ptr_on && mv->ptr_x >= x0 && mv->ptr_x <= x1 && mv->ptr_y >= by0 && mv->ptr_y <= by1;
+            if (b == 0 && !mv->news_ready)
+                break;
+            if (b == 0)
+                box(L, x0, by0, x1, by1, 10.0f, C_ACCENT, over ? 1.0f : 0.88f, over ? 0xFFFFFF : C_ACCENT, 1.0f,
+                    over ? 2.0f : 1.0f, 1.0f);
+            else
+                box(L, x0, by0, x1, by1, 10.0f, C_BTN, 1.0f, over ? C_RING : C_BTN_ED, 1.0f, over ? 2.0f : 1.0f,
+                    1.0f);
+            text_centre(L, F_BTN_B, (x0 + x1) * 0.5f, mid(F_BTN_B, cy), b == 0 ? C_ACC_TXT : C_TEXT, lab);
+            hit_add(VR_HIT_NEWS, -1, b, x0, by0, x1, by1, 0, 0, 0);
+            x1 = x0 - 14.0f;
+        }
+        text(L, F_HINT, tx, mid(F_HINT, cy), C_DIM, 1.0f,
+             mv->news_ready ? "Stick: scroll    A: install    B: not now" : "B: close", 0.0f);
+    }
+}
+
 /* The grab bar under the panel: pointed at, it grows and lights; held (the
  * trigger or the grip), it is the accent and the panel follows the hand
  * (vr_core.c, vr_openxr.c menu_move). */
@@ -2193,7 +2361,7 @@ static void menu_layout(const VrMenuView *mv)
     float cx0 = page_x0(mv), cx1 = AB_X0 - 28.0f;
     float h, st, sb, vh = V_BOT - V_TOP;
 
-    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
+    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = M.nq[4] = 0;
     g_nhit_next = 0;
     g_hit_on = 1;
     for (i = 0; i < mv->n; i++)
@@ -2443,11 +2611,14 @@ static void menu_layout(const VrMenuView *mv)
             }
         }
     }
+    if (mv->news_open)
+        menu_news(mv);
     if (mv->ptr_on) {
-        /* The pointer's dot, as on the title's menus: white, a dark ring. */
+        /* The pointer's dot, as on the title's menus: white, a dark ring
+         * (over WHAT'S NEW when it is open). */
         float px = mv->ptr_x, py = mv->ptr_y;
-        box(2, px - 9.0f, py - 9.0f, px + 9.0f, py + 9.0f, 9.0f, 0xFFFFFF, 0.95f, 0x000000, 0.6f,
-            2.5f, 1.0f);
+        box(mv->news_open ? 4 : 2, px - 9.0f, py - 9.0f, px + 9.0f, py + 9.0f, 9.0f, 0xFFFFFF, 0.95f,
+            0x000000, 0.6f, 2.5f, 1.0f);
     }
     memcpy(g_hit, g_hit_next, (size_t)g_nhit_next * sizeof g_hit[0]);
     g_nhit = g_nhit_next;
@@ -2570,6 +2741,7 @@ void vr_draw_menu(RhiView *dst, unsigned w, unsigned h, const VrMenuView *mv)
     menu_draw_layer(1, w, h, (int)((cx0 - 16.0f) * M.s), (int)(V_TOP * M.s),
                     (int)((AB_X0 - 4.0f) * M.s), (int)(V_BOT * M.s + 0.5f));
     menu_draw_layer(2, w, h, 0, 0, 0, 0);
+    menu_draw_layer(4, w, h, 0, 0, 0, 0);
     {
         RhiRect r;
         RhiView *none = NULL;
@@ -2679,7 +2851,7 @@ static void ring_layout(const VrWheelView *wv)
     const float half = 22.5f - RING_GAP_DEG;
     int k, sel = wv->ring_sel;
 
-    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
+    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = M.nq[4] = 0;
     /* The wedges, the one picked last (over its neighbours). */
     for (k = 0; k < VR_RING_SLOTS; k++) {
         int it = wv->ring_item[k], outer = k >= 8;
@@ -2758,6 +2930,7 @@ static void panel_draw(RhiView *dst, unsigned w, unsigned h)
     rhi_set_blend_state(g.premul, bf, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
     menu_draw_layer(2, w, h, 0, 0, 0, 0);
+    menu_draw_layer(4, w, h, 0, 0, 0, 0);
     {
         RhiView *none = NULL;
         rhi_set_raster_state(g.raster);
@@ -2788,7 +2961,7 @@ void vr_draw_screen_button(RhiView *dst, unsigned w, unsigned h, unsigned size, 
         return;
     dw = (float)w / M.s;
     dh = (float)h / M.s;
-    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = 0;
+    M.nq[0] = M.nq[1] = M.nq[2] = M.nq[3] = M.nq[4] = 0;
     box(L, 6.0f, 6.0f, dw - 6.0f, dh - 6.0f, 24.0f, lit ? W_FOCUS : W_PANEL, 0.94f,
         lit ? W_CYAN : W_PANEL_ED, 1.0f, lit ? 3.5f : 2.0f, 1.0f);
     text_centre(L, F_TITLE, dw * 0.5f, mid(F_TITLE, dh * 0.40f), W_TEXT, "VR MENU");

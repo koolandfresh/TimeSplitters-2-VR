@@ -3,6 +3,30 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.2.0
+
+- PC VR: the game runs on Windows with a PC VR headset through OpenXR
+  (tested with Virtual Desktop and SteamVR), with the same VR menu, controls and
+  settings as on the Quest. The Quest APK and the PC download share one
+  release and one version number from now on.
+- PC VR has its own Graphics presets (Low, High, Ultra: eye resolution
+  1.0x, 1.4x and 1.8x), NVIDIA anti-aliasing, and an Auto frame rate that
+  matches the headset while the PC keeps up and holds an even 60 when it
+  cannot.
+- PC VR draws the game's own lights; the LIGHTS choice is hidden there
+  until the VR lights are ready on the PC.
+- PC VR keeps its files beside the program: `saves\`, `mapmaker\`,
+  `settings\` and `cache\`. On the first start it copies anything an
+  earlier run kept in AppData. MapMaker's copies are named with when the
+  map was made (`<name> yy-mm-dd-hh-mm-ss.mkr`).
+- PC VR: the menus name the PC where they named the Quest (KEEP ON PC,
+  PC Storage).
+- WHAT'S NEW: the update notice and ABOUT's Update to latest open a window
+  over the menu with the notes of every release since the installed one.
+  Nothing is downloaded until INSTALL; NOT NOW (or B) closes it, the stick
+  scrolls. On the PC, INSTALL saves the PC download into `updates\`
+  beside the program.
+
 ## 1.1.13
 
 - Gameplay AMMO defaults to Normal again. It was kept in the menu's

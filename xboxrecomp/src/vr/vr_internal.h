@@ -262,6 +262,15 @@ typedef struct VrMenuView {
      * NULL. */
     const char *link;
     const char *update;         /* "Update available: v1.1.6" (menu_update), or NULL */
+    /* The WHAT'S NEW window over the panel (an update asked for): open, its
+     * heading, the notes of the releases since this build (lines: '#' a
+     * release's heading, "- " a point), what the updater says while it
+     * fetches them, how far they are scrolled (lines), and whether there is
+     * a release to install. */
+    int      news_open, news_ready, news_scroll;
+    char     news_title[48];
+    char     news_status[VR_MENU_VALUE + 1];
+    const char *news_text;
     /* The scroll bar held by a hand (trigger or grip): where, 0..1 of the
      * page's scroll (-1: not held). Let go, the rows stay where it left
      * them until the stick moves the highlight. */
@@ -291,7 +300,9 @@ typedef struct VrMenuView {
  * it takes, below zero down). 0 where there is nothing. */
 enum { VR_HIT_ROW = 1, VR_HIT_OPT, VR_HIT_LEFT, VR_HIT_RIGHT, VR_HIT_SLIDER, VR_HIT_TAB,
        VR_HIT_SCROLL, VR_HIT_THUMB, VR_HIT_TAB_SCROLL, VR_HIT_TAB_THUMB, VR_HIT_STEP, VR_HIT_MOVE,
-       VR_HIT_UPDATE };                  /* the foot's "Update available" */
+       VR_HIT_UPDATE,                    /* the foot's "Update available" */
+       VR_HIT_NEWS };                    /* the WHAT'S NEW window: arg 0 INSTALL, 1 NOT NOW,
+                                          * 2 up, 3 down, 4 the notes */
 /* The grab bar's middle, design units down the image: under the panel, in
  * the image's margin (vr_draw.c's P_Y1 is above it). */
 #define VR_MENU_HANDLE_Y (VR_MENU_H - 19.0f)
@@ -301,6 +312,9 @@ typedef struct VrMenuHit {
     float mid;
 } VrMenuHit;
 int  vr_draw_menu_hit(float x, float y, VrMenuHit *out);
+/* The furthest the WHAT'S NEW window's notes scroll (lines), as the last
+ * drawn panel laid them out. */
+int  vr_draw_menu_news_max(void);
 /* The menu's panel and the hands' aim, each headset frame while it is open
  * (vr_openxr.c): flat (radius 0), `panel` is its centre, +z towards the
  * head, w x h metres; curved, `panel` is the middle of the cylinder it is a
@@ -504,11 +518,16 @@ typedef struct {
     VrFace   face[VR_FONT_FACES];
 } VrFontAtlas;
 int  vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n);
-/* The VR menu's UPDATE TO LATEST row (Updater.java): press it for repo
- * "<owner>/<repo>" when `press` (2: check and, when newer, download and
- * install at once, as the foot's notice does), then what it says now into
- * out ("" when idle or where there is no updater). */
+/* The VR menu's updater (Updater.java): for repo "<owner>/<repo>" when
+ * `press` is 1, check for a newer release (its notes kept, nothing
+ * downloaded); 2, download and install it (the WHAT'S NEW window's
+ * INSTALL). Then what it says now into out ("" when idle or where there is
+ * no updater). */
 void vr_rt_update(const char *repo, int press, char *out, size_t n);
+/* What the last check found: the newer release's version into ver and the
+ * notes of every release since this build into notes, both "" until then
+ * (and where there is no updater). */
+void vr_rt_update_notes(char *ver, size_t vn, char *notes, size_t nn);
 /* Parse FontAtlas.java's answer (vr_draw.c), shared by the runtimes. */
 int  vr_font_atlas_parse(VrFontAtlas *out, const uint8_t *buf, size_t len, int n);
 

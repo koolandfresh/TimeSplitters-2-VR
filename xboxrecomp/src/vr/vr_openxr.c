@@ -1283,9 +1283,12 @@ int vr_rt_font_atlas(VrFontAtlas *out, const int *px, const int *bold, int n)
     return ok;
 }
 
-/* The menu's UPDATE TO LATEST row (vr_internal.h): Updater.press and
- * Updater.status, found once through the activity's class loader as
- * FontAtlas is. The updater does its work on a thread of its own. */
+/* The menu's updater (vr_internal.h): Updater's press, pressInstall,
+ * status, notes and latest, found once through the activity's class loader
+ * as FontAtlas is. The updater does its work on a thread of its own. */
+static jclass g_upd_cls;
+static jmethodID g_upd_notes, g_upd_latest;
+
 void vr_rt_update(const char *repo, int press, char *out, size_t n)
 {
     static jclass cls;
@@ -1331,6 +1334,20 @@ void vr_rt_update(const char *repo, int press, char *out, size_t n)
             cls = (jclass)(*env)->NewGlobalRef(env, c);
         if ((*env)->ExceptionCheck(env))
             (*env)->ExceptionClear(env);
+        if (cls) {
+            /* notes and latest: an older Updater has neither (no window). */
+            g_upd_notes = (*env)->GetStaticMethodID(env, cls, "notes", "()Ljava/lang/String;");
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                g_upd_notes = NULL;
+            }
+            g_upd_latest = (*env)->GetStaticMethodID(env, cls, "latest", "()Ljava/lang/String;");
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                g_upd_latest = NULL;
+            }
+            g_upd_cls = cls;
+        }
         LOGF("[VR] updater: %s\n", cls ? "ready" : "not found");
     }
     if (cls) {
@@ -1355,6 +1372,53 @@ void vr_rt_update(const char *repo, int press, char *out, size_t n)
             }
         }
     }
+    (*env)->PopLocalFrame(env, NULL);
+    if (attached)
+        (*X.vm)->DetachCurrentThread(X.vm);
+}
+
+/* A static String method of Updater's into out ("" if none). */
+static void upd_string(JNIEnv *env, jmethodID m, char *out, size_t n)
+{
+    jstring s;
+
+    if (n)
+        out[0] = 0;
+    if (!m || !n)
+        return;
+    s = (jstring)(*env)->CallStaticObjectMethod(env, g_upd_cls, m);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
+    if (s) {
+        const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+        if (u) {
+            snprintf(out, n, "%s", u);
+            (*env)->ReleaseStringUTFChars(env, s, u);
+        }
+    }
+}
+
+void vr_rt_update_notes(char *ver, size_t vn, char *notes, size_t nn)
+{
+    JNIEnv *env = NULL;
+    int attached = 0;
+
+    if (vn)
+        ver[0] = 0;
+    if (nn)
+        notes[0] = 0;
+    if (!X.vm || !g_upd_cls)
+        return;                         /* vr_rt_update finds the class first */
+    if ((*X.vm)->GetEnv(X.vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*X.vm)->AttachCurrentThread(X.vm, &env, NULL) != JNI_OK)
+            return;
+        attached = 1;
+    }
+    (*env)->PushLocalFrame(env, 16);
+    upd_string(env, g_upd_latest, ver, vn);
+    upd_string(env, g_upd_notes, notes, nn);
     (*env)->PopLocalFrame(env, NULL);
     if (attached)
         (*X.vm)->DetachCurrentThread(X.vm);

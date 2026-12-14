@@ -4276,8 +4276,9 @@ static const char *item_help(int item)
     }
     case I_UPDATE:
         return "Looks for a newer release of this game's VR build on GitHub (the address at the foot of the menu). "
-               "Press once to check; if there is one, press again to download it and install it over this one. "
-               "The headset asks you to confirm the install. Your saves and settings stay. Needs the internet.";
+               "If there is one, a window shows what changed since your version; nothing is downloaded until "
+               "you press Install. The headset asks you to confirm the install. Your saves and settings stay. "
+               "Needs the internet.";
     case I_COLLECT_LOGS:
         return "Copies the game's logs, crash reports and settings into one new folder, reports/<date and time>, "
                "in the app's files folder, to copy off the headset and send with a report of a problem. "
@@ -5394,6 +5395,61 @@ static int menu_ptr_step(int row, int steps)
 /* Once a frame while the menu is open, the triggers' pulls into edge[]:
  * 0 when the pointer did nothing with them, 1 when it acted, 2 when the
  * pull is the highlighted row's own action (as A). */
+/* The WHAT'S NEW window: opened by the foot's "Update available" or the
+ * ABOUT page's UPDATE TO LATEST, it asks the updater to check (nothing is
+ * downloaded) and shows what changed in every release since this build,
+ * scrolled by the stick or its arrows. INSTALL (or A) downloads and
+ * installs the release, the ABOUT page's UPDATE TO LATEST row then saying
+ * how it goes; NOT NOW (or B) closes it. Read from the updater four times
+ * a second while it is open. */
+static struct {
+    int    open, scroll;
+    double polled;
+    char   ver[24];
+    char   notes[16384];
+} g_news;
+
+static void news_poll(void)
+{
+    if (g_news.polled >= 0.0 && S.now - g_news.polled < 0.25)
+        return;
+    g_news.polled = S.now;
+    vr_rt_update(NULL, 0, g_update_said, sizeof g_update_said);
+    g_update_at = S.now;
+    vr_rt_update_notes(g_news.ver, sizeof g_news.ver, g_news.notes, sizeof g_news.notes);
+}
+
+static void news_open(void)
+{
+    if (!update_repo())
+        return;
+    g_news.open = 1;
+    g_news.scroll = 0;
+    g_news.polled = -1.0;
+    news_poll();
+    if (!g_news.notes[0])
+        vr_rt_update(update_repo(), 1, g_update_said, sizeof g_update_said);
+    fprintf(stderr, "[VR] menu: what's new%s\n", g_news.notes[0] ? " (as the last check found)" : ", checking");
+}
+
+static void news_install(void)
+{
+    int it[VR_MENU_ROWS], n, k;
+
+    if (!g_news.notes[0] || !update_repo())
+        return;
+    g_news.open = 0;
+    S.menu_page = P_ABOUT;
+    n = page_items(S.menu_page, it, NULL);
+    for (k = 0, S.menu_sel = 0; k < n; k++)
+        if (it[k] == I_UPDATE)
+            S.menu_sel = k;
+    g_mp.sel = 1;
+    vr_rt_update(update_repo(), 2, g_update_said, sizeof g_update_said);
+    g_update_at = S.now;
+    fprintf(stderr, "[VR] menu: install v%s\n", g_news.ver);
+}
+
 static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
 {
     int it[VR_MENU_ROWS], n = page_items(S.menu_page, it, NULL), h, page_row = -1, k;
@@ -5531,20 +5587,18 @@ static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
         return 0;
     switch (hit.kind) {
     case VR_HIT_UPDATE:
-        /* The foot's notice: to ABOUT, its UPDATE TO LATEST row picked to
-         * show how it goes, and the newer release fetched and installed
-         * (the headset asks to confirm). */
-        if (update_repo()) {
-            S.menu_page = P_ABOUT;
-            n = page_items(S.menu_page, it, NULL);
-            for (k = 0, S.menu_sel = 0; k < n; k++)
-                if (it[k] == I_UPDATE)
-                    S.menu_sel = k;
-            g_mp.sel = 1;
-            vr_rt_update(update_repo(), 2, g_update_said, sizeof g_update_said);
-            g_update_at = S.now;
-            fprintf(stderr, "[VR] menu: update from the foot's notice\n");
-        }
+        /* The foot's notice: what is new, before anything is downloaded. */
+        news_open();
+        break;
+    case VR_HIT_NEWS:
+        if (hit.arg == 0)
+            news_install();
+        else if (hit.arg == 1)
+            g_news.open = 0;
+        else if (hit.arg == 2 || hit.arg == 3)
+            g_news.scroll += hit.arg == 2 ? -6 : 6;
+        if (hit.arg <= 3)
+            haptic(h, 0.20f, 0.015f, 0.0f);
         break;
     case VR_HIT_TAB:
         if (hit.arg >= 0 && hit.arg < g_ntab && g_tab_page[hit.arg] != S.menu_page) {
@@ -5611,6 +5665,7 @@ static void menu_set_open(int open)
     S.menu_open = open;
     if (open)
         g_menu_opened_at = S.now;
+    g_news.open = 0;                    /* WHAT'S NEW goes with the menu */
     /* In a network game the title is not held under the menu: decided here,
      * for as long as it stays open. RECOMP_VR_MENU_LIVE=1 for every game
      * (to try it with nobody to play against), =0 for none. */
@@ -5728,6 +5783,19 @@ static void menu_input(const VrControls *c, double now_s)
      * after the menu opened). */
     int settling = g_menu_opened_at >= 0.0 && S.now - g_menu_opened_at < 0.5;
 
+    if (g_news.open) {
+        /* The WHAT'S NEW window has the controls: the stick scrolls, A
+         * installs, B closes it (the menu stays). */
+        if (dy)
+            g_news.scroll -= 3 * dy;
+        if (g_news.scroll < 0)
+            g_news.scroll = 0;
+        if (c->b && !S.prev.b)
+            g_news.open = 0;
+        else if (c->a && !S.prev.a && !settling)
+            news_install();
+        return;
+    }
     if (!g_mp.grip_took && g_mp.sdrag < 0 && g_mp.mdrag < 0) {
         /* The grips turn the page, unless one took the scroll bar. */
         if (c->squeeze[0] > 0.6f && S.prev.squeeze[0] <= 0.6f) { menu_page(-1); S.menu_sel = 0; return; }
@@ -5813,7 +5881,7 @@ static void menu_input(const VrControls *c, double now_s)
             snprintf(g_collect_said, sizeof g_collect_said, "Failed");
         g_collect_at = S.now;
     } else if (item == I_UPDATE) {
-        vr_rt_update(update_repo(), 1, g_update_said, sizeof g_update_said);
+        news_open();
         g_update_at = S.now;
     } else if (item == I_ADV_MORE) {
         menu_adv_set(!S.menu_adv);
@@ -6093,6 +6161,24 @@ void vr_core_menu_view(VrMenuView *out)
     out->icon_size = g_menu_icon_size;
     out->link = g_menu_link;
     out->update = S.menu_open ? menu_update() : NULL;
+    if (S.menu_open && g_news.open) {
+        int most;
+        news_poll();
+        out->news_open = 1;
+        out->news_ready = g_news.notes[0] != 0;
+        out->news_text = g_news.notes;
+        if (g_news.ver[0])
+            snprintf(out->news_title, sizeof out->news_title, "Version %s is out", g_news.ver);
+        else
+            snprintf(out->news_title, sizeof out->news_title, "Looking for a newer version");
+        snprintf(out->news_status, sizeof out->news_status, "%s", g_update_said);
+        most = vr_draw_menu_news_max();
+        if (g_news.scroll > most)
+            g_news.scroll = most;
+        if (g_news.scroll < 0)
+            g_news.scroll = 0;
+        out->news_scroll = g_news.scroll;
+    }
     out->scroll_set = S.menu_open && g_mp.sdrag >= 0 && !g_mp.sbar ? g_mp.sfrac : -1.0f;
     out->tab_scroll_set = S.menu_open && g_mp.sdrag >= 0 && g_mp.sbar ? g_mp.sfrac : -1.0f;
     snprintf(out->help[0], sizeof out->help[0], "Grips|page  Trigger or A|select  Stick|move, change");

@@ -1,10 +1,8 @@
 # TimeSplitters 2 VR
 
-This is a full VR version of TimeSplitters 2 for the Meta Quest!
+A full VR version of TimeSplitters 2, for the Meta Quest and for PC VR headsets.
 
-I first bought TS2 on release, nearly 25 years ago. I realised a VR version would be pretty awesome.
-None existed, so here we are with mine, which has taken quite a while but was very much worth it.
-I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
+I bought TimeSplitters 2 when it came out, nearly 25 years ago, and always thought it would make a great VR game. None existed, so I made one. It took a long time and was well worth it. I made it for myself first and I'm sharing it for anyone who wants to play it. If you enjoy it, you can buy me a coffee: https://buymeacoffee.com/koolandfresh
 
 [Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
 
@@ -14,34 +12,36 @@ recompilation of the Xbox game.
 
 ## Features
 
-- Stereo 3D in-game on Quest 3 and Quest 2 (tested mainly on Quest 3)
-- Motion control for guns, including dual wielding and gun melee
+- Stereo 3D on Quest 3 and Quest 2 (tested mainly on Quest 3)
+- PC VR on Windows, through Virtual Desktop, SteamVR or Quest Link (tested with Virtual Desktop and SteamVR)
+- Motion-controlled guns, including dual wielding and gun melee
 - Head tracking and room-scale movement
-- Support for 120hz at full speed on a Quest 3, with many customisation options to get the performance and look you want
-- Online multiplayer via IP (System Link), including Quest players against PC players
+- 120 Hz at full speed on a Quest 3, with settings to balance performance and looks
+- Online multiplayer by IP address (System Link), Quest and PC players together
 - Dynamic resolution
 - 3D binaural audio
-- Manual punching
-- Randomizer for story mode
-- Map Maker randomizer to create new fully featured maps in seconds with a shedload of options including missions
-- Full save backup and restore options for saves and custom maps
+- Punching with your own hands
+- A Story mode randomizer
+- MapMaker generator: new, fully featured maps in seconds, with many options, missions included
+- Backup and restore for saves and custom maps
 - Haptics
-- Cheats (can be applied at any time)
-- A new lighting system for VR
-- Colour settings - want to play in black and white or neon yellow? go ahead.
-- and much more
+- Cheats, which can be switched on at any time
+- A new lighting system for VR (Quest; PC VR uses the game's own lighting for now)
+- Colour settings, from black and white to neon yellow
+- And much more
 
-**REQUIRES A COPY OF THE TIMESPLITTERS 2 XBOX ISO (USA only at the moment).** This repository and its builds contain no game
-code or data. The app asks for your own copy of TimeSplitters 2 on the
-headset and builds the game there from it.
+**You need your own copy of TimeSplitters 2: the USA Xbox release (PAL is not supported yet).** This repository and its downloads contain no game
+code or data. The game asks for your copy and builds itself from it, on the
+headset or on your PC.
 
 ## AI Disclaimer
 
-Claude was used for development - if it hadn't been utilised then this project would not exist. It still took a month of manually testing, continual checking code and I spent a good while manually working out issues with 2D effects drawing in the HUD plane. It was a learning experience.
+Claude was used for development; without it this project would not exist. It still took a month of hands-on testing and constant code checking, and a good while working out by hand how the game's 2D effects are drawn on the HUD plane. It was a learning experience.
 
 ## What you need
 
-- A Meta Quest (testing was done primarily on Quest 3)
+- A Meta Quest (tested mainly on Quest 3), or a Windows PC with a VR headset
+  and its PC VR app (Virtual Desktop, SteamVR or Quest Link)
 - TimeSplitters 2, the **USA** Xbox release: a disc image (`.iso`) or a
   folder with the disc's files. The PAL release is not supported yet, and
   the app says so if it is given one.
@@ -101,7 +101,7 @@ For online play, see [docs/multiplayer.md](docs/multiplayer.md).
 | X | Use |
 | Right grip | Second fire |
 | Left stick click | Crouch (or crouch for real) |
-| Right stick click | Hold down to steady aim for the sniper scope -
+| Right stick click | Hold to steady your aim with the sniper scope |
 | Menu | Pause |
 | Both sticks clicked | The VR menu |
 
