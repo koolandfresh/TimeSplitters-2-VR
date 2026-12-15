@@ -3,6 +3,21 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.2.1
+
+- PC VR: while the game works on its next frame, a thread of its own keeps
+  giving the headset a frame on every refresh (the last images again, turned
+  with the head by the compositor) and hands the refresh the game's frame is
+  due in back to the game. A game frame takes longer than one refresh at
+  120 Hz on a PC, so refreshes went empty and the game's 60 frames a second
+  were shown unevenly. `vr_frame_pump 0` turns it off.
+- PC VR: the Vulkan queue shared with the OpenXR runtime is held by one lock
+  round submits, presents, xrBeginFrame and xrEndFrame.
+- PC VR: the log reports how many frames a second the runtime really gives,
+  and warns when that is not the rate it reports (for example a streaming
+  app whose video encoder cannot keep up).
+- Quest: no changes.
+
 ## 1.2.0
 
 - PC VR: the game runs on Windows with a PC VR headset through OpenXR
