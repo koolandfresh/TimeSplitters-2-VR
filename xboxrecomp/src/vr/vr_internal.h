@@ -91,6 +91,7 @@ enum { VR_DEVICE_NONE, VR_DEVICE_QUEST2, VR_DEVICE_QUEST3 };
 int  vr_rt_device(void);
 /* What the runtime is doing, for the VR menu's PERFORMANCE page. */
 typedef struct VrPerf {
+    float    game_fps, game_hz;          /* recent stereo title cadence and display rate */
     float    title_ms, wait_ms;         /* a title frame, and waiting for the headset (last 5 s) */
     float    refresh, eye_scale;        /* now */
     unsigned eye_w, eye_h;
@@ -141,9 +142,10 @@ float vr_rt_dynres_scale(void);         /* the share of each side the scene is d
 typedef struct VrPerfWants {
     float refresh;                      /* Hz */
     int   cpu, gpu;                     /* 0 power saving, 1 low, 2 high, 3 boost, 4 Auto */
-    int   supersample, sharpen;         /* the compositor's: 0 off, 1 normal, 2 quality */
+    int   supersample, sharpen;         /* the compositor's: 0 off, 1 normal, 2 quality, 3 Auto (sharpen only) */
     int   aniso;                        /* 1..16 */
-    int   foveation;                    /* 0 off, 1 low, 2 medium, 3 high */
+    int   foveation;                    /* 0 off, 1 low, 2 medium, 3 high, 4 Auto */
+    int   msaa_now;
 } VrPerfWants;
 void vr_core_perf_wants(VrPerfWants *out);
 /* A number from the environment, then the VR menu's kept choices, then the
@@ -365,6 +367,7 @@ void vr_core_menu_view(VrMenuView *out);
  * (vr_draw_menu_preview); 0 for a page there is not. */
 int  vr_core_menu_preview_view(VrMenuView *out, int page, int sel);
 /* The menu's "save screenshot", once: the number to save it as, or -1. */
+int  vr_core_menu_shot_pending(void);
 int  vr_core_menu_take_shot(void);
 int  vr_core_menu_quit(void);           /* QUIT GAME confirmed in the VR menu */
 /* The pad the title reads while VR runs: the controllers, mapped. */

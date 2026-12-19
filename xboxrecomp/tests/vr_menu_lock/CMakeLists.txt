@@ -2,7 +2,7 @@
 # menu's PAGE LOCK and PAGE DEFAULTS (src/vr/vr_core.c), driven by the
 # controllers as a player drives them and read back as the menu is drawn.
 
-add_executable(vr_menu_lock_test test_main.c)
+add_executable(vr_menu_lock_test test_main.c ${CMAKE_SOURCE_DIR}/src/kernel/nv2a_vsh.c)
 target_link_libraries(vr_menu_lock_test PRIVATE xboxrecomp)
 target_include_directories(vr_menu_lock_test PRIVATE ${CMAKE_SOURCE_DIR}/src/vr)
 if(NOT WIN32)

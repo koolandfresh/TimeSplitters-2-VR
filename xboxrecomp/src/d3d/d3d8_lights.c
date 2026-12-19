@@ -81,6 +81,7 @@
 #include "d3d8_internal.h"
 #include "recomp_config.h"   /* RECOMP_D3D8_LIGHTS_LATE */
 #include "vr/vr_engine.h"
+#include "vr/vr_quest_pacing.h"
 #include "xbox_vr.h"
 
 #include <math.h>
@@ -640,6 +641,7 @@ static struct {
     RhiView       *depth_all, *light_all, *glow_all;  /* both layers at once (multiview), where layered */
     unsigned       w, h, layers;    /* the two images': half the scene image's, rounded up */
     unsigned long  drawn, glows_drawn;
+    int            dense;           /* glow overdraw justifies the extra passes */
     int            glows;           /* RECOMP_D3D8_GLOWS_HALF: -2 not read yet, -1 as the governor says */
     int            eyes;            /* RECOMP_D3D8_LIGHTS_HALF_EYES: -1 not read yet */
     int            said;            /* how it was drawn, last said: 1 an eye at a time, 2 both */
@@ -671,7 +673,13 @@ static int glows_half_wanted(void)
             fprintf(stderr, "[D3D8] lights: glows %s (RECOMP_D3D8_GLOWS_HALF)\n",
                     hf.glows ? "always at half resolution" : "never at half resolution");
     }
-    return hf.glows >= 0 ? hf.glows : xbox_vr_glows_half();
+    if (hf.glows >= 0)
+        return hf.glows;
+#ifdef __ANDROID__
+    if (!hf.dense)
+        return 0;
+#endif
+    return xbox_vr_glows_half();
 }
 
 static RhiShader *half_compile(const char *all, uint32_t len, uint32_t stage, const char *entry,
@@ -1266,12 +1274,21 @@ void d3d8_lights_flush(const char *why)
         rhi_set_textures(11, 1, &hf.depth_srv);     /* step 1's depth: which half pixels are the pixel's surface */
         rhi_set_samplers(10, 1, &hf.linear);
         rhi_set_shader(RHI_STAGE_VERTEX, g.ao_vs);
-        rhi_set_shader(RHI_STAGE_PIXEL, hf.mul_ps);
-        rhi_set_blend_state(g.mul, bf, 0xFFFFFFFF);
-        rhi_draw(3, 0);
+        /* Without AO the composite is dst * L + (1 - L). Screen blending
+         * (1 - L) computes that in one draw with one edge-aware lookup.
+         * Keep both draws when the AO alpha also modulates the picture. */
+        int screen = 0;
+#ifdef __ANDROID__
+        screen = q.pools && !q.ao;
+#endif
+        if (!screen) {
+            rhi_set_shader(RHI_STAGE_PIXEL, hf.mul_ps);
+            rhi_set_blend_state(g.mul, bf, 0xFFFFFFFF);
+            rhi_draw(3, 0);
+        }
         if (q.pools) {
             rhi_set_shader(RHI_STAGE_PIXEL, hf.add_ps);
-            rhi_set_blend_state(g.add, bf, 0xFFFFFFFF);
+            rhi_set_blend_state(screen ? g.screen : g.add, bf, 0xFFFFFFFF);
             rhi_draw(3, 0);
         }
         rhi_set_textures(10, 1, &none);
@@ -1396,6 +1413,7 @@ static void glow_cover_count(const LightConstants *c, int count, int eyes)
      * drawing the glows at half the size would pay (vr_core_shed_next). */
     followed += (cover - followed) * (1.0f / 60.0f);
     xbox_vr_set_glow_cover(followed);
+    hf.dense = vr_dense_glows(hf.dense, cover);
     if (count <= 0)
         return;
     gc.n++;

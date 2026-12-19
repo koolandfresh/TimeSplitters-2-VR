@@ -88,23 +88,26 @@ def merge(all_visits):
         if f <= 0:
             continue
         key = v['level']
-        # The frames' own time. Lines from before 'played' was written have
-        # only the level's time, menu and headset-off included: that is shown
-        # (marked ~) and their fps is not.
-        guess = 'played' not in v
-        played = num(v, 'secs') if guess else num(v, 'played')
-        if played < 2.0:
+        # Old builds divided by CPU work time, excluding the headset
+        # wait. Keep their CPU samples separate from display intervals.
+        legacy = v.get('timing') != 'display'
+        if legacy:
+            key += '-cpu'
+        played = num(v, 'secs' if legacy else 'played')
+        if played < 2.0 or (legacy and 'played' in v and num(v, 'played') < 2.0):
             continue                    # a front-end load (a few frames), not a level played
-        r = rows.setdefault(key, {'level': key, 'name': v.get('name', ''), 'frames': 0.0, 'secs': 0.0,
-                                  'played': 0.0, 'guess': False, 'slot_ms': set(),
+        r = rows.setdefault(key, {'level': v['level'], 'name': v.get('name', ''), 'frames': 0.0, 'secs': 0.0,
+                                  'played': 0.0, 'legacy': legacy, 'slot_ms': set(),
                                   'w': {}, 'worst': 0.0, 'gpu_max': 0.0, 'slow': 0.0, 'worst_sec': None,
                                   'where': '', 'preset': set(), 'build': set(), 'visits': 0})
         r['visits'] += 1
         r['name'] = r['name'] or v.get('name', '')
         r['frames'] += f
         r['secs'] += num(v, 'secs')
-        r['played'] += played
-        r['guess'] = r['guess'] or guess
+        # The log rounds played to tenths of a second. Reconstruct time
+        # from the runtime's fps to avoid inflating short visits above Hz.
+        fps = num(v, 'fps')
+        r['played'] += f / fps if not legacy and fps > 0 else played
         r['slot_ms'].add(v.get('slot_ms', '17.5 (older lines: 60 Hz)'))
         for k in ('p50', 'p95', 'p99', 'gpu_avg'):
             r['w'][k] = r['w'].get(k, 0.0) + num(v, k) * f
@@ -132,19 +135,27 @@ def table(rows, out=sys.stdout):
     presets = sorted(set().union(*(r['preset'] for r in rows.values())))
     slots = sorted(set().union(*(r['slot_ms'] for r in rows.values())))
     print('Build: %s. Preset: %s.' % (', '.join(builds), ', '.join(presets)), file=out)
-    print('Played: the frames in the level, in stereo with the menu shut (~: older lines, the level whole time; '
-          'their fps is not known). fps over the time played. Missed: frames half a headset slot late or more (slot %s ms).\n'
-          % ', '.join(slots), file=out)
-    print('| Level | Played | fps | p50 ms | p95 ms | p99 ms | Worst ms | GPU avg / max ms | Missed frames '
+    print('Game fps uses OpenXR display intervals between new stereo frames. '
+          'Late frames exceed the active cadence by at least half a refresh interval '
+          '(%s ms per refresh).' % ', '.join(slots), file=out)
+    if any(r['legacy'] for r in rows.values()):
+        print('Legacy CPU rows show work time only. The old logs cannot measure gameplay fps '
+              'or late frames from those timings.', file=out)
+    print(file=out)
+    print('| Level | Played | fps | p50 ms | p95 ms | p99 ms | Worst ms | GPU avg / max ms | Late frames '
           '| Worst second | Where |', file=out)
     print('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |', file=out)
     for r in sorted(rows.values(), key=lambda r: -r['p95']):
         name = ('%s (%s)' % (r['name'], r['level'])) if r['name'] else r['level']
         fps = r['frames'] / r['played'] if r['played'] else 0.0
+        if r['legacy']:
+            print('| %s (legacy CPU) | - | - | %.2f | %.2f | %.2f | %.1f | %.2f / %.1f | - | - | - |' % (
+                name, r['p50'], r['p95'], r['p99'], r['worst'], r['gpu_avg'], r['gpu_max']), file=out)
+            continue
         slow = 100.0 * r['slow'] / r['frames']
-        print('| %s | %s%dm%02ds | %s | %.2f | %.2f | %.2f | %.1f | %.2f / %.1f | %.1f%% | %s | %s |' % (
-            name, '~' if r['guess'] else '', int(r['played']) // 60, int(r['played']) % 60,
-            '-' if r['guess'] else '%.1f' % fps, r['p50'], r['p95'], r['p99'], r['worst'],
+        print('| %s | %dm%02ds | %s | %.2f | %.2f | %.2f | %.1f | %.2f / %.1f | %.1f%% | %s | %s |' % (
+            name, round(r['played']) // 60, round(r['played']) % 60,
+            '%.1f' % fps, r['p50'], r['p95'], r['p99'], r['worst'],
             r['gpu_avg'], r['gpu_max'], slow, '%d frames' % r['worst_sec'] if r['worst_sec'] else '-',
             r['where'] or '-'), file=out)
 
@@ -182,6 +193,8 @@ def cmd_pull(a):
 
 def cmd_diff(a):
     before, after = rows_of([a.before]), rows_of([a.after])
+    if any(r['legacy'] for r in [*before.values(), *after.values()]):
+        print('Skipping legacy CPU samples. Compare two runs with display timing enabled.')
     print('| Level | p95 ms | p99 ms | GPU avg ms | Slow frames |')
     print('| --- | --- | --- | --- | --- |')
 
@@ -194,7 +207,7 @@ def cmd_diff(a):
 
     for key in sorted(set(before) | set(after), key=lambda k: int(k) if k.isdigit() else 0):
         b, f = before.get(key), after.get(key)
-        if f is None:
+        if f is None or f['legacy']:
             continue
         for r in (b, f):
             if r is not None:

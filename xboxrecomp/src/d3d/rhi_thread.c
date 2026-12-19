@@ -16,7 +16,7 @@
  *
  *   queued     set_*, draw, draw_indexed, clear_*, output_restore, the
  *              destroys, a uniform buffer's contents, a ring's unmap,
- *              image_set_render_extent, side(0), side_flush
+ *              image_set_render_extent, side(0), repeat side(1), side_flush
  *   answered   output_save and output_color_is (from what was last set
  *   here       through here), device_ready, view_image, image_get_desc,
  *              sample_count_supported (they read what never changes), a
@@ -24,7 +24,7 @@
  *              and a ring's map without overwrite (below)
  *   waited     every other create, map with discard, buffer_update of a buffer
  *   for        that is not a uniform one, image_update, image_copy, the
- *              readbacks, the occlusion calls, side(1), present, and the
+ *              readbacks, the occlusion calls, first side(1), present, and the
  *              swap chain's
  *
  * Buffers are the one handle wrapped (TBuf): a uniform buffer's map hands
@@ -112,7 +112,7 @@ enum {
     OP_BUFFER_DESTROY, OP_IMAGE_DESTROY, OP_VIEW_DESTROY, OP_SHADER_DESTROY, OP_LAYOUT_DESTROY,
     OP_BLEND_DESTROY, OP_DEPTH_DESTROY, OP_RASTER_DESTROY, OP_SAMPLER_DESTROY,
     OP_IMAGE_SET_RENDER_EXTENT, OP_SIDE_OFF, OP_SIDE_FLUSH, OP_PASS_TAG,
-    OP_COUNT
+    OP_SIDE_ON, OP_COUNT
 };
 
 /* A buffer as its callers hold it. */
@@ -138,12 +138,30 @@ static struct {
     void       *color, *depth;
     uint32_t    nvp;
     RhiViewport vp[16];
+    /* Producer-side bindings. The worker resolves buffer contents at draw
+     * time, so updates still travel in order even when a bind is redundant. */
+    RhiShader  *shader[2];
+    RhiBuffer  *uniform[2][8];
+    unsigned    shader_valid, uniform_valid[2];
+    unsigned long skipped_binds;
+    int         cache_binds, reuse_side, side_reserved;
+    unsigned long side_reopens;
+    RhiVertexLayout *layout;
+    RhiRasterState *raster;
+    RhiDepthState *depth_state;
+    uint32_t    topology, stencil;
+    int         layout_valid, raster_valid, depth_valid, topology_valid;
     /* The five-second line. */
     unsigned long n_cmds, n_draws, n_sync, n_wakes, n_full;
     unsigned long sync_by[16];
     /* How long the caller waited, each reason's and the worst single wait,
      * and the time it was kept by a full queue (microseconds). */
     uint64_t    sync_us[16], sync_worst_us, full_us;
+#ifdef __ANDROID__
+    int         worst_boundary;
+    uint32_t    sampled_op;
+    uint64_t    sampled_us;
+#endif
     /* The worker's time with nothing to do, since it started (written by
      * the worker only; the line takes the difference). */
     uint64_t    idle_us;
@@ -213,9 +231,18 @@ static void drain(int why)
 {
     uint64_t head, t0;
     unsigned spins = 0;
+#ifdef __ANDROID__
+    uint64_t sample = 0, sample_at = 0, longest = 0;
+    uint32_t op = OP_COUNT;
+#endif
 
     if (!T.on || on_worker())
         return;
+    /* Synchronous calls may bypass this wrapper. Re-establish state
+     * after every such boundary, even when the queue was already empty. */
+    T.shader_valid = T.uniform_valid[0] = T.uniform_valid[1] = 0;
+    T.layout_valid = T.raster_valid = T.depth_valid = T.topology_valid = 0;
+    T.side_reserved = 0;
     head = T.head;
     if (A_LOAD(&T.tail) == head)
         return;
@@ -227,14 +254,36 @@ static void drain(int why)
         if (++spins < 4000u) {
             CPU_PAUSE();
         } else {
+#ifdef __ANDROID__
+            /* Only sample a stalled queue, never timestamp individual
+             * draws. This producer cannot reuse the slot during drain.
+             * Count only time bracketed by two identical tail samples. */
+            if (!(spins & 255u)) {
+                uint64_t tail = A_LOAD(&T.tail), at = now_us();
+                if (tail != head && sample_at && tail == sample && at - sample_at > longest) {
+                    longest = at - sample_at;
+                    op = ((const Cmd *)(T.q + (tail & (Q_BYTES - 1))))->op;
+                }
+                if (!sample_at || tail != sample) {
+                    sample = tail;
+                    sample_at = at;
+                }
+            }
+#endif
             wake_worker();
             SwitchToThread();
         }
     }
     t0 = now_us() - t0;
     T.sync_us[why] += t0;
-    if (t0 > T.sync_worst_us)
+    if (t0 > T.sync_worst_us) {
         T.sync_worst_us = t0;
+#ifdef __ANDROID__
+        T.worst_boundary = why;
+        T.sampled_op = op;
+        T.sampled_us = longest;
+#endif
+    }
 }
 
 static void report(void);
@@ -306,7 +355,14 @@ typedef struct { void *a, *b; } P2;
 typedef struct { void *a; uint32_t x, y; } P1U2;
 typedef struct { uint32_t x, y; int32_t z; uint32_t pad; } PU3;
 typedef struct { uint32_t n, pad; RhiViewport v[16]; } PViewports;
-typedef struct { uint32_t stage, slot, n, pad; void *p[16]; } PSlots;
+typedef struct { uint32_t stage, slot, n, pad; void *p[]; } PSlots;
+
+/* Most commands bind one or two slots. Reserve just the pointers used,
+ * rounded up to the queue's alignment (48 bytes vs 160 on arm64). */
+static Cmd *slots_begin(uint32_t op, uint32_t count)
+{
+    return q_begin(op, (uint32_t)((sizeof(Cmd) + sizeof(PSlots) + count * sizeof(void *) + 15u) & ~15u));
+}
 typedef struct { void *state; float factor[4]; uint32_t has_factor, mask; } PBlend;
 typedef struct { void *view; float rgba[4]; } PClearColor;
 typedef struct { void *view; uint32_t flags; float depth; uint32_t stencil, pad; } PClearDepth;
@@ -433,6 +489,9 @@ static void run(const Cmd *c)
         r->image_set_render_extent((RhiImage *)a->a, a->x, a->y);
         break;
     }
+    case OP_SIDE_ON:
+        (void)r->side(1);
+        break;
     case OP_SIDE_OFF:
         (void)r->side(0);
         break;
@@ -527,6 +586,20 @@ static void report(void)
             T.n_cmds, T.n_draws, (double)span / 1e6, T.n_sync, (double)waited / 1000.0,
             (double)T.sync_worst_us / 1000.0, n ? line : "none", (double)T.full_us / 1000.0,
             (double)busy / 1000.0, T.n_wakes, T.n_full);
+#ifdef __ANDROID__
+    if (T.sync_worst_us >= 4000) {
+        const char *type = T.sampled_op == OP_DRAW || T.sampled_op == OP_DRAW_INDEXED ? "draw" :
+                           T.sampled_op == OP_COUNT ? "unsampled" : "command";
+        fprintf(stderr, "[RHI] worst render wait at %s: %.2f ms, longest observed at %s %u: %.2f ms\n",
+                why[T.worst_boundary], (double)T.sync_worst_us / 1000.0,
+                type, T.sampled_op, (double)T.sampled_us / 1000.0);
+    }
+#endif
+    if (T.cache_binds)
+        fprintf(stderr, "[RHI] render thread: %lu redundant binds skipped, %lu HUD reopens queued\n",
+                T.skipped_binds, T.side_reopens);
+    T.side_reopens = 0;
+    T.skipped_binds = 0;
     T.n_cmds = T.n_draws = T.n_sync = T.n_wakes = T.n_full = 0;
     memset(T.sync_by, 0, sizeof T.sync_by);
     memset(T.sync_us, 0, sizeof T.sync_us);
@@ -622,6 +695,7 @@ static void t_buffer_destroy(RhiBuffer *h)
 {
     TBuf *b = (TBuf *)h;
 
+    T.uniform_valid[0] = T.uniform_valid[1] = 0;
     q_ptr(OP_BUFFER_DESTROY, b->real);
     free(b->stage);
     free(b);
@@ -735,7 +809,11 @@ static RhiShader *t_shader_create(uint32_t stage, const RhiShaderSource *src, ch
     return T.real->shader_create(stage, src, err, n);
 }
 
-static void t_shader_destroy(RhiShader *s)              { q_ptr(OP_SHADER_DESTROY, s); }
+static void t_shader_destroy(RhiShader *s)
+{
+    T.shader_valid = 0;
+    q_ptr(OP_SHADER_DESTROY, s);
+}
 
 static RhiVertexLayout *t_vertex_layout_create(const RhiVertexElement *e, uint32_t n, const RhiShader *vs)
 {
@@ -743,7 +821,7 @@ static RhiVertexLayout *t_vertex_layout_create(const RhiVertexElement *e, uint32
     return T.real->vertex_layout_create(e, n, vs);
 }
 
-static void t_vertex_layout_destroy(RhiVertexLayout *l) { q_ptr(OP_LAYOUT_DESTROY, l); }
+static void t_vertex_layout_destroy(RhiVertexLayout *l) { T.layout_valid = 0; q_ptr(OP_LAYOUT_DESTROY, l); }
 
 /* A blend, depth or raster state is, to the Vulkan backend, a copy of its
  * description and nothing else (rhi_vulkan.c, v_blend_state_create): made
@@ -772,8 +850,8 @@ static RhiSampler *t_sampler_create(const RhiSamplerDesc *d)
 }
 
 static void t_blend_state_destroy(RhiBlendState *s)     { q_ptr(OP_BLEND_DESTROY, s); }
-static void t_depth_state_destroy(RhiDepthState *s)     { q_ptr(OP_DEPTH_DESTROY, s); }
-static void t_raster_state_destroy(RhiRasterState *s)   { q_ptr(OP_RASTER_DESTROY, s); }
+static void t_depth_state_destroy(RhiDepthState *s)     { T.depth_valid = 0; q_ptr(OP_DEPTH_DESTROY, s); }
+static void t_raster_state_destroy(RhiRasterState *s)   { T.raster_valid = 0; q_ptr(OP_RASTER_DESTROY, s); }
 static void t_sampler_destroy(RhiSampler *s)            { q_ptr(OP_SAMPLER_DESTROY, s); }
 
 /* ---- state and draws: queued ---- */
@@ -835,12 +913,27 @@ static void t_set_scissor(const RhiRect *r)
 
 static void t_set_topology(uint32_t t)
 {
+    if (T.cache_binds && T.topology_valid && T.topology == t) {
+        T.skipped_binds++;
+        return;
+    }
+    T.topology = t;
+    T.topology_valid = 1;
     Q_PUT(OP_SET_TOPOLOGY, PU3, a);
     a->x = t;
     Q_DONE();
 }
 
-static void t_set_vertex_layout(RhiVertexLayout *l)     { q_ptr(OP_SET_VERTEX_LAYOUT, l); }
+static void t_set_vertex_layout(RhiVertexLayout *l)
+{
+    if (T.cache_binds && T.layout_valid && T.layout == l) {
+        T.skipped_binds++;
+        return;
+    }
+    T.layout = l;
+    T.layout_valid = 1;
+    q_ptr(OP_SET_VERTEX_LAYOUT, l);
+}
 
 static void t_set_vertex_buffer(uint32_t slot, RhiBuffer *h, uint32_t stride, uint32_t offset)
 {
@@ -863,6 +956,15 @@ static void t_set_index_buffer(RhiBuffer *h, uint32_t bits, uint32_t offset)
 
 static void t_set_shader(uint32_t stage, RhiShader *s)
 {
+    if (T.cache_binds) {
+        unsigned idx = stage == RHI_STAGE_VERTEX ? 0 : 1;
+        if ((T.shader_valid & (1u << idx)) && T.shader[idx] == s) {
+            T.skipped_binds++;
+            return;
+        }
+        T.shader_valid |= 1u << idx;
+        T.shader[idx] = s;
+    }
     Q_PUT(OP_SET_SHADER, P1U2, a);
     a->a = s;
     a->x = stage;
@@ -874,9 +976,30 @@ static void t_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, Rhi
 {
     uint32_t i;
 
+    if (T.cache_binds && n) {
+        unsigned idx = stage == RHI_STAGE_VERTEX ? 0 : 1;
+        if (slot < 8 && n <= 8 - slot) {
+            unsigned mask = ((1u << n) - 1u) << slot;
+            int same = (T.uniform_valid[idx] & mask) == mask;
+            for (i = 0; i < n; i++) {
+                if (!same || T.uniform[idx][slot + i] != b[i]) {
+                    same = 0;
+                    T.uniform[idx][slot + i] = b[i];
+                }
+            }
+            if (same) {
+                T.skipped_binds++;
+                return;
+            }
+            T.uniform_valid[idx] |= mask;
+        } else {
+            T.uniform_valid[idx] = 0;
+        }
+    }
     while (n) {                             /* sixteen at a time: more than any caller sets */
         uint32_t k = n > 16 ? 16 : n;
-        Q_PUT(OP_SET_UNIFORM_BUFFERS, PSlots, a);
+        Cmd *q_cmd_ = slots_begin(OP_SET_UNIFORM_BUFFERS, k);
+        PSlots *a = (PSlots *)(q_cmd_ + 1);
         a->stage = stage;
         a->slot = slot;
         a->n = k;
@@ -893,7 +1016,8 @@ static void q_slots(uint32_t op, uint32_t slot, uint32_t n, void *const *p)
 {
     while (n) {
         uint32_t k = n > 16 ? 16 : n;
-        Q_PUT(op, PSlots, a);
+        Cmd *q_cmd_ = slots_begin(op, k);
+        PSlots *a = (PSlots *)(q_cmd_ + 1);
         a->stage = 0;
         a->slot = slot;
         a->n = k;
@@ -928,6 +1052,13 @@ static void t_set_blend_state(RhiBlendState *s, const float *factor, uint32_t ma
 
 static void t_set_depth_state(RhiDepthState *s, uint32_t ref)
 {
+    if (T.cache_binds && T.depth_valid && T.depth_state == s && T.stencil == ref) {
+        T.skipped_binds++;
+        return;
+    }
+    T.depth_state = s;
+    T.stencil = ref;
+    T.depth_valid = 1;
     Q_PUT(OP_SET_DEPTH_STATE, P1U2, a);
     a->a = s;
     a->x = ref;
@@ -935,7 +1066,16 @@ static void t_set_depth_state(RhiDepthState *s, uint32_t ref)
     Q_DONE();
 }
 
-static void t_set_raster_state(RhiRasterState *s)       { q_ptr(OP_SET_RASTER_STATE, s); }
+static void t_set_raster_state(RhiRasterState *s)
+{
+    if (T.cache_binds && T.raster_valid && T.raster == s) {
+        T.skipped_binds++;
+        return;
+    }
+    T.raster = s;
+    T.raster_valid = 1;
+    q_ptr(OP_SET_RASTER_STATE, s);
+}
 
 static void t_draw(uint32_t n, uint32_t first)
 {
@@ -1015,12 +1155,24 @@ static int t_side(int on)
         Q_DONE();
         return 0;
     }
-    SYNC(SY_SIDE);                          /* whether there is room on the list is the backend's to say */
-    return T.real->side(1);
+    /* Only Vulkan is wrapped here. side(0) leaves its recording open.
+     * The list is consumed only by side_flush or a submission, and all
+     * paths that can submit drain this queue. Re-open the same list in
+     * order without stopping the producer for every HUD element. */
+    if (T.side_reserved) {
+        q_end(q_begin(OP_SIDE_ON, sizeof(Cmd)));
+        T.side_reopens++;
+        return 1;
+    }
+    SYNC(SY_SIDE);
+    int available = T.real->side(1);
+    T.side_reserved = T.reuse_side && available;
+    return available;
 }
 
 static void t_side_flush(void)
 {
+    T.side_reserved = 0;
     Q_PUT(OP_SIDE_FLUSH, PU3, a);
     a->x = 0;
     Q_DONE();
@@ -1080,6 +1232,10 @@ const RhiBackend *rhi_thread_begin(const RhiBackend *real)
         return real;
     }
     T.real = real;
+#if defined(__ANDROID__)
+    T.reuse_side = recomp_config_bool("RECOMP_RHI_REUSE_SIDE", "render_reuse_side", 1);
+    T.cache_binds = recomp_config_bool("RECOMP_RHI_CACHE_BINDS", "render_cache_binds", 1);
+#endif
     /* What is set now, before anything is set through here. */
     memset(&now, 0, sizeof now);
     real->output_save(&now);

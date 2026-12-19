@@ -573,7 +573,7 @@ static int ts2_cam_to_texture(void);
 
 static void ts2_camera_setup(void (*camera_setup)(void))
 {
-    float widen = ts2_camera_widen();
+    float widen = ts2_camera_widen(), width = 0.0f;
     static int force = -1;
 
     if (force < 0) {
@@ -592,7 +592,9 @@ static void ts2_camera_setup(void (*camera_setup)(void))
         camera_setup();
         return;
     }
-    if ((ts2_vr_stereo_now() || force) && ts2_vr_cull_fov() > TS2_MEMF(g_esp + 0x10)) {
+    if (ts2_vr_stereo_now() || force)
+        width = ts2_vr_cull_fov();
+    if (width > TS2_MEMF(g_esp + 0x10)) {
         /* VR: the eyes are drawn through their own lenses' projection
          * (xboxrecomp src/vr), and the head can look further round than
          * the game's camera does, so the camera this builds -- its
@@ -602,7 +604,7 @@ static void ts2_camera_setup(void (*camera_setup)(void))
          * pixels from its field of view alone (camera+0x268, ts2_camera_
          * update): that is put right after. The menu's VIEW WIDTH changes
          * the width; at or below the game's own the camera is left alone. */
-        float fov = TS2_MEMF(g_esp + 0x10), wide = ts2_vr_cull_fov();
+        float fov = TS2_MEMF(g_esp + 0x10), wide = width;
 
         g_ts2_vr_px_scale = tanf(fov * 0.5f * 0.0174533f) / tanf(wide * 0.5f * 0.0174533f);
         /* The glows: the game sizes a lamp's in whole console pixels from
@@ -663,6 +665,7 @@ static void ts2_front_end_scene(void (*front_end_scene)(void))
  * above.
  */
 extern const char *recomp_config_lookup(const char *env_name, const char *key);
+extern int  recomp_config_bool(const char *env_name, const char *key, int fallback);
 
 static int ts2_menus_wide(void)
 {
@@ -3849,6 +3852,18 @@ static float ts2_vr_cull_fov(void)
         xbox_vr_menu_option("GLOW SIZE", &g_ts2_vr_glow_size, 0.5f, 4.0f, 0.25f);
         fprintf(stderr, "[TS2-VR] the camera culls for a %.0f degree view\n", (double)fov);
     }
+#ifdef __ANDROID__
+    /* The game uses this camera for rooms and objects. Respect explicit
+     * widths, scripted cameras and the full-width comparison switch. */
+    if (fov == 140.0f && !g_ts2_vr_scene) {
+        static int fit = -1;
+        if (fit < 0)
+            fit = !recomp_config_lookup("RECOMP_TS2_VR_CULL_FOV", "ts2_vr_cull_fov") &&
+                  recomp_config_bool("RECOMP_TS2_VR_FIT_CULL", "ts2_vr_fit_cull", 1);
+        if (fit)
+            return xbox_vr_cull_width();
+    }
+#endif
     return fov;
 }
 
@@ -3951,7 +3966,6 @@ enum { TS2_UI_AUTO = 0, TS2_UI_STRETCH, TS2_UI_CENTRE, TS2_UI_LEFT, TS2_UI_RIGHT
  * frame captures so a capture replays with these placements. Same values
  * as XBOX_D3D8_2D_*. */
 extern void host_SetTwoDPlacement(int placement, uint32_t tag);
-extern int  recomp_config_bool(const char *env_name, const char *key, int fallback);
 
 typedef struct Ts2UiPlace { uint32_t site; int placement; } Ts2UiPlace;
 
@@ -5704,10 +5718,16 @@ static int ts2_cam_axes(uint32_t cam, float r[3], float u[3], float f[3]);
 static uint32_t ts2_vr_player(void);
 static int ts2_vr_ok(uint32_t va, uint32_t n);
 
+static uint32_t ts2_pause_camera(uint32_t saved[3]);
+
 static void ts2_camera_update(void (*camera_update)(void))
 {
+    uint32_t saved[3], forward = xbox_vr_menu_redrawing() ? ts2_pause_camera(saved) : 0;
     g_ts2_vr_px_scale = 0.0f;
     camera_update();
+    if (forward)
+        for (int i = 0; i < 3; i++)
+            TS2_MEM32(forward + 4u * i) = saved[i];
     ts2_vr_crouch_lift();
     if (xbox_vr_enabled() && k_ts2_vr.camera) {
         /* SpaceWarp's motion vectors (xbox_vr_set_title_camera): the camera
@@ -6217,6 +6237,19 @@ static int ts2_vr_level_end_screen(void)
     return now;
 }
 
+/* Robot Factory's scripted cutaway holds the player in state 9 but leaves
+ * camera mode at 0 for the entire sequence. Treat it like a film for both
+ * projection and pacing. SCENES=All can still supply a real player camera
+ * (g_ts2_vr_scene) when the room and sequence are safe to override. */
+static int ts2_robot_factory_screen(void)
+{
+    uint32_t player;
+    if (!k_ts2_scene.level || TS2_MEM32(k_ts2_scene.level) != 41 || g_ts2_vr_scene)
+        return 0;
+    player = ts2_vr_player();
+    return player && TS2_MEM32(player + TS2P_STATE) == 9;
+}
+
 /* Playing: not paused (its ticks 0.0) -- except a frame that only draws
  * (ts2_frame_ticks), whose ticks are 0 too -- and not at the level's end
  * screen (ts2_vr_level_end_screen). */
@@ -6224,7 +6257,7 @@ static int ts2_vr_playing(void)
 {
     return k_ts2_vr.camera_mode && TS2_MEM32(k_ts2_vr.camera_mode) == 0 &&
            (!k_ts2_vr.ticks || TS2_MEMF(k_ts2_vr.ticks) != 0.0f || g_ts2_draw_only) &&
-           !g_ts2_seccam && !ts2_vr_level_end_screen();
+           !g_ts2_seccam && !ts2_vr_level_end_screen() && !ts2_robot_factory_screen();
 }
 
 /* What the game asks its screen effects for around a death, frame by
@@ -6344,6 +6377,31 @@ static void ts2_fade_trace(void)
 static int ts2_vr_live(uint32_t player)
 {
     return xbox_vr_active() && player && player == ts2_vr_player() && ts2_vr_playing();
+}
+
+/* The normal draw-only frame is a single refresh away from a player's
+ * step. During a long pause the head can turn completely round. Let the
+ * first-person camera copy a fresh forward vector so the game also culls
+ * against that view. Only lend it to camera_update, never turn the player. */
+static uint32_t ts2_pause_camera(uint32_t saved[3])
+{
+    uint32_t player = ts2_vr_player(), forward;
+    float yaw, pitch;
+    if (!g_ts2_draw_only || !player || player != g_ts2_vr_body_player ||
+        !k_ts2_vr.camera || !ts2_vr_ok(TS2_MEM32(player + 8), 0x310) ||
+        TS2_MEM32(k_ts2_vr.camera) != TS2_MEM32(player + 8) || ts2_cam_to_texture())
+        return 0;
+    forward = player + 0x108;
+    for (int i = 0; i < 3; i++)
+        saved[i] = TS2_MEM32(forward + 4u * i);
+    xbox_vr_head_angles(&yaw, &pitch);
+    yaw += g_ts2_vr_body_yaw * 0.017453292f;
+    pitch = fmaxf(-1.553343f, fminf(1.553343f, pitch));  /* as in ts2_vr_head_view */
+    TS2_MEMF(forward) = sinf(yaw) * cosf(pitch);
+    TS2_MEMF(forward + 4) = sinf(pitch);
+    TS2_MEMF(forward + 8) = cosf(yaw) * cosf(pitch);
+    xbox_vr_set_camera_from_head(1);
+    return forward;
 }
 
 static void ts2_vr_head_view(uint32_t player)
@@ -6483,7 +6541,11 @@ static double g_ts2_frames_t0;
 static double ts2_wall_seconds(void)
 {
     struct timespec ts;
+#if defined(__ANDROID__)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
     timespec_get(&ts, TIME_UTC);
+#endif
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
@@ -6526,8 +6588,8 @@ static double ts2_wall_seconds(void)
  * _DAMAGE_DEALT, _AMMO (0-2), _MOVE_SPEED, _ENEMY_HEALTH, _REACTION,
  * _AIM_ERROR, each the multiplier itself; RECOMP_TS2_SNOW=0 or 1. Found
  * by a read of the lifted code; docs/vr/ts2-game-hooks.md, "Gameplay". */
-enum { TS2_PLAY_SPEED, TS2_PLAY_SNOW, TS2_PLAY_TAKEN, TS2_PLAY_DEALT, TS2_PLAY_AMMO, TS2_PLAY_MOVE,
-       TS2_PLAY_AI_HEALTH, TS2_PLAY_REACTION, TS2_PLAY_AIM, TS2_PLAY_LENS, TS2_PLAY_COUNT };
+enum { TS2_PLAY_TAKEN, TS2_PLAY_DEALT, TS2_PLAY_AI_HEALTH, TS2_PLAY_SPEED, TS2_PLAY_SNOW,
+       TS2_PLAY_LENS, TS2_PLAY_AMMO, TS2_PLAY_MOVE, TS2_PLAY_REACTION, TS2_PLAY_AIM, TS2_PLAY_COUNT };
 /* The knobs that only change what this player sees: theirs in a System Link
  * game too, and one whose 0 is a setting (as AMMO's is). */
 #define TS2_PLAY_SEEN(i) ((i) == TS2_PLAY_SNOW || (i) == TS2_PLAY_LENS)
@@ -6594,20 +6656,34 @@ static const struct {
     int count, as_is;
     float values[5];
 } k_ts2_play[TS2_PLAY_COUNT] = {
+    { "HEALTH & DAMAGE (1x NORMAL)", "DAMAGE TAKEN", "RECOMP_TS2_DAMAGE_TAKEN", k_ts2_x5b, 5, 2, { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f } },
+    { "HEALTH & DAMAGE (1x NORMAL)", "DAMAGE DEALT", "RECOMP_TS2_DAMAGE_DEALT", k_ts2_x5c, 5, 1, { 0.5f, 1.0f, 1.5f, 2.0f, 4.0f } },
+    { "HEALTH & DAMAGE (1x NORMAL)", "ENEMY HEALTH", "RECOMP_TS2_ENEMY_HEALTH", k_ts2_x5d, 5, 2, { 0.5f, 0.75f, 1.0f, 1.5f, 2.0f } },
     { "WORLD", "GAME SPEED", "RECOMP_TS2_GAME_SPEED", k_ts2_x5a, 5, 2, { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f } },
     { "WORLD", "SNOW", "RECOMP_TS2_SNOW", k_ts2_on_off, 2, 0, { 1.0f, 0.0f } },
-    { "YOU", "DAMAGE TAKEN", "RECOMP_TS2_DAMAGE_TAKEN", k_ts2_x5b, 5, 2, { 0.25f, 0.5f, 1.0f, 1.5f, 2.0f } },
-    { "YOU", "DAMAGE DEALT", "RECOMP_TS2_DAMAGE_DEALT", k_ts2_x5c, 5, 1, { 0.5f, 1.0f, 1.5f, 2.0f, 4.0f } },
+    { "WORLD", "WEATHER ON LENS", "RECOMP_TS2_LENS_WEATHER", k_ts2_off_on, 2, 0, { 0.0f, 1.0f } },
     { "YOU", "AMMO", "RECOMP_TS2_AMMO", k_ts2_ammo_names, 3, 0, { 0.0f, 1.0f, 2.0f } },
     { "YOU", "MOVE SPEED", "RECOMP_TS2_MOVE_SPEED", k_ts2_x5a, 5, 2, { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f } },
-    { "ENEMIES", "ENEMY HEALTH", "RECOMP_TS2_ENEMY_HEALTH", k_ts2_x5d, 5, 2, { 0.5f, 0.75f, 1.0f, 1.5f, 2.0f } },
     { "ENEMIES", "REACTION TIME", "RECOMP_TS2_REACTION", k_ts2_x5d, 5, 2, { 0.5f, 0.75f, 1.0f, 1.5f, 2.0f } },
     { "ENEMIES", "AIM ERROR", "RECOMP_TS2_AIM_ERROR", k_ts2_x5e, 5, 1, { 0.5f, 1.0f, 1.5f, 2.0f, 3.0f } },
-    { "WORLD", "WEATHER ON LENS", "RECOMP_TS2_LENS_WEATHER", k_ts2_off_on, 2, 0, { 0.0f, 1.0f } },
 };
 static void ts2_rando_menu(void);   /* the Story randomizer's page (below) */
 static float g_ts2_play_at[TS2_PLAY_COUNT];     /* the menu's choice of each */
 static float g_ts2_play_env[TS2_PLAY_COUNT];    /* set by the environment: the value itself (0: none) */
+
+static const char *ts2_rule_help(int i)
+{
+    switch (i) {
+    case TS2_PLAY_TAKEN:     return "Damage you take before armour. At 2x each hit costs twice as much.";
+    case TS2_PLAY_DEALT:     return "Damage your hits do to enemies. Higher values make fights shorter.";
+    case TS2_PLAY_AI_HEALTH: return "Starting health for newly spawned enemies. Randomizer toughness can also change it.";
+    case TS2_PLAY_SPEED:     return "Speed of the whole game, including enemies. For your movement alone, use Move speed.";
+    case TS2_PLAY_MOVE:      return "How fast you move with the stick.";
+    case TS2_PLAY_REACTION:  return "How long enemies take to react. Lower values make them quicker.";
+    case TS2_PLAY_AIM:       return "How far enemy shots can stray. Lower values make enemies more accurate.";
+    default:                 return k_ts2_net_why;
+    }
+}
 
 static void ts2_play_init(void)
 {
@@ -6659,7 +6735,7 @@ static void ts2_play_init(void)
             if (!TS2_PLAY_SEEN(i)) {            /* in a System Link game: as the game is */
                 xbox_vr_row_lock_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label, &g_ts2_net_game,
                                     k_ts2_net_locked);
-                xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label, k_ts2_net_why);
+                xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label, ts2_rule_help(i));
             }
             if (i == TS2_PLAY_LENS)
                 xbox_vr_row_help_at(XBOX_VR_PAGE_GAMEPLAY, k_ts2_play[i].label,
@@ -6729,7 +6805,8 @@ static void ts2_play_note(void)
         float v = ts2_play(i);
         if (seen && v == last[i])
             continue;
-        if (seen || v != k_ts2_play[i].values[k_ts2_play[i].as_is])
+        if (seen || i == TS2_PLAY_TAKEN || i == TS2_PLAY_DEALT || i == TS2_PLAY_AI_HEALTH ||
+            v != k_ts2_play[i].values[k_ts2_play[i].as_is])
             fprintf(stderr, "[TS2] gameplay: %s %g%s\n", k_ts2_play[i].label, (double)v,
                     /* WEATHER ON LENS starts Off, which is not the game's */
                     v == k_ts2_play[i].values[k_ts2_play[i].as_is] && i != TS2_PLAY_LENS
@@ -6906,6 +6983,13 @@ static int ts2_steady_world(void)
             xbox_vr_menu_icon(k_ts2_menu_icon, TS2_MENU_ICON_SIZE);   /* the top bar's mark */
             xbox_vr_menu_link("github.com/koolandfresh/TimeSplitters-2-VR");  /* the project's home, in the foot */
             xbox_vr_menu_choice("FRAME RATE", &g_ts2_frame_rate, k_ts2_rate_names, 3);
+            xbox_vr_row_help("FRAME RATE",
+#if defined(__ANDROID__)
+                "For Quest at 120 Hz, use Steady 60 with SpaceWarp on. Full draws as fast as possible. "
+#else
+                "Full aims for one game frame per headset refresh. Steady 60 caps the game at 60 fps. "
+#endif
+                "At 120 Hz, Auto switches between Full and Steady 60 as the load changes.");
             xbox_vr_menu_rate_choice(&g_ts2_frame_rate, (float)TS2_RATE_STEADY, (float)TS2_RATE_FULL,
                                      (float)TS2_RATE_AUTO);
         }
@@ -6920,6 +7004,48 @@ static int ts2_steady_world(void)
     return v;
 }
 
+static void ts2_zero_frame_ticks(const Ts2FrameClock *k)
+{
+    TS2_MEM32(k->ticks_total) -= TS2_MEM32(k->ticks);
+    TS2_MEM32(k->delta) = 0;
+    TS2_MEM32(k->ticks) = 0;
+    TS2_MEMF(k->delta_f) = 0.0f;
+    TS2_MEMF(k->ticks_f) = 0.0f;
+    g_ts2_draw_only = 1;
+}
+
+/* Pacing needs a fresh measurement after the game's pause screen. The
+ * level's frame arenas, however, are already initialized. Keep their
+ * warm-up tied to the loaded player, not to uninterrupted stereo frames. */
+#if defined(__ANDROID__) || defined(TS2_TEST_PAUSE)
+static uint32_t g_ts2_pause_owner;
+
+static int ts2_pause_warmed(uint32_t player, int in_level)
+{
+    if (!player || g_ts2_frame_front_end || !g_ts2_level_ran || player != g_ts2_pause_owner)
+        g_ts2_pause_owner = 0;
+    if (in_level && g_ts2_level_streak > 60)
+        g_ts2_pause_owner = player;
+    return in_level && player && g_ts2_pause_owner == player;
+}
+
+static int ts2_pause_ready(void)
+{
+    static int enabled = -1;
+    uint32_t player, state;
+    if (enabled < 0)
+        enabled = recomp_config_bool("RECOMP_TS2_VR_PAUSE_REDRAW", "ts2_vr_pause_redraw", 1);
+    if (!enabled || g_ts2_frame_seccam || g_ts2_frame_pause_menu || g_ts2_vr_scene)
+        return 0;
+    player = ts2_vr_player();
+    if (!player || player != g_ts2_vr_body_player || ts2_local_player_count() != 1)
+        return 0;
+    /* Death, turrets, security monitors and scripted shots own the camera. */
+    state = TS2_MEM32(player + TS2P_STATE);
+    return state != 4 && state != 7 && state != 8 && state != 9;
+}
+#endif
+
 /* frame_ticks: the original, then a frame with no vblank gone by made one
  * that draws without stepping. */
 static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
@@ -6929,6 +7055,12 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
     double speed = ts2_play(TS2_PLAY_SPEED);        /* GAMEPLAY's GAME SPEED */
     uint32_t ticks;
 
+    /* Count the level frame just finished. Opening the menu at Present
+     * can still cancel the step prepared below for the next one. */
+    if (g_ts2_level_ran) {
+        g_ts2_frames_drawn_only += g_ts2_draw_only;
+        g_ts2_ticks_n += TS2_MEM32(k->ticks);
+    }
     ts2_play_note();
     frame_ticks();
     g_ts2_draw_only = 0;
@@ -6944,6 +7076,10 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
                        (mode >= 2 || (xbox_vr_enabled() && xbox_vr_mode() == XBOX_VR_MODE_STEREO));
         g_ts2_level_streak = in_level ? g_ts2_level_streak + (ticks ? 1 : 0) : 0;
         paced = mode && in_level && g_ts2_level_streak > 60;
+#ifdef __ANDROID__
+        int warmed = ts2_pause_warmed(ts2_vr_player(), in_level);
+        xbox_vr_menu_allow_redraw(mode && warmed && ts2_pause_ready());
+#endif
         /* The menu's FRAME RATE: steady, or Auto while the headset's rate
          * is not holding, every frame steps the world and the runtime
          * holds them to an even 60 -- the ticks still by the clock, below.
@@ -7012,7 +7148,13 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
      * count is vblanks, on a clock of its own beside the headset's, and
      * never under one: at the same rate the two can beat, a frame given
      * two ticks and the one after it one it was not owed. */
-    if ((paced || held || clock) && ticks) {
+    if (xbox_vr_menu_redrawing() && ticks) {
+        /* Input is sampled at Present, AFTER this clock is prepared. Leave
+         * a single step ready for Resume and discard it at level entry if
+         * the menu stayed open. No wall time accumulates during a pause. */
+        g_ts2_owed_on = 0;
+        want = 1;
+    } else if ((paced || held || clock) && ticks) {
         double now = ts2_wall_seconds();
         if (clock)
             speed = 1.0;
@@ -7052,13 +7194,7 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
         TS2_MEMF(k->ticks_f) = (float)want;
     }
     if (want == 0) {
-        TS2_MEM32(k->ticks_total) -= ticks;
-        TS2_MEM32(k->delta) = 0;
-        TS2_MEM32(k->ticks) = 0;
-        TS2_MEMF(k->delta_f) = 0.0f;
-        TS2_MEMF(k->ticks_f) = 0.0f;
-        g_ts2_draw_only = 1;
-        g_ts2_frames_drawn_only++;
+        ts2_zero_frame_ticks(k);
         {
             static int said;
             if (!said++)
@@ -7068,7 +7204,6 @@ static void ts2_frame_ticks(void (*frame_ticks)(void), const Ts2FrameClock *k)
     }
     g_ts2_level_ran = 0;
     g_ts2_draw_only_last = g_ts2_draw_only;
-    g_ts2_ticks_n += TS2_MEM32(k->ticks);
     if (xbox_vr_enabled())
         xbox_vr_hold_pad(g_ts2_draw_only);
     g_ts2_frames_n++;
@@ -7098,6 +7233,7 @@ typedef struct {
     uint32_t list_at;           /* [this]: the first entity */
     uint32_t count_at;          /* [this]: how many */
     uint32_t stride;
+    uint32_t pool_base;         /* adjacent current and next frame arena bases */
 } Ts2Entities;
 
 /* The level's frame (input, the world's step, the cameras, the drawing).
@@ -7117,13 +7253,31 @@ static int ts2_drawing_only(void);
 
 static void ts2_drone_frame(void);         /* RECOMP_TS2_DRONE_LOG (research, below) */
 
-static void ts2_level_frame(void (*level_frame)(void), const Ts2Entities *k)
+static void ts2_level_frame(void (*level_frame)(void), const Ts2Entities *k,
+                            const Ts2FrameClock *clock)
 {
+    static int previous_draw_only;
     static uint16_t saved[8192];
     uint32_t list = 0;
     int n = 0, i;
+    static unsigned frozen_frames;
+    static float start_forward[3], max_turn;
 
-    if (ts2_drawing_only() || g_ts2_draw_only) {
+    if (xbox_vr_menu_redrawing()) {
+        ts2_zero_frame_ticks(clock);
+        g_ts2_owed_on = 0;
+        xbox_vr_hold_pad(0);
+        /* sub_000E9F90 swaps arenas at level entry and resets the cursor.
+         * Undo the swap in advance on successive draws so the last step's
+         * bones survive. The first draw may already have been a paced one. */
+        if (previous_draw_only) {
+            uint32_t current = TS2_MEM32(k->pool_base);
+            TS2_MEM32(k->pool_base) = TS2_MEM32(k->pool_base + 4);
+            TS2_MEM32(k->pool_base + 4) = current;
+        }
+    }
+    previous_draw_only = g_ts2_draw_only;
+    if (g_ts2_draw_only) {
         list = TS2_MEM32(k->list_at);
         n = (int)TS2_MEM32(k->count_at);
         if (n < 0 || n > 8192 || !ts2_vr_ok(list, (uint32_t)n * k->stride))
@@ -7147,6 +7301,26 @@ static void ts2_level_frame(void (*level_frame)(void), const Ts2Entities *k)
     g_ts2_in_frame = 1;
     level_frame();
     g_ts2_in_frame = 0;
+    if (xbox_vr_menu_redrawing()) {
+        /* Count actual movement of the title camera, not just new XR
+         * submissions. This distinguishes stale culling from stale eyes. */
+        uint32_t player = ts2_vr_player(), cam = player ? TS2_MEM32(player + 8) : 0;
+        if (ts2_vr_ok(cam, 0x310)) {
+            float r[3], u[3], f[3];
+            if (ts2_cam_axes(cam, r, u, f)) {
+                if (!frozen_frames)
+                    memcpy(start_forward, f, sizeof f);
+                float dot = start_forward[0]*f[0] + start_forward[1]*f[1] + start_forward[2]*f[2];
+                max_turn = fmaxf(max_turn, 1.0f - dot);
+                frozen_frames++;
+            }
+        }
+    } else if (frozen_frames) {
+        fprintf(stderr, "[TS2-VR] pause: %u camera frames, furthest turn %.1f degrees\n",
+                frozen_frames, acosf(fmaxf(-1.0f, 1.0f - max_turn)) * 57.29578);
+        frozen_frames = 0;
+        max_turn = 0;
+    }
     g_ts2_level_ran = 1;
     ts2_drone_frame();
     for (i = 0; i < n; i++)
@@ -7166,6 +7340,8 @@ static int ts2_drawing_only(void)
 static int ts2_steady_skips(int which)
 {
     static int mask = -1;
+    if (xbox_vr_menu_redrawing())
+        return 1;
     if (mask < 0) {
         const char *v = getenv("RECOMP_TS2_STEADY_SKIP");
         mask = v && *v ? (int)strtol(v, NULL, 0) : 15;
@@ -7230,6 +7406,8 @@ static void ts2_player_step(void (*player_update)(void))
             player_update();
         }
     }
+    if (xbox_vr_menu_redrawing())
+        return;
     ts2_vr_phone_test();
     ts2_vr_remote_test();
     ts2_vr_cam_test();
@@ -8079,6 +8257,10 @@ static void ts2_rooms_frame(void)
      * GPU, and starts with every light the governor can leave out already
      * out: its first seconds, with them on and going out one at a time,
      * were the late ones (choppy from the start, before any move). */
+#if defined(__ANDROID__) || defined(TS2_TEST_PAUSE)
+    g_ts2_pause_owner = 0;
+    g_ts2_level_streak = 0;
+#endif
     xbox_vr_level_name(ts2_level_name(level));   /* before the count changes */
     if (ts2_vr_bright_outdoors(level))
         xbox_vr_heavy_level(level);
@@ -18866,6 +19048,8 @@ static void ts2_vr_note_state(void)
     mode = k_ts2_vr.camera_mode ? TS2_MEM32(k_ts2_vr.camera_mode) : 99u;
     if ((state == last_state && obj == last_obj && mode == last_mode) || lines >= 400)
         return;
+    if (mode == 0 && ts2_robot_factory_screen())
+        fprintf(stderr, "[TS2-VR] Robot Factory: scripted camera on the virtual screen\n");
     last_state = state;
     last_obj = obj;
     last_mode = mode;
@@ -19524,8 +19708,8 @@ static void ts2_vr_own_keep(uint32_t frame, uint32_t mul_at, uint32_t colour)
 }
 
 /* OUTDOOR LIGHTS OUT: in a bright outdoor area the lights are not worth
- * their cost (Siberia ran at 47-57 fps with LIGHTS VR), and the ones inside
- * must not be affected. In a level listed below as bright outdoors, VR's own
+ * their cost (Siberia ran at 47-57 fps with LIGHTS VR). Indoor lighting
+ * remains unchanged. In a level listed below as bright outdoors, VR's own
  * light at a lamp with open sky above it is not drawn -- no glow, nothing
  * lit around it, and the game's sprite kept back as for every own light. A
  * lamp with anything over it (a ceiling, a roof, a floor above) is drawn as
@@ -19575,7 +19759,10 @@ static const uint32_t k_ts2_bright_outdoors[] = {
     35,                                     /* Dam: Siberia, 1990 */
 };
 #define TS2_LAMPS      256
-#define TS2_LAMP_CASTS 16
+/* A new room can expose a whole yard of lights at once. Spread the
+ * expensive room walks over frames, retaining the last verdict meanwhile. */
+#define TS2_LAMP_CASTS 4
+#define TS2_LAMP_SECONDS 0.00045
 #define TS2_LAMP_RETRY 10                   /* frames before a lamp not answered is tried again */
 enum { TS2_LAMP_UNKNOWN, TS2_LAMP_COVERED, TS2_LAMP_SKY };
 static struct { float pos[3]; uint32_t from, room, tried; int state; } g_ts2_lamp[TS2_LAMPS];
@@ -19607,8 +19794,11 @@ static int ts2_vr_outdoor_mode(void)
     return mode;
 }
 
+static void ts2_occl_new_level(void);
+
 static void ts2_vr_lamps_new_level(uint32_t level)
 {
+    ts2_occl_new_level();
     g_ts2_lamps_level = ts2_vr_bright_outdoors(level);
     g_ts2_lamps = g_ts2_lamp_next = g_ts2_lamps_said = 0;
     g_ts2_cam_sky = -1;
@@ -19723,6 +19913,9 @@ static void ts2_vr_outdoor_lamps(void)
     static unsigned frames;
     uint32_t cam, from;
     int i, j, k, n = 0, tries = 0, lamps = 0, out_n = 0, mode = ts2_vr_outdoor_mode();
+    double deadline = 0.0;
+    unsigned char omit[sizeof g_ts2_own / sizeof g_ts2_own[0]];
+    int step;
 
     if (!mode || (!g_ts2_lamps_level && mode < 2) || !k_ts2_vr_ray_cast || !k_ts2_vr_room_step)
         return;
@@ -19749,9 +19942,13 @@ static void ts2_vr_outdoor_lamps(void)
         }
         g_ts2_cam_sky = sky;
     }
-    for (i = 0; i < g_ts2_own_n; i++) {
-        XboxD3D8Glow *g = &g_ts2_own[i];
+    /* Rotate first choice so retries cannot monopolise the budget.
+     * Compact in the original order to preserve light priority. */
+    for (step = 0; step < g_ts2_own_n; step++) {
+        XboxD3D8Glow *g;
         int out = 0;
+        i = (int)((g_ts2_lamp_frame + step) % (unsigned)g_ts2_own_n);
+        g = &g_ts2_own[i];
 
         if (g->glow > 0.0f) {               /* a lamp, not a muzzle flash */
             lamps++;
@@ -19777,18 +19974,25 @@ static void ts2_vr_outdoor_lamps(void)
                 ((g_ts2_lamp[j].state == TS2_LAMP_UNKNOWN &&
                   g_ts2_lamp_frame - g_ts2_lamp[j].tried >= TS2_LAMP_RETRY) ||
                  (g_ts2_lamp[j].state == TS2_LAMP_SKY && g_ts2_lamp[j].from != from))) {
+                if (!tries)
+                    deadline = ts2_wall_seconds() + TS2_LAMP_SECONDS;
                 tries++;
                 ts2_vr_lamp_judge(j, cam, from);
+                if (ts2_wall_seconds() >= deadline)
+                    tries = TS2_LAMP_CASTS;
             }
             out = g_ts2_lamp[j].state == TS2_LAMP_SKY ||
                   (g_ts2_cam_sky > 0 && g_ts2_lamp[j].state == TS2_LAMP_UNKNOWN);
         }
-        if (out) {
+        omit[i] = (unsigned char)out;
+    }
+    for (i = 0; i < g_ts2_own_n; i++) {
+        if (omit[i]) {
             out_n++;
             continue;
         }
         if (n != i)
-            g_ts2_own[n] = *g;
+            g_ts2_own[n] = g_ts2_own[i];
         n++;
     }
     g_ts2_own_n = n;
@@ -21262,6 +21466,8 @@ static void ts2_vr_gun_sizes(uint32_t player)
 
 static void ts2_vr_frame(void)
 {
+    if (xbox_vr_menu_redrawing())
+        return;
     {
         /* The wrist's two slots, for the HUD page (where this release has them). */
         static int named;
@@ -21787,19 +21993,28 @@ extern const uint32_t k_ts2_sound_occlusion[3];  /* room count, the hit records,
 #define TS2_OCCL_SHORT      0.3f    /* metres: each segment stops this short of its end */
 #define TS2_OCCL_EAR        0.1f    /* metres: the ears and the crown from the eye */
 #define TS2_OCCL_RAYS_FRAME 16      /* segments cast a frame at most */
-#define TS2_OCCL_CACHE      16
+#define TS2_OCCL_CACHE      48      /* four new sources per frame, plus recent fallbacks */
+#define TS2_OCCL_SECONDS    0.0006  /* finish the current query, then reuse recent answers */
 #define TS2_OCCL_LIFT       1.1f    /* metres: the sound end raised outdoors */
 #define TS2_OCCL_OUTDOORS   0.5f    /* the answer outdoors, of what it is indoors */
 
 static RECOMP_TLS int g_ts2_occl_thread;      /* 1 on the thread that presents the game's frames */
 static uint32_t g_ts2_occl_frame;
 static int g_ts2_occl_rays;                   /* cast this frame */
+static double g_ts2_occl_seconds;
 static struct { float at[3]; float v; uint32_t frame; } g_ts2_occl_seen[TS2_OCCL_CACHE];
 static int g_ts2_occl_next;
 /* The listener under open sky (-1 not cast yet), the room and frame of the
  * last cast up. */
 static int g_ts2_occl_sky = -1;
 static uint32_t g_ts2_occl_sky_room, g_ts2_occl_sky_frame;
+
+static void ts2_occl_new_level(void)
+{
+    memset(g_ts2_occl_seen, 0, sizeof g_ts2_occl_seen);
+    g_ts2_occl_next = 0;
+    g_ts2_occl_sky = -1;
+}
 
 static int ts2_sound_occlusion_on(void)
 {
@@ -21904,9 +22119,9 @@ static int ts2_occl_cast(uint32_t room, const float from[3], const float to[3])
     return rec != 0;
 }
 
-/* The answer kept for a sound near `at` (within 1 m, six frames), else 0;
+/* The answer kept for a sound near `at` (within 1 m, at most max_age frames), else 0;
  * *had says whether there was one. */
-static float ts2_occl_recall_had(const float at[3], int *had)
+static float ts2_occl_recall_had(const float at[3], unsigned max_age, int *had)
 {
     float best = 1.0f, v = 0.0f, d;
     int i;
@@ -21914,7 +22129,7 @@ static float ts2_occl_recall_had(const float at[3], int *had)
     *had = 0;
 
     for (i = 0; i < TS2_OCCL_CACHE; i++) {
-        if (g_ts2_occl_frame - g_ts2_occl_seen[i].frame > 6u)
+        if (!g_ts2_occl_seen[i].frame || g_ts2_occl_frame - g_ts2_occl_seen[i].frame > max_age)
             continue;
         d = (at[0] - g_ts2_occl_seen[i].at[0]) * (at[0] - g_ts2_occl_seen[i].at[0]) +
             (at[1] - g_ts2_occl_seen[i].at[1]) * (at[1] - g_ts2_occl_seen[i].at[1]) +
@@ -21928,13 +22143,6 @@ static float ts2_occl_recall_had(const float at[3], int *had)
     return v;
 }
 
-static float ts2_occl_recall(const float at[3])
-{
-    int had;
-
-    return ts2_occl_recall_had(at, &had);
-}
-
 static float ts2_sound_occlusion(const float source[3], const float listener[3])
 {
     const float u = TS2_VR_UNITS_PER_METRE;
@@ -21943,6 +22151,7 @@ static float ts2_sound_occlusion(const float source[3], const float listener[3])
     uint32_t keep_hits[10], player, cam, m, room, rooms, hits = k_ts2_sound_occlusion[1];
     float eye[3], src[3], lis[3], dir[3], side[3], up[3], a[3], b[3];
     float dist, spread, len, lift, v = 0.0f;
+    double began;
     int k, r, i, outdoors;
 
     if (!g_ts2_occl_thread || !k_ts2_vr_ray_cast || !hits || !ts2_vr_playing())
@@ -21970,8 +22179,11 @@ static float ts2_sound_occlusion(const float source[3], const float listener[3])
         return 0.0f;
     {
         int had;
-        float kept = ts2_occl_recall_had(src, &had);
-        if (had || g_ts2_occl_rays + 4 > TS2_OCCL_RAYS_FRAME)
+        /* Dense bot fights can otherwise run several slow casts back to
+         * back. Prefer the recent result while the mixer glides over 200 ms. */
+        int full = g_ts2_occl_rays + 4 > TS2_OCCL_RAYS_FRAME || g_ts2_occl_seconds >= TS2_OCCL_SECONDS;
+        float kept = ts2_occl_recall_had(src, full ? 12u : 6u, &had);
+        if (had || full)
             return kept;
     }
 
@@ -21994,6 +22206,7 @@ static float ts2_sound_occlusion(const float source[3], const float listener[3])
     spread = 0.25f + 0.04f * dist / u;
     spread = (spread < 0.3f ? 0.3f : spread > 1.2f ? 1.2f : spread) * u;
 
+    began = ts2_wall_seconds();
     /* A listener off the eye (not TS2's, which stays at the camera) starts
      * in the room the game's room step reaches from the eye's. */
     {
@@ -22058,6 +22271,7 @@ static float ts2_sound_occlusion(const float source[3], const float listener[3])
     for (i = 0; i < 10; i++)
         TS2_MEM32(hits + 4u * (uint32_t)i) = keep_hits[i];
     g_cpu = keep_cpu;
+    g_ts2_occl_seconds += ts2_wall_seconds() - began;
 
     if (outdoors)
         v *= TS2_OCCL_OUTDOORS;
@@ -22082,6 +22296,7 @@ static void ts2_sound_occlusion_frame(void)
     g_ts2_occl_thread = 1;
     g_ts2_occl_frame++;
     g_ts2_occl_rays = 0;
+    g_ts2_occl_seconds = 0.0;
     if (registered || !k_ts2_vr_ray_cast || !k_ts2_sound_occlusion[0] || !xbox_vr_enabled())
         return;
     if (!ts2_sound_occlusion_on()) {

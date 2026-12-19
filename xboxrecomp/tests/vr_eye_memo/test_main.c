@@ -102,6 +102,43 @@ static void views(VrViews *v, double yaw, double pitch, double x, double y, doub
     }
 }
 
+static int check_quest_views(void)
+{
+    VrViews v;
+    VrScopeView lens;
+    views(&v, 0, 0, 0, 1.6, 1.1);
+    vr_core_set_views(&v);
+    vr_core_recenter();
+    xbox_vr_head_angles(NULL, NULL);
+    xbox_vr_set_camera_from_head(1);
+    for (int i = 0; i < 12; i++) {
+        vr_core_set_views(&v);
+        if (xbox_vr_cull_width() != (i < 11 ? 140 : 132))
+            return 1;
+    }
+    v.tan_l[0] = -1.8;                 /* a single eye needs the wider frustum */
+    vr_core_set_views(&v);
+    if (xbox_vr_cull_width() != 140)
+        return 2;
+    v.tan_l[0] = -1.1;
+    xbox_vr_set_scope(1, 12, 60);
+    for (int i = 0; i < 3; i++) {
+        double distance = i == 0 ? 0.16 : i == 1 ? 0.65 : -0.50;
+        for (int h = 0; h < 2; h++) {
+            v.grip[h].q = q_ident();
+            v.grip[h].p = v3_add(v.head.p, v3(0, -0.075, -distance - 0.06));
+            v.aim[h] = v.grip[h];
+        }
+        vr_core_set_views(&v);
+        vr_core_scope_view(&lens);
+        if (lens.on != (i != 2) || (!i && vr_core_scope_rect() != 0.375) ||
+            (i == 1 && vr_core_scope_rect() != 0.1875))
+            return 3 + i;
+    }
+    xbox_vr_set_scope(0, 12, 60);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     float proj[6][16], a[48], b[48], ha[48], hb[48], ident[16], ga[16], gb[16], other[48];
@@ -131,6 +168,12 @@ int main(int argc, char **argv)
     vr_core_set_active(1);
     vr_core_set_multiview(1);
     xbox_vr_set_mode(XBOX_VR_MODE_STEREO);
+    int failed = check_quest_views();
+    if (failed) {
+        fprintf(stderr, "Quest view regression %d\n", failed);
+        return 1;
+    }
+    xbox_vr_set_camera_from_head(0);
     xbox_vr_set_camera_from_head(1);
     views(&v, yaw, pitch, x, y, fov_tan);
     vr_core_set_views(&v);

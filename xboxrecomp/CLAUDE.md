@@ -94,7 +94,7 @@ without `--trace-all-entries`. The level runs 80 fps uncapped on this machine, s
 `=60`/`=30` for the strict console cadence); the measurements behind that are in
 `docs/technical/resolution-and-framerate.md`. The performance plan in
 `docs/technical/ts2-performance-plan.md`, items 1-7, took the level from 12.4 ms a frame to
-5.0 ms (branch `perf/ts2-items-1-7`). From the user's first pad session: `D3DDevice_SetScissors`
+5.0 ms (branch `perf/ts2-items-1-7`). Initial controller test results for `D3DDevice_SetScissors`
 is forwarded (the briefing text was spilling out of its box), and closing the game window
 exits the process. **F9 shows the frame rate on screen and F10 steps the frame cap**
 (adaptive/60/30/off) while a title runs; `RECOMP_FPS_OVERLAY=1` starts with the counter on.

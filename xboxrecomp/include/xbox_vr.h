@@ -27,6 +27,7 @@
 #ifndef XBOX_VR_H
 #define XBOX_VR_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -86,6 +87,9 @@ void xbox_vr_head(XboxVrPose *out);
 void xbox_vr_head_angles(float *yaw, float *pitch);
 /* This frame's camera follows the head (see the top of this file). */
 void xbox_vr_set_camera_from_head(int on);
+/* Conservative square culling width in degrees for a 140-degree title camera.
+ * Includes both eyes and the current scope, without changing either projection. */
+float xbox_vr_cull_width(void);
 /* The head's position in camera space, title units (x right, y up, z
  * forward, as xbox_vr_hand_aim): what the eyes are drawn from relative to
  * the title's camera -- a step or lean since the last recentre. Returns 0
@@ -601,10 +605,14 @@ void xbox_vr_page_progress(int page, const char *heading, const char *label, con
 /* Whether the VR menu is open now: a title's page can refresh what it
  * shows (a list of files, say) only then. */
 int  xbox_vr_menu_is_open(void);
-/* While the VR menu is open the title is held at the end of its frame and
- * none of its code runs; fn is called once a headset frame then, on the
- * title's own thread, for the work its pages ask for (a button's press, a
- * list to read again, a job done in steps with a progress bar). */
+/* Opt into redrawing a frozen level under the panel for this frame.
+ * Check redrawing before stepping the next frame. A live network game
+ * never requests frozen draws. Withdrawing readiness restores the normal
+ * blocking pause until the panel closes. */
+void xbox_vr_menu_allow_redraw(int ready);
+int  xbox_vr_menu_redrawing(void);
+/* Called on the title thread while the menu is open for work requested
+ * by its pages, including when the title itself is held. */
 void xbox_vr_set_menu_tick(void (*fn)(void));
 /* The NETWORK page: System Link set from inside the game -- off, host or
  * join, and the host's address without a keyboard (src/vr/vr_net.c). For a

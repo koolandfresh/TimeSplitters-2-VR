@@ -38,12 +38,14 @@
 #include <string.h>
 
 #include "vr_internal.h"
+#include "vr_quest_pacing.h"
 
 #ifdef _WIN32
 #include <direct.h>
 #define MKDIR(p) _mkdir(p)
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #define MKDIR(p) mkdir(p, 0755)
 #endif
 
@@ -231,13 +233,72 @@ static int go_to_page(const char *title)
     return !strcmp(g_v.title, title);
 }
 
+static void check_quest_pacing(void)
+{
+    VrAutoFoveation auto_fov = { 0 };
+    VrPressure heat = { 0 };
+    int i, clear = 0;
+    for (i = 0; i < 7; i++)
+        CHECK(vr_foveation_step(&auto_fov, 18, 16.67, 1, 0) == 0, "short load spike");
+    CHECK(vr_foveation_step(&auto_fov, 18, 16.67, 1, 0) == 1, "initial foveation");
+    for (i = 0; i < 200; i++)
+        vr_foveation_step(&auto_fov, 13, 16.67, 0.85f, 0);
+    CHECK(auto_fov.level == 2, "low-resolution pressure or Medium limit");
+    for (i = 0; i < 200; i++)
+        vr_foveation_step(&auto_fov, 9, 16.67, 1, 1);
+    CHECK(auto_fov.level == 2, "thermal pressure");
+    for (i = 0; i < 120; i++)
+        vr_foveation_step(&auto_fov, 9, 16.67, 1, 0);
+    CHECK(auto_fov.level == 1, "gradual foveation recovery");
+    for (i = 0; i < 144; i++)
+        vr_foveation_step(&auto_fov, 9, 16.67, 1, 0);
+    CHECK(auto_fov.level == 0, "recovered full detail");
+    CHECK(!vr_dense_glows(1, 0.6f) && vr_dense_glows(0, 1.25f) &&
+          !vr_dense_glows(0, 0.95f) && vr_dense_glows(1, 0.95f), "glow overdraw thresholds");
+    CHECK(vr_scope_fraction(0.23, 0.375) == 0.375 && vr_scope_fraction(0.23, 0.1875) == 0.28125 &&
+          vr_scope_fraction(0.09, 0.28125) == 0.1875, "scope resolution hysteresis");
+    vr_pressure_event(&heat, 1, 1.0, 20.0);
+    CHECK(vr_pressure_held(heat, 90.0), "active warning timed out");
+    vr_pressure_event(&heat, 0, 90.0, 20.0);
+    CHECK(vr_pressure_held(heat, 109.9) && !vr_pressure_held(heat, 110.0), "thermal cooldown");
+    CHECK(vr_clock_request(4, 3, 1) == 2 && vr_clock_request(4, 3, 0) == 3 &&
+          vr_clock_request(3, 2, 1) == 3 && vr_clock_request(4, 1, 1) == 1, "Auto clock limits");
+    CHECK(!vr_cpu_can_lower(2,120,6.8,16.67,0) && vr_cpu_can_lower(2,120,4,16.67,0) &&
+          vr_cpu_can_lower(2,120,6.8,16.67,1) && vr_cpu_can_lower(3,120,6.8,16.67,0) &&
+          vr_cpu_can_lower(2,90,6.8,16.67,0), "120 Hz CPU reserve and thermal override");
+    unsigned busy = 0;
+    for (i = 0; i < 6; ++i)
+        busy = vr_busy_window(busy, i % 2 ? 14.5 : 6, 16.67);
+    CHECK(vr_busy_burst(busy) && !vr_busy_burst(1) && !vr_busy_burst(5) &&
+          !vr_busy_window(32, 120, 16.67), "burst detection and isolated stalls");
+    for (i = 0; i < 6; ++i)
+        busy = vr_busy_window(busy, 3, 8.33);
+    CHECK(!busy, "old CPU load expired");
+    CHECK(vr_entry_level(0, 3, 1, 120) == 2 && vr_entry_level(3, 3, 1, 120) == 3 &&
+          vr_entry_level(0, 1, 1, 120) == 1 &&
+          vr_entry_level(0, 0, 1, 120) == 0 && vr_entry_level(0, 3, 0, 120) == 0 &&
+          vr_entry_level(0, 3, 1, 90) == 0, "heavy entry respects refresh and resolution limits");
+    CHECK(!vr_menu_needs_full_scene(1, 1, 0) && vr_menu_needs_full_scene(1, 1, 1) &&
+          vr_menu_needs_full_scene(1, 0, 0) && !vr_menu_needs_full_scene(0, 0, 0),
+          "only tracked pauses without a screenshot may scale the scene behind the panel");
+    CHECK(vr_auto_sharpen(0.90f, 1, 0) && !vr_auto_sharpen(0.90f, 1, 1) &&
+          !vr_auto_sharpen(1.0f, 1, 0) && !vr_auto_sharpen(0.90f, 0, 0), "Auto sharpening");
+    for (i = 0; i < 24; ++i)
+        clear = vr_clear_samples(clear, 10.0, 13.3, 0);
+    CHECK(clear == 24 && !vr_clear_samples(clear, 12.0, 13.3, 0) &&
+          !vr_clear_samples(clear, 10.0, 13.3, 1), "resolution recovery needs spare capacity");
+}
+
 int main(int argc, char **argv)
 {
     char dir[512], path[600], line[256];
     FILE *fp;
     int lock, defs, found;
+    static const char *const scales[] = { "0.25x", "0.5x", "1x", "1.5x", "2x" };
+    float taken = 2, health = 2;
     char was[VR_MENU_VALUE + 1], was_sw[VR_MENU_VALUE + 1];
 
+    check_quest_pacing();
     /* A fresh user folder beside the test, its rows all shown. */
     snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : "vr_menu_lock_user");
     MKDIR(dir);
@@ -245,11 +306,29 @@ int main(int argc, char **argv)
     remove(path);
     put_env("RECOMP_USER_DIR", dir);
     put_env("RECOMP_VR_MENU_ADVANCED", "1");
+    put_env("RECOMP_VR_SINGLE_PASS", "1");
+    put_env("RECOMP_VR_MENU_LIVE", "0");
 
+    fp = fopen(path, "w");
+    if (!fp)
+        return 1;
+    fputs("title_damage_taken=4\ntitle_enemy_health=99\n", fp);
+    fclose(fp);
+#ifndef _WIN32
+    /* A settings file imported from adb can be read but not overwritten. */
+    CHECK(chmod(path, 0444) == 0, "setting up read-only import");
+#endif
     vr_core_set_enabled(1);
+#ifndef _WIN32
+    CHECK(access(path, W_OK) == 0, "menu did not adopt read-only settings");
+#endif
+    xbox_vr_play_choice("HEALTH", "DAMAGE TAKEN", &taken, scales, 5);
+    xbox_vr_play_choice("HEALTH", "ENEMY HEALTH", &health, scales, 5);
+    CHECK(taken == 4 && health == 2, "valid choice lost or invalid choice failed to use default");
     rest();
     press(K_STICKS);
     CHECK(vr_core_menu_open(), "the menu did not open");
+    CHECK(!xbox_vr_menu_redrawing(), "redraw before a level is ready");
     /* Half a second from opening nothing acts: A on RESUME, where it
      * opens, does not close it yet. */
     press(K_A);
@@ -259,6 +338,8 @@ int main(int argc, char **argv)
         rest();                         /* past the half second */
     /* The rows this checks are among those folded away at first: opened
      * by their sections' buttons, which then read "Show fewer". */
+    CHECK(row_of("Last gameplay") >= 0 && row_of("Dynamic resolution") >= 0,
+          "frame information or dynamic resolution hidden");
     CHECK(row_of("Heat haze") < 0, "HEAT HAZE is not folded away at first");
     CHECK(unfold_all() >= 1, "no \"Show N more\" button on GRAPHICS");
     CHECK(row_of("Show fewer") >= 0, "an opened section has no \"Show fewer\" button");
@@ -277,6 +358,12 @@ int main(int argc, char **argv)
 
     /* A choice's control shows the option that is set, as the value and the
      * right-hand column do, all the way round its options. */
+    CHECK(go_to("Foveation"), "no FOVEATION row");
+    CHECK(row_of("Foveation") >= 0 && g_v.nopt[row_of("Foveation")] == 5, "Auto foveation missing");
+    check_choice_follows("Foveation", 5);
+    CHECK(go_to("Sharpening"), "no SHARPENING row");
+    CHECK(row_of("Sharpening") >= 0 && g_v.nopt[row_of("Sharpening")] == 4, "Auto sharpening missing");
+    check_choice_follows("Sharpening", 4);
     CHECK(go_to("Texture filter"), "no TEXTURE FILTER row");
     check_choice_follows("Texture filter", 5);       /* round to Off again */
 
@@ -324,6 +411,11 @@ int main(int argc, char **argv)
     CHECK(strcmp(value_of("Snap turn"), was) != 0, "SNAP TURN did not change on an unlocked page");
     press(K_LEFT);
 
+    CHECK(go_to_page("Rules"), "no Rules page");
+    CHECK(go_to("Page defaults"), "no Rules defaults button");
+    press(K_A);
+    CHECK(taken == 2 && health == 2, "Rules defaults did not restore 1x");
+
     /* Unlocked: PAGE DEFAULTS puts them back. */
     CHECK(go_to_page("Graphics"), "back to GRAPHICS");
     CHECK(go_to_lock(), "PAGE LOCK cannot be reached");
@@ -362,6 +454,29 @@ int main(int argc, char **argv)
     press(K_LEFT);
     CHECK(!strcmp(value_of("Heat haze"), "VR"), "HEAT HAZE did not go back (%s)", value_of("Heat haze"));
 
+    /* Saving a preset must hit disk even without a later close event. */
+    CHECK(go_to("Save these to slot 1"), "cannot reach the preset save button");
+#ifndef _WIN32
+    if (geteuid() != 0) {
+        CHECK(chmod(dir, 0555) == 0, "making settings directory read-only");
+        press(K_A);
+        CHECK(!strcmp(value_of("Save these to slot 1"), "Save failed"), "write failure was hidden");
+        CHECK(chmod(dir, 0755) == 0, "restoring settings directory");
+        vr_core_menu_keep();            /* failed save stays dirty for the next opportunity */
+        CHECK(vr_core_menu_stored("vr_perf_slot1") != NULL, "failed save was not retried");
+    }
+#endif
+    press(K_A);
+    CHECK(!strcmp(value_of("Save these to slot 1"), "Saved"), "preset save did not confirm");
+    found = 0;
+    if ((fp = fopen(path, "r")) != NULL) {
+        while (fgets(line, sizeof line, fp))
+            if (!strncmp(line, "vr_perf_slot1=", 14))
+                found = 1;
+        fclose(fp);
+    }
+    CHECK(found, "slot 1 missing on disk while the menu was still open");
+
     /* Locked again and closed: the lock is kept. */
     CHECK(go_to_lock(), "PAGE LOCK cannot be reached");
     press(K_A);
@@ -375,6 +490,32 @@ int main(int argc, char **argv)
         fclose(fp);
     }
     CHECK(found == 16, "vr_menu.conf keeps vr_page_locks2=%d, not 16 (GRAPHICS alone)", found);
+
+    vr_core_set_multiview(1);
+    xbox_vr_set_mode(XBOX_VR_MODE_STEREO);
+    xbox_vr_menu_allow_redraw(1);
+    for (int pass = 0; pass < 4; pass++) {
+        put_env("RECOMP_VR_MENU_LIVE", pass == 2 ? "1" : "0");
+        xbox_vr_set_title_menu(pass == 0);   /* transient after TS2 pause closes */
+        if (pass == 3)
+            xbox_vr_set_mode(XBOX_VR_MODE_SCREEN);
+        g_now += 1;
+        rest();
+        press(K_STICKS);
+        CHECK(vr_core_menu_open(), "pause case %d failed to open", pass);
+        CHECK(xbox_vr_menu_redrawing() == (pass < 2), "wrong redraw state %d", pass);
+        CHECK(vr_core_menu_live() == (pass == 2) && !!g_v.live == (pass == 2),
+              "wrong network flag %d", pass);
+        if (pass == 1) {
+            xbox_vr_menu_allow_redraw(0);
+            xbox_vr_menu_allow_redraw(1);
+            CHECK(!xbox_vr_menu_redrawing(), "lost readiness should latch until close");
+        }
+        g_now += 1;
+        rest();
+        press(K_B);
+        CHECK(!vr_core_menu_open() && !xbox_vr_menu_redrawing(), "stuck pause %d", pass);
+    }
 
     if (g_bad) {
         fprintf(stderr, "vr_menu_lock: %d check(s) failed\n", g_bad);

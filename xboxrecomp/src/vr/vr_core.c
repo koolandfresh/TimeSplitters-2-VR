@@ -11,11 +11,19 @@
  * wedge picking and A let go taking it.
  */
 #include "vr_internal.h"
+#include "vr_quest_pacing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#ifdef __ANDROID__
+#include <sys/stat.h>
+#endif
 
 #include "config/recomp_config.h"
 void d3d8_display_set_grade(float brightness, float contrast, float colour, float gamma,
@@ -143,7 +151,7 @@ enum { PERF_BATTERY, PERF_BALANCED, PERF_QUALITY, PERF_SLOT0,
 #define PERF_BUILT 5
 static const struct { int id; const char *name; PerfSet v; } k_perf[PERF_BUILT] = {
     /*                            eye  msaa  Hz     cpu gpu ss shp aniso fov glow own pools shad ao  sw dyn rate */
-    { PERF_QUEST3,   "Quest 3",  { 1.0, 1, 120.0f, 4,  4,  0, 0,  8,   0,  1,   1,  1,    0,   1,  1, 1, VR_RATE_STEADY } },
+    { PERF_QUEST3,   "Quest 3",  { 1.0, 1, 120.0f, 4,  4,  0, 3,  8,   4,  1,   1,  1,    0,   1,  1, 1, VR_RATE_STEADY } },
     { PERF_QUEST2,   "Quest 2",  { 1.0, 1, 120.0f, 4,  4,  0, 0,  4,   0,  1,   1,  0,    0,   0,  1, 1, VR_RATE_STEADY } },
     { PERF_BATTERY,  "Battery",  { 0.9, 1, 120.0f, 2,  1,  0, 0,  4,   3,  1,   1,  0,    0,   0, -1, -1, -1 } },
     { PERF_BALANCED, "Balanced", { 1.0, 1, 120.0f, 4,  4,  0, 0,  8,   2,  1,   1,  1,    1,   1, -1, -1, -1 } },
@@ -210,6 +218,7 @@ static struct VrCoreState {
     int     order[XBOX_VR_WHEEL_KINDS][XBOX_VR_WHEEL_MAX], n[XBOX_VR_WHEEL_KINDS];
     /* the VR menu */
     int     menu_open, menu_page, menu_sel, menu_dy, menu_dx;
+    int     menu_redraw_ready, menu_redraw; /* title can draw a frozen level, chosen on open */
     int     menu_live;                  /* open over a game that goes on (vr_core_menu_live) */
     double  menu_ty, menu_tx;
     int     test_on, test_last, test_hold;  /* the button test: on, last control, held one */
@@ -219,6 +228,7 @@ static struct VrCoreState {
     double  glow_depth;                     /* title units, the glow drawn next; 0 none */
     float   sprite_mid[2], sprite_scale;    /* vr_core_set_sprite_mid, xbox_vr_set_sprite_scale */
     int     menu_dirty;                     /* a choice to keep (menu_store_save) */
+    double  menu_save_due;                  /* debounce ordinary edits, retry failed saves */
     /* the GRAPHICS page (VrPerfWants; the eye scale at the next start) */
     double  eye_scale;
     int     msaa, msaa_now;             /* ANTI-ALIASING: asked (the next start), and drawn now */
@@ -228,7 +238,7 @@ static struct VrCoreState {
     int     light_pools;                /* LIGHT POOLS: the lights light what is around them */
     int     light_shadows;              /* LIGHT SHADOWS: and are kept off what is behind something */
     int     ao;                         /* AMBIENT OCCLUSION: 0 off, 1 low, 2 high */
-    int     foveation;                  /* 0 off .. 3 high (the runtime's density map) */
+    int     foveation;                  /* 0 off .. 3 high, 4 Auto */
     int     perf_preset;                /* PRESET: a k_perf, PERF_SLOT0 + a slot, or PERF_CUSTOM */
     int     perf_slot_at;               /* MY PRESETS: the slot LOAD and SAVE act on */
     int     perf_slot_set[PERF_SLOTS];
@@ -239,6 +249,7 @@ static struct VrCoreState {
     int     hide_piece;                 /* HIDE GUN PIECE: 0 off, 1..32 left, 33..64 right */
     /* the scope (xbox_vr_set_scope) */
     int     scope_layer;                /* vr_scope: the scene has a third layer */
+    int     cull_safe, cull_checked;    /* consecutive views with ample overscan */
     int     scope_on, scope_vis;        /* the title's; and drawn this frame */
     double  scope_zoom, scope_normal;   /* degrees */
     double  scope_size, scope_up, scope_back;   /* the lens without an eyepiece: metres, on the grip */
@@ -258,6 +269,7 @@ static struct VrCoreState {
     int     spread;                     /* XBOX_VR_SPREAD_* (the GUN page) */
     float   eyepiece[3], eyepiece_w;
     double  lens_scale, lens_up, lens_back;     /* the menu's: of the eyepiece's width; metres */
+    double  scope_fraction;             /* fraction of the layer used by the visible lens */
     double  scope_t;                    /* tan of the scope view's half-height */
     VrPose  scope_cam, scope_lens;      /* tracking space */
     int     piece_i[2], piece_said;     /* this frame's gun draws so far; logged choice */
@@ -563,7 +575,9 @@ static void read_settings(void)
         S.gpu_level = 4;
     S.supersample = recomp_config_int("RECOMP_VR_SUPERSAMPLE", "vr_supersample", d ? d->ss : 0);
     S.sharpen = recomp_config_int("RECOMP_VR_SHARPEN", "vr_sharpen", d ? d->sharpen : 0);
+    if (S.sharpen < 0 || S.sharpen > 3) S.sharpen = 0;
     S.foveation = recomp_config_int("RECOMP_VR_FOVEATION", "vr_foveation", d ? d->fov : 0);
+    if (S.foveation < 0 || S.foveation > 4) S.foveation = 0;
     /* (On a headset with a preset of its own the texture filter is the
      * preset's; the runtime no longer puts 16x in the environment there,
      * which also kept the menu's kept choice from being read back.) */
@@ -728,6 +742,20 @@ static void update_camera(void)
  * it). The runtime shows the layer on the lens (vr_core_scope_view). */
 static double clampd(double v, double lo, double hi);
 
+/* The lens is a square. Bound it by its circumscribed sphere, with
+ * room for hand motion. Reject only if it misses BOTH eye frusta. */
+static int scope_in_eye(int e)
+{
+    VrV3 p = pose_apply(pose_inv(S.v.eye[e]), S.scope_lens.p);
+    double l = S.v.tan_l[e], r = S.v.tan_r[e], u = S.v.tan_u[e], b = S.v.tan_d[e];
+    double radius = 0.71 * S.scope_size + 0.04;
+    double z = -p.z, far_z = z + radius;
+    if (!(l < 0 && r > 0 && b < 0 && u > 0 && radius > 0))
+        return 1;
+    return far_z >= 0 && p.x + radius >= l * far_z && p.x - radius <= r * far_z &&
+           p.y + radius >= b * far_z && p.y - radius <= u * far_z;
+}
+
 static void scope_update(void)
 {
     int hand = S.left_handed ? XBOX_VR_HAND_LEFT : XBOX_VR_HAND_RIGHT;
@@ -783,6 +811,16 @@ static void scope_update(void)
         tan(clampd(S.scope_zoom, 0.5, 120.0) * 0.5 * M_PI / 180.0);
     if (m < 1.0) m = 1.0;
     S.scope_t = tl / m;
+    if (S.sight != XBOX_VR_SIGHT_DOT) {
+        if (!scope_in_eye(0) && !scope_in_eye(1))
+            return;
+        /* The nearer eye sets the resolution. Preserve the original
+         * maximum when sighting, including a lens close to just one eye. */
+        double left = v3_len(v3_sub(S.scope_lens.p, S.v.eye[0].p));
+        double right = v3_len(v3_sub(S.scope_lens.p, S.v.eye[1].p));
+        double near_eye = fmin(left, right);
+        S.scope_fraction = vr_scope_fraction(S.scope_size / fmax(near_eye, 0.01), S.scope_fraction);
+    }
     S.scope_vis = 1;
 }
 
@@ -1126,6 +1164,12 @@ static void wrist_update(void);
 void vr_core_set_views(const VrViews *v)
 {
     read_settings();
+    /* Immediately widen on a fast turn (quaternion half-angle > 2 deg)
+     * or tracking loss. Only tighten again after a run of stable poses. */
+    VrQ a = S.v.head.q, b = v->head.q;
+    if (!S.v.valid || !v->valid || fabs(a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w) < 0.999391)
+        S.cull_safe = 0;
+    S.cull_checked = 0;
     S.v = *v;
     if (v->valid) {
         /* 3D SOUND's tilt (xbox_vr_ears): the head's roll about where it
@@ -1622,7 +1666,7 @@ enum {
     I_PAGE_LOCK, I_PAGE_DEFAULTS,      /* the two buttons at the top of every page */
     I_SWAP_CROUCH,                     /* SWAP CROUCH AND USE */
     I_TITLE = 100,                     /* + a title option, TITLE_OPTS of them */
-    I_PERF_EYES = I_TITLE + TITLE_OPTS, I_PERF_TIME, I_PERF_RATE, I_PLAY_NONE,   /* shown, not picked */
+    I_PERF_EYES = I_TITLE + TITLE_OPTS, I_PERF_FPS, I_PERF_TIME, I_PERF_RATE, I_PLAY_NONE,   /* shown, not picked */
     I_SAVE_INFO, I_SAVES_HINT,
     I_ABOUT_NAME, I_ABOUT_BY, I_ABOUT_VERSION, I_ABOUT_COMMIT, I_ABOUT_BUILT,   /* ABOUT: this build */
     I_ABOUT_CRASH,                      /* ABOUT: the last run crashed (RECOMP_LAST_CRASH) */
@@ -1750,6 +1794,95 @@ static int menu_store_path(char *out, size_t n)
     return 1;
 }
 
+/* A file restored via adb can be readable yet owned by shell. Create a
+ * sibling as the game user and replace the directory entry only once the
+ * complete file is on disk. A failed write leaves the last good file. */
+static FILE *menu_write_begin(const char *path, char tmp[640])
+{
+#ifdef _WIN32
+    tmp[0] = 0;
+    return fopen(path, "w");
+#else
+    snprintf(tmp, 640, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0)
+        return NULL;
+#ifdef __ANDROID__
+    /* Match the user folder's partition images. Android's ext_data_rw
+     * group can back up the file through adb, only the game can write. */
+    if (fchmod(fd, 0640))
+        fprintf(stderr, "[VR] menu: settings remain private (%s)\n", strerror(errno));
+#endif
+    FILE *out = fdopen(fd, "w");
+    if (!out) {
+        int error = errno;
+        close(fd);
+        remove(tmp);
+        errno = error;
+    }
+    return out;
+#endif
+}
+
+static int menu_write_finish(FILE *out, const char *tmp, const char *path, int error)
+{
+    if (!error && (fflush(out) || ferror(out)))
+        error = errno ? errno : EIO;
+#ifndef _WIN32
+    if (!error && fsync(fileno(out)))
+        error = errno;
+#endif
+    if (fclose(out) && !error)
+        error = errno ? errno : EIO;
+    if (!error && *tmp && rename(tmp, path))
+        error = errno;
+    if (error) {
+        if (*tmp)
+            remove(tmp);
+        errno = error;
+        return 0;
+    }
+    return 1;
+}
+
+#ifndef _WIN32
+/* Repair a read-only import byte for byte. At this point the title may
+ * not have registered all its rows, so never serialize defaults here. */
+static void menu_adopt_import(FILE *in, const char *path)
+{
+    char tmp[640], buf[4096];
+    size_t n;
+    int error = 0;
+    if (access(path, W_OK) == 0) {
+#ifdef __ANDROID__
+        /* Also handle private files from the first atomic-save build. */
+        struct stat st;
+        int fd = fileno(in);
+        if (fstat(fd, &st) == 0 && st.st_uid == geteuid() && S_ISREG(st.st_mode) &&
+            (st.st_mode & 0777) == 0600 && fchmod(fd, 0640))
+            fprintf(stderr, "[VR] menu: settings remain private (%s)\n", strerror(errno));
+#endif
+        return;
+    }
+    FILE *out = menu_write_begin(path, tmp);
+    if (out) {
+        while ((n = fread(buf, 1, sizeof buf, in)) != 0)
+            if (fwrite(buf, 1, n, out) != n) {
+                error = errno ? errno : EIO;
+                break;
+            }
+        if (ferror(in))
+            error = EIO;
+        rewind(in);
+        if (menu_write_finish(out, tmp, path, error)) {
+            fprintf(stderr, "[VR] menu: imported read-only settings as a writable file: %s\n", path);
+            return;
+        }
+    }
+    fprintf(stderr, "[VR] menu: could not adopt %s: %s\n", path, strerror(errno));
+}
+#endif
+
 /* Read once it can be: early in the start (Android) the user folder is not
  * known yet, and that first try once stood for the whole run, so nothing
  * kept was ever applied. Tried again until the file is read. Returns 1
@@ -1771,6 +1904,9 @@ static int menu_store_load(void)
         }
         return 0;
     }
+#ifndef _WIN32
+    menu_adopt_import(fp, path);
+#endif
     g_store_loaded = 1;
     g_store_n = 0;
     while (fgets(line, sizeof line, fp) && g_store_n < STORE_MAX) {
@@ -1896,9 +2032,9 @@ static void perf_put(const PerfSet *v)
     S.cpu_level = (int)clampd(v->cpu, 0, 4);
     S.gpu_level = (int)clampd(v->gpu, 0, 4);
     S.supersample = (int)clampd(v->ss, 0, 2);
-    S.sharpen = (int)clampd(v->sharpen, 0, 2);
+    S.sharpen = (int)clampd(v->sharpen, 0, 3);
     S.aniso = (int)clampd(v->aniso, 1, 16);
-    S.foveation = v->fov & 3;
+    S.foveation = v->fov;
     S.glows_on = !!v->glows;
     S.own_lights = !!v->own;
     S.light_pools = !!v->pools;
@@ -1928,7 +2064,7 @@ static int perf_parse(const char *s, PerfSet *v)
      * resolution and the frame rate are then left as they are. */
     got = sscanf(s, "%lf %d %lf %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &eye, &m, &hz, &c, &g,
                  &ss, &sh, &an, &fv, &gl, &ow, &po, &sd, &ao, &sw, &dr, &rt);
-    if (got != 14 && got != 17)
+    if ((got != 14 && got != 17) || fv < 0 || fv > 4)
         return 0;
     if (got == 14)
         sw = dr = rt = -1;
@@ -1941,11 +2077,11 @@ static int perf_parse(const char *s, PerfSet *v)
 /* A slot's values, short, for its LOAD row. */
 static void perf_brief(const PerfSet *v, char *out, size_t n)
 {
-    static const char *const fov[4] = { "fov off", "fov low", "fov med", "fov high" };
+    static const char *const fov[5] = { "fov off", "fov low", "fov med", "fov high", "fov auto" };
     if (v->msaa > 1)
-        snprintf(out, n, "%.1fx, %dx AA, %s", v->eye, v->msaa, fov[v->fov & 3]);
+        snprintf(out, n, "%.1fx, %dx AA, %s", v->eye, v->msaa, fov[v->fov]);
     else
-        snprintf(out, n, "%.1fx, %s", v->eye, fov[v->fov & 3]);
+        snprintf(out, n, "%.1fx, %s", v->eye, fov[v->fov]);
 }
 
 static void menu_store_apply(void)
@@ -1968,8 +2104,8 @@ static void menu_store_apply(void)
     S.cpu_level = (int)clampd(menu_store_num("RECOMP_VR_CPU_LEVEL", "vr_cpu_level", S.cpu_level), 0, 4);
     S.gpu_level = (int)clampd(menu_store_num("RECOMP_VR_GPU_LEVEL", "vr_gpu_level", S.gpu_level), 0, 4);
     S.supersample = (int)clampd(menu_store_num("RECOMP_VR_SUPERSAMPLE", "vr_supersample", S.supersample), 0, 2);
-    S.sharpen = (int)clampd(menu_store_num("RECOMP_VR_SHARPEN", "vr_sharpen", S.sharpen), 0, 2);
-    S.foveation = (int)clampd(menu_store_num("RECOMP_VR_FOVEATION", "vr_foveation", S.foveation), 0, 3);
+    S.sharpen = (int)clampd(menu_store_num("RECOMP_VR_SHARPEN", "vr_sharpen", S.sharpen), 0, 3);
+    S.foveation = (int)clampd(menu_store_num("RECOMP_VR_FOVEATION", "vr_foveation", S.foveation), 0, 4);
     S.aniso = (int)clampd(menu_store_num("RECOMP_ANISO", "vr_anisotropy", S.aniso), 1, 16);
     S.glows_on = (int)menu_store_num("RECOMP_VR_GLOWS", "vr_glows", S.glows_on);
     S.own_lights = (int)menu_store_num("RECOMP_VR_OWN_LIGHTS", "vr_own_lights", S.own_lights);
@@ -2093,7 +2229,8 @@ static void menu_store_try_apply(void)
     if (g_net_kept)
         g_net_kept();                   /* the NETWORK page's session, as it was left */
     S.gen++;
-    fprintf(stderr, "[VR] the VR menu's choices applied\n");
+    fprintf(stderr, "[VR] the VR menu's choices applied: %s, eyes %.2fx, MSAA %dx\n",
+            vr_core_preset_name(), S.eye_scale, S.msaa >= 3 ? 4 : S.msaa >= 2 ? 2 : 1);
 }
 
 double vr_core_kept(const char *env, const char *key, double fallback)
@@ -2129,8 +2266,8 @@ void vr_core_log_settings(const char *when)
 {
     static const char *const dev[3] = { "none", "Quest 2", "Quest 3" };
     static const char *const lvl[5] = { "power saving", "low", "high", "boost", "Auto" };
-    static const char *const off3[3] = { "off", "normal", "quality" };
-    static const char *const fov[4] = { "off", "low", "medium", "high" };
+    static const char *const filters[4] = { "off", "normal", "quality", "auto" };
+    static const char *const fov[5] = { "off", "low", "medium", "high", "auto" };
     static const char *const ao[3] = { "off", "low", "high" };
     static const char *const haze[3] = { "off", "VR", "the game's" };
     static const char *const sw[4] = { "off", "on", "motion", "motion B" };
@@ -2152,9 +2289,9 @@ void vr_core_log_settings(const char *when)
             r >= 0 ? rate[r] : g_rate.value ? "the title's own" : "not the title's to choose",
             sw[S.spacewarp >= 0 && S.spacewarp <= 3 ? S.spacewarp : 0], S.dynres ? "on" : "off",
             lvl[S.cpu_level >= 0 && S.cpu_level <= 4 ? S.cpu_level : 4],
-            lvl[S.gpu_level >= 0 && S.gpu_level <= 4 ? S.gpu_level : 4], S.aniso, fov[S.foveation & 3],
-            off3[S.supersample >= 0 && S.supersample <= 2 ? S.supersample : 0],
-            off3[S.sharpen >= 0 && S.sharpen <= 2 ? S.sharpen : 0], S.glows_on, S.own_lights,
+            lvl[S.gpu_level >= 0 && S.gpu_level <= 4 ? S.gpu_level : 4], S.aniso, fov[S.foveation],
+            filters[S.supersample >= 0 && S.supersample <= 2 ? S.supersample : 0],
+            filters[S.sharpen >= 0 && S.sharpen <= 3 ? S.sharpen : 0], S.glows_on, S.own_lights,
             S.light_pools, S.light_shadows, VR_AO_REMOVED ? "removed" : ao[S.ao >= 0 && S.ao <= 2 ? S.ao : 0],
             haze[S.haze >= 0 && S.haze <= 2 ? S.haze : 1], S.lights_half);
 }
@@ -2168,6 +2305,7 @@ void vr_core_perf_wants(VrPerfWants *out)
     out->supersample = S.supersample;
     out->sharpen = S.sharpen;
     out->foveation = S.foveation;
+    out->msaa_now = S.msaa_now;
     out->aniso = S.aniso;
 }
 
@@ -2412,7 +2550,7 @@ int xbox_vr_lights_half(void)
 int xbox_vr_foveated(void)
 {
     read_settings();
-    return S.enabled && (S.foveation & 3) && vr_rt_foveation_ok();
+    return S.enabled && S.foveation && vr_rt_foveation_ok();
 }
 
 /* Asked once, as the renderer's device is made (vr_rt_prepare_device). The
@@ -2457,15 +2595,26 @@ int vr_core_gun_piece_hidden(int hand, unsigned prog, unsigned count)
     return 1;
 }
 
-static void menu_store_save(const char *why)
+static void menu_changed(void)
 {
-    char path[600];
+    S.menu_dirty = 1;
+    S.menu_save_due = S.now + 0.75;
+}
+
+static int menu_store_save(const char *why)
+{
+    char path[600], tmp[640];
     FILE *fp;
     int t;
 
-    if (!menu_store_path(path, sizeof path) || !(fp = fopen(path, "w"))) {
-        fprintf(stderr, "[VR] menu: its choices could not be kept\n");
-        return;
+    S.menu_save_due = S.now + 5.0;
+    if (!menu_store_path(path, sizeof path)) {
+        fprintf(stderr, "[VR] menu: no settings folder yet (%s)\n", why);
+        return 0;
+    }
+    if (!(fp = menu_write_begin(path, tmp))) {
+        fprintf(stderr, "[VR] menu: cannot create settings beside %s (%s): %s\n", path, why, strerror(errno));
+        return 0;
     }
     fprintf(fp, "# The VR menu's choices (both sticks clicked), written when it closes.\n"
                 "# Read at the start over the settings file; delete this file to forget them.\n");
@@ -2535,13 +2684,18 @@ static void menu_store_save(const char *why)
             continue;
         fprintf(fp, "%s=%g\n", g_title_opt[t].key, (double)*g_title_opt[t].value);
     }
-    fclose(fp);
+    if (!menu_write_finish(fp, tmp, path, 0)) {
+        fprintf(stderr, "[VR] menu: could not save %s (%s): %s\n", path, why, strerror(errno));
+        return 0;
+    }
+    S.menu_dirty = 0;
     /* What was written is what a title option registered later reads. */
     g_store_loaded = 0;
     g_store_n = 0;
     S.store_applied = 1;
     fprintf(stderr, "[VR] menu: its choices kept in %s (%s)\n", path, why);
     vr_core_log_settings(why);
+    return 1;
 }
 
 static int g_menu_shot;                 /* "save screenshot" asked for (vr_core_menu_take_shot) */
@@ -2633,8 +2787,13 @@ static void title_opt_add_kept(const char *label, float *value, float lo, float 
         const char *key = g_title_opt[g_title_opts].key;
         const char *v;
         if ((v = menu_store_get(key)) != NULL) {
-            float f = (float)atof(v);
-            *value = f < lo ? lo : f > hi ? hi : f;
+            char *end;
+            double f = strtod(v, &end);
+            /* Choices are saved as indices. A damaged entry must not turn
+             * a neutral rule into the first or last multiplier. */
+            if (names && (end == v || *end || !(f >= lo && f <= hi) || f != (int)f))
+                f = *value;
+            *value = f < lo ? lo : f > hi ? hi : (float)f;
             fprintf(stderr, "[VR] %s %g, as the VR menu left it\n", label, (double)*value);
         }
     }
@@ -3037,6 +3196,20 @@ int vr_core_menu_live(void)
     return S.menu_open && S.menu_live;
 }
 
+void xbox_vr_menu_allow_redraw(int ready)
+{
+    S.menu_redraw_ready = ready;
+    if (!ready)
+        S.menu_redraw = 0;
+}
+
+int xbox_vr_menu_redrawing(void)
+{
+    return S.menu_open && S.menu_redraw;
+}
+
+int vr_core_menu_shot_pending(void) { return g_menu_shot != 0; }
+
 void vr_core_menu_tick(void)
 {
     if (g_net_tick)
@@ -3128,7 +3301,7 @@ static int breath_index(void)
     return at;
 }
 static const float k_haptic_gain[4] = { 0.0f, 0.5f, 1.0f, 1.6f };
-static const char *const k_filter[3] = { "Off", "Normal", "Quality" };
+static const char *const k_filter[4] = { "Off", "Normal", "Quality", "Auto" };
 static const char *const k_off_low_high[3] = { "Off", "Low", "High" };
 /* HEAT HAZE: VR's own (each flame's shimmer at it in the world, sharp in
  * each eye: d3d8_haze.c), the game's (its grid of screen cells, bent from a
@@ -3140,7 +3313,7 @@ static const char *const k_haze_modes[3] = { "Off", "VR", "Game" };
  * same with the vectors' up and down the other way, until the headset says
  * which the runtime reads. */
 static const char *const k_sw_modes[4] = { "Off", "On", "Motion", "Motion B" };
-static const char *const k_fov_levels[4] = { "Off", "Low", "Medium", "High" };
+static const char *const k_fov_levels[5] = { "Off", "Low", "Medium", "High", "Auto" };
 static const char *const k_spread_names[4] = { "Auto", "Aimed", "Game", "None" };
 static const char *const k_gun_ammo_names[2] = { "Off", "On gun" };
 static const char *const k_wrist_modes[3] = { "Off", "Raised", "Always" };
@@ -3182,7 +3355,7 @@ static int item_advanced(int item)
     case I_CROUCH_DEPTH:
     case I_SPREAD: case I_GUN_SWAY: case I_ARM_SWAY:
     case I_WRIST_ALONG: case I_WRIST_OUT: case I_WRIST_SIDE:
-    case I_DYNRES: case I_ANISO: case I_FOVEATION: case I_SUPERSAMPLE: case I_SHARPEN:
+    case I_ANISO: case I_FOVEATION: case I_SUPERSAMPLE: case I_SHARPEN:
     case I_GLOWS: case I_LIGHT_POOLS: case I_LIGHT_SHADOWS: case I_AO:
     case I_VIS_CONTRAST: case I_VIS_COLOUR: case I_VIS_WARMTH: case I_HAZE:
         return 1;
@@ -3403,6 +3576,7 @@ static int page_items(int page, int *it, const char **sec)
         HEAD("PRESET");
         ADD(I_PERF_PRESET);
         HEAD("FRAMES");
+        ADD(I_PERF_FPS);
         ADD(I_REFRESH);
         if ((t = title_rate_row()) >= 0)
             ADD(I_TITLE + t);
@@ -3545,7 +3719,7 @@ static void menu_adv_set(int on)
     int item = S.menu_sel >= 0 && S.menu_sel < n ? it[S.menu_sel] : I_PAGE;
 
     S.menu_adv = on ? 1 : 0;
-    S.menu_dirty = 1;
+    menu_changed();
     n = page_items(S.menu_page, it, NULL);
     for (k = 0; k < n; k++)
         if (it[k] == item)
@@ -3820,7 +3994,10 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
             L("Slot %d is empty", k + 1);
         break;
     }
-    case I_PERF_SAVE:   L("Save these to slot %d", S.perf_slot_at + 1); break;
+    case I_PERF_SAVE:
+        L("Save these to slot %d", S.perf_slot_at + 1);
+        saves_said(item, value, vn, NULL);
+        break;
     case I_PERF_MEASURE:
         L("Measure settings");
         if (S.meas.on)
@@ -3864,6 +4041,8 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         L(item == I_SW_MODE ? "SpaceWarp mode" : "SpaceWarp"); V("%s", k_sw_modes[S.spacewarp >= 0 && S.spacewarp <= 3 ? S.spacewarp : 0]);
         if (S.spacewarp && !vr_rt_spacewarp_ready())
             snprintf(g_note, sizeof g_note, "next start");
+        else if (S.spacewarp && rate_choice_get() == VR_RATE_FULL)
+            snprintf(g_note, sizeof g_note, "use Steady 60");
         else if (S.spacewarp && S.want_refresh < 115.0f)
             snprintf(g_note, sizeof g_note, "at 120 Hz");
         break;
@@ -3894,9 +4073,9 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
         break;
     }
     case I_SUPERSAMPLE: L("Supersampling"); V("%s", k_filter[S.supersample % 3]); break;
-    case I_SHARPEN:     L("Sharpening"); V("%s", k_filter[S.sharpen % 3]); break;
+    case I_SHARPEN:     L("Sharpening"); V("%s", k_filter[S.sharpen % 4]); break;
     case I_FOVEATION:
-        L("Foveation"); V("%s", k_fov_levels[S.foveation & 3]);
+        L("Foveation"); V("%s", k_fov_levels[S.foveation]);
         if (S.foveation && !vr_rt_foveation_ok())
             snprintf(g_note, sizeof g_note, "not supported");
         else if (S.foveation && S.msaa_now > 1 && !vr_rt_foveation_msaa())
@@ -3907,7 +4086,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
                         break;
     case I_GLOWS:       L("Light glows"); ONOFF(S.glows_on);
                         if (S.glows_on && (g_shed & VR_SHED_GLOWS))
-                            snprintf(g_note, sizeof g_note, "half for now");
+                            snprintf(g_note, sizeof g_note, "adaptive");
                         break;
     case I_OWN_LIGHTS:  L("Lights"); V("%s", S.own_lights ? "VR" : "Game"); break;
     case I_LIGHT_POOLS: L("Light pools"); ONOFF(S.light_pools);
@@ -3934,6 +4113,16 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
                         if (S.ao > 0 && (g_shed & VR_SHED_AO))
                             snprintf(g_note, sizeof g_note, "off for now");
                         break;
+    case I_PERF_FPS: {
+        VrPerf p;
+        vr_rt_perf(&p);
+        L("Last gameplay");
+        if (p.game_fps > 0.0f)
+            V("%.1f fps / %.0f Hz", (double)p.game_fps, (double)p.game_hz);
+        else
+            V("Waiting for play");
+        break;
+    }
     case I_PERF_EYES: {
         VrPerf p;
         vr_rt_perf(&p);
@@ -4213,10 +4402,10 @@ static const char *item_help(int item)
                                "same switch.";
     case I_DYNRES:      return "Draws the scene smaller while the GPU falls behind, and back up when it has room.";
     case I_SUPERSAMPLE: return "The headset's own smoothing of the picture as it shows it.";
-    case I_SHARPEN:     return "The headset's own sharpening of the picture as it shows it.";
+    case I_SHARPEN:     return "Auto sharpens reduced-resolution play when the headset has room.";
     case I_ANISO:       return "Keeps textures sharp at a slant: floors and walls into the distance.";
-    case I_FOVEATION:   return "Draws the edges of each eye's view at a lower resolution, where the lenses blur "
-                               "them anyway.";
+    case I_FOVEATION:   return "Auto adjusts peripheral detail to GPU load and keeps the centre sharp. "
+                               "Use 1x anti-aliasing for foveation.";
     case I_CPU:         return "How fast the headset runs its CPU. Higher costs battery and heat; Auto lets the "
                                "headset decide.";
     case I_GPU:         return "How fast the headset runs its GPU. Higher costs battery and heat; Auto lets the "
@@ -4433,8 +4622,8 @@ static void item_ctl(int item, VrMenuView *out, int i)
     case I_CPU:         OPTS(k_levels, 5, S.cpu_level >= 0 && S.cpu_level <= 4 ? S.cpu_level : 4); break;
     case I_GPU:         OPTS(k_levels, 5, S.gpu_level >= 0 && S.gpu_level <= 4 ? S.gpu_level : 4); break;
     case I_SUPERSAMPLE: OPTS(k_filter, 3, S.supersample % 3); break;
-    case I_SHARPEN:     OPTS(k_filter, 3, S.sharpen % 3); break;
-    case I_FOVEATION:   OPTS(k_fov_levels, 4, S.foveation & 3); break;
+    case I_SHARPEN:     OPTS(k_filter, 4, S.sharpen % 4); break;
+    case I_FOVEATION:   OPTS(k_fov_levels, 5, S.foveation); break;
     case I_ANISO: {
         static const char *const n[5] = { "Off", "2x", "4x", "8x", "16x" };
         for (k = 0; k < 5 && k_aniso[k] < S.aniso; k++)
@@ -4633,7 +4822,7 @@ static void crouch_swap_set(int on)
         S.bind_set[c[i]] = 1;
         S.bind_menu[c[i]] = 1;
     }
-    S.menu_dirty = 1;
+    menu_changed();
     fprintf(stderr, "[VR] menu: crouch and use %s\n", on ? "swapped" : "as they were");
 }
 
@@ -4650,7 +4839,7 @@ static void binds_reset(void)
                   : S.title_bind[i] >= 0 ? S.title_bind[i] : k_controls[i].def;
     }
     binds_unshare();
-    S.menu_dirty = 1;
+    menu_changed();
     fprintf(stderr, "[VR] menu: controls reset\n");
 }
 
@@ -4680,7 +4869,7 @@ static void lock_held(int item);
 static void page_lock_toggle(void)
 {
     S.page_locks ^= 1u << S.menu_page;
-    S.menu_dirty = 1;
+    menu_changed();
     fprintf(stderr, "[VR] menu: page %s %s\n", page_name(S.menu_page), page_locked() ? "locked" : "unlocked");
 }
 
@@ -4828,7 +5017,7 @@ static void page_defaults(void)
             ONE(I_TITLE + t);
 #undef ONE
     if (changed) {
-        S.menu_dirty = 1;
+        menu_changed();
         S.gen++;                        /* the eyes' matrices may change (gun, HUD) */
     }
     g_defaults_at = S.now;
@@ -4967,8 +5156,8 @@ static void menu_change(int dir)
     case I_CPU:         S.cpu_level = (S.cpu_level + dir + 5) % 5; break;
     case I_GPU:         S.gpu_level = (S.gpu_level + dir + 5) % 5; break;
     case I_SUPERSAMPLE: S.supersample = (S.supersample + dir + 3) % 3; break;
-    case I_SHARPEN:     S.sharpen = (S.sharpen + dir + 3) % 3; break;
-    case I_FOVEATION:   S.foveation = (S.foveation + dir + 4) % 4; break;
+    case I_SHARPEN:     S.sharpen = (S.sharpen + dir + 4) % 4; break;
+    case I_FOVEATION:   S.foveation = (S.foveation + dir + 5) % 5; break;
     case I_ANISO: {
         int i;
         for (i = 0; i < 5 && k_aniso[i] < S.aniso; i++)
@@ -5038,7 +5227,7 @@ static void menu_change(int dir)
         fprintf(stderr, "[VR] menu: %s (%s)\n", row, by);
     else
         fprintf(stderr, "[VR] menu: %s\n", row);
-    S.menu_dirty = 1;
+    menu_changed();
     S.gen++;                            /* the eyes' matrices may change (gun, HUD) */
 }
 
@@ -5334,7 +5523,7 @@ static void menu_ptr_option(int row, int k)
             S.perf_preset = PERF_CUSTOM;
         fprintf(stderr, "[VR] menu: preset %s (the pointer, on its option)\n",
                 k < PERF_BUILT ? k_perf[k].name : "Custom");
-        S.menu_dirty = 1;
+        menu_changed();
         S.gen++;
         return;
     }
@@ -5673,6 +5862,10 @@ static void menu_set_open(int open)
         const char *v = getenv("RECOMP_VR_MENU_LIVE");
         S.menu_live = open && (v && *v ? atoi(v) != 0 : (g_net_live && g_net_live()));
     }
+    /* The title checks the current frame. S.title_menu can linger for
+     * three frames after TS2's own pause screen for controller debouncing. */
+    S.menu_redraw = open && !S.menu_live && S.menu_redraw_ready &&
+                    S.mode == XBOX_VR_MODE_STEREO && xbox_vr_single_pass();
     if (open) {
         /* RESUME, at the foot of the rail: the trigger closes it again. */
         int it[VR_MENU_ROWS];
@@ -5684,7 +5877,6 @@ static void menu_set_open(int open)
     g_sv.armed = 0;
     menu_ptr_reset();
     if (!open && S.menu_dirty) {
-        S.menu_dirty = 0;
         menu_store_save("the VR menu closed");
     }
     if (!open && g_net_closed)
@@ -5694,7 +5886,7 @@ static void menu_set_open(int open)
     S.fire_lock = 1;                    /* no shot from the trigger that closed it */
     fprintf(stderr, "[VR] menu %s\n", !open ? "closed" : S.menu_live
             ? "open over the running game (a network game: the title is not held)"
-            : "open: the game is paused");
+            : S.menu_redraw ? "open: frozen world with head tracking" : "open: the game is paused");
 }
 
 /* A stick held one way: once at once, then again every 0.18 s after 0.4 s. */
@@ -5860,7 +6052,6 @@ static void menu_input(const VrControls *c, double now_s)
             /* What was changed in the menu this time is kept first, as
              * closing it keeps it (menu_set_open). */
             if (S.menu_dirty) {
-                S.menu_dirty = 0;
                 menu_store_save("the VR menu's quit game");
             }
             g_menu_quit = 1;
@@ -5893,7 +6084,7 @@ static void menu_input(const VrControls *c, double now_s)
         if (S.perf_slot_set[k]) {
             perf_put(&S.perf_slot[k]);
             S.perf_preset = PERF_SLOT0 + k;
-            S.menu_dirty = 1;
+            menu_changed();
             fprintf(stderr, "[VR] menu: performance slot %d loaded\n", k + 1);
         }
     } else if (item == I_PERF_SAVE) {
@@ -5901,8 +6092,13 @@ static void menu_input(const VrControls *c, double now_s)
         perf_get(&S.perf_slot[k]);
         S.perf_slot_set[k] = 1;
         S.perf_preset = PERF_SLOT0 + k;
-        S.menu_dirty = 1;
-        fprintf(stderr, "[VR] menu: performance settings saved to slot %d\n", k + 1);
+        menu_changed();
+        if (menu_store_save("save graphics preset")) {
+            saves_say(item, "Saved");
+            fprintf(stderr, "[VR] menu: performance settings saved to slot %d\n", k + 1);
+        } else {
+            saves_say(item, "Save failed");
+        }
     } else if (item == I_PERF_MEASURE) {
         /* Starts when the menu closes, in play. */
         S.meas.on = !S.meas.on;
@@ -5939,7 +6135,6 @@ int vr_core_menu_open(void) { return S.menu_open; }
 void vr_core_menu_keep(void)
 {
     if (S.menu_dirty) {
-        S.menu_dirty = 0;
         menu_store_save("the app lost the headset's focus");
     }
 }
@@ -6725,6 +6920,8 @@ void vr_core_set_controls(const VrControls *in, double now_s)
     S.c = c;
     S.last_now = S.now;
     S.now = now_s;
+    if (S.menu_dirty && S.now >= S.menu_save_due)
+        menu_store_save("menu edits");
     S.buttons = 0;
     breath_tick();
     memset(S.analog, 0, sizeof S.analog);
@@ -7049,7 +7246,7 @@ int  xbox_vr_full_rate_holds(void) { return vr_rt_full_rate_holds(); }
 
 void vr_core_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 {
-    if (!g_pad_held.on || !g_pad_held.have) {
+    if (S.menu_open || !g_pad_held.on || !g_pad_held.have) {
         g_pad_held.buttons = S.buttons;
         memcpy(g_pad_held.analog, S.analog, 8);
         memcpy(g_pad_held.sticks, S.sticks, sizeof g_pad_held.sticks);
@@ -7219,7 +7416,7 @@ static void eye_projection(int eye, const float *in, float *out)
 
 double vr_core_scope_rect(void)
 {
-    return 0.375;
+    return S.scope_fraction > 0 ? S.scope_fraction : 0.375;
 }
 
 void vr_core_draw_registers(int eye, const float *in, float *out, int has_proj,
@@ -7344,7 +7541,7 @@ static int eyes_on(void)
 typedef struct {
     float  p[16];           /* the title's projection */
     double tan[8];          /* each eye's tangents: left, right, up, down */
-    double scope_t, upm;
+    double scope_t, scope_fraction, upm;
     VrPose cam, eye[2], scope_cam;
     int    scope;           /* the scope's view is drawn too */
 } EyeKIn;
@@ -7391,6 +7588,7 @@ static void eye_k_in(const float *p_rows, EyeKIn *in)
     in->scope = S.scope_vis && S.sight != XBOX_VR_SIGHT_DOT;
     if (in->scope) {
         in->scope_t = S.scope_t;
+        in->scope_fraction = vr_core_scope_rect();
         in->scope_cam = S.scope_cam;
     }
 }
@@ -9137,6 +9335,42 @@ void xbox_vr_set_camera_from_head(int on)
     update_camera();
 }
 
+/* In camera space every corner ray must stay inside +/-58 degrees
+ * on both axes. The narrower 132-degree square then still provides at
+ * least eight degrees of extra visibility. The projection used to draw
+ * each eye stays unchanged. The scope may aim outside either eye. */
+static int cull_fits(VrQ view, double left, double right, double down, double up)
+{
+    VrQ q = q_mul(q_conj(S.cam.q), view);
+    if (!(left < 0 && right > 0 && down < 0 && up > 0))
+        return 0;
+    for (int i = 0; i < 4; i++) {
+        VrV3 d = q_rotate(q, v3(i & 1 ? right : left, i & 2 ? up : down, -1));
+        if (!(fabs(d.x) < -1.60 * d.z && fabs(d.y) < -1.60 * d.z))
+            return 0;
+    }
+    return 1;
+}
+
+float xbox_vr_cull_width(void)
+{
+    int safe = S.active && S.cam_from_head && S.have_given && S.v.valid &&
+               S.mode == XBOX_VR_MODE_STEREO && !S.menu_open && !S.title_menu &&
+               v3_len(v3_sub(S.v.head.p, S.cam.p)) < 0.12;
+    for (int e = 0; safe && e < 2; e++)
+        safe = cull_fits(S.v.eye[e].q, S.v.tan_l[e], S.v.tan_r[e], S.v.tan_d[e], S.v.tan_u[e]);
+    if (safe && S.scope_vis && S.sight != XBOX_VR_SIGHT_DOT) {
+        double t = S.scope_t;
+        safe = cull_fits(S.scope_cam.q, -t, t, -t, t);
+    }
+    if (!safe)
+        S.cull_safe = 0;
+    else if (!S.cull_checked && S.cull_safe < 12)
+        S.cull_safe++;
+    S.cull_checked = 1;
+    return S.cull_safe >= 12 ? 132.0f : 140.0f;
+}
+
 static VrPose camera_space(VrPose tracking)
 {
     return pose_mul(pose_inv(S.cam), tracking);
@@ -9625,6 +9859,12 @@ void xbox_vr_pad_merge(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 
     if (!S.active)
         return;
+    if (xbox_vr_menu_redrawing()) {
+        *buttons = 0;
+        memset(analog, 0, 8);
+        memset(sticks, 0, 4 * sizeof *sticks);
+        return;
+    }
     *buttons |= S.buttons;
     for (i = 0; i < 8; i++)
         if (S.analog[i] > analog[i])

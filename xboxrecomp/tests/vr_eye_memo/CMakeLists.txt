@@ -4,7 +4,7 @@
 # draws with the views, the camera, the scope and the projection changing
 # between them as a session's do.
 
-add_executable(vr_eye_memo_test test_main.c)
+add_executable(vr_eye_memo_test test_main.c ${CMAKE_SOURCE_DIR}/src/kernel/nv2a_vsh.c)
 target_link_libraries(vr_eye_memo_test PRIVATE xboxrecomp)
 target_include_directories(vr_eye_memo_test PRIVATE ${CMAKE_SOURCE_DIR}/src/vr)
 if(NOT WIN32)

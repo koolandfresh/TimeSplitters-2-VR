@@ -63,6 +63,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "vr_internal.h"
+#include "vr_quest_pacing.h"
 #include "config/recomp_config.h"
 #include "d3d/rhi.h"
 #include "d3d/rhi_vulkan_xr.h"
@@ -190,14 +191,19 @@ static struct {
     float       rates[16];              /* the display's rates */
     int         nrates;
     double      eye_scale;
+    float       game_fps, game_hz;              /* last second of continuous stereo play */
     float       last_title_ms, last_wait_ms;    /* the last report's, for the menu */
     float       asked_refresh;
+    VrPressure  thermal[2], compositor[2]; /* CPU, GPU */
+    int         warm_cpu, warm_gpu, compositor_busy;
     int         cpu_level, gpu_level, aniso;    /* as applied (perf_apply); -1 not yet */
     /* The CPU and GPU levels on Auto (clocks_frame): the ones chosen, and
      * the window being summed (the title frames' GPU and CPU ms). */
     int         auto_cpu, auto_gpu, clk_n, clk_gn, clk_low_cpu, clk_low_gpu;
     double      clk_cpu, clk_gpu;
+    unsigned    cpu_busy, gpu_busy;     /* six-bit windows of near-budget work */
     int         foveation_ok;                   /* the renderer can (rhi_vulkan_set_foveation) */
+    VrAutoFoveation auto_fov;
     int         fov_set;                        /* ... asked once; then only when these change: */
     int         fov_level;
     float       fov_cx[2], fov_cy[2];
@@ -268,6 +274,7 @@ static struct {
     uint32_t    views_next;             /* the scene's views in the frame drawn next (and being shown) */
     VrScopeView lens;
     VrPose      menu_at;                /* where the menu opened: the head, level, facing ahead */
+    int         menu_audio_held;        /* a frozen level redrawn under the panel */
     int         menu_live;              /* the menu's panel is one of this title frame's pictures:
                                          * open over a game that goes on (menu_live_begin) */
     int         menu_placed;            /* ... and menu_at is set for this opening */
@@ -1108,6 +1115,10 @@ static void set_performance(void)
 {
     /* The levels the VR menu asks for (sustained high unless it says
      * otherwise), set by perf_apply at the next frame. */
+    memset(X.thermal, 0, sizeof X.thermal);
+    memset(X.compositor, 0, sizeof X.compositor);
+    X.warm_cpu = X.warm_gpu = X.compositor_busy = 0;
+    X.asked_refresh = X.refresh;
     X.cpu_level = X.gpu_level = -1;
     X.auto_cpu = X.auto_gpu = 2;        /* Auto starts at sustained high */
 }
@@ -1122,7 +1133,11 @@ static void perf_apply(void)
     };
     VrPerfWants w;
     uint32_t flags = 0;
+    double now = now_s();
 
+    X.warm_cpu = vr_pressure_held(X.thermal[0], now);
+    X.warm_gpu = vr_pressure_held(X.thermal[1], now);
+    X.compositor_busy = vr_pressure_held(X.compositor[0], now) || vr_pressure_held(X.compositor[1], now);
     if (!X.session)
         return;
     vr_core_perf_wants(&w);
@@ -1136,7 +1151,8 @@ static void perf_apply(void)
     }
     if (X.has_perf && p_xrPerfSettingsSetPerformanceLevelEXT) {
         /* 4 is Auto: the level clocks_frame chose. */
-        int cpu = w.cpu == 4 ? X.auto_cpu : w.cpu, gpu = w.gpu == 4 ? X.auto_gpu : w.gpu;
+        int cpu = vr_clock_request(w.cpu, X.auto_cpu, X.warm_cpu);
+        int gpu = vr_clock_request(w.gpu, X.auto_gpu, X.warm_gpu);
         if (cpu >= 0 && cpu < 4 && cpu != X.cpu_level) {
             p_xrPerfSettingsSetPerformanceLevelEXT(X.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
                                                    levels[cpu]);
@@ -1152,6 +1168,9 @@ static void perf_apply(void)
     }
     if (w.supersample == 1) flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB;
     if (w.supersample == 2) flags |= XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
+    if (w.sharpen == 3)
+        w.sharpen = vr_auto_sharpen(vr_rt_dynres_scale(), X.last_stereo,
+                                   X.compositor_busy || X.warm_gpu || X.warm_cpu);
     if (w.sharpen == 1)     flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
     if (w.sharpen == 2)     flags |= XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
     X.layer_flags = X.has_layer ? flags : 0;
@@ -1171,6 +1190,26 @@ static void perf_apply(void)
          * render thread once more each frame, for nothing. */
         float cx[2] = { 0.5f, 0.5f }, cy[2] = { 0.5f, 0.5f };
         int e, moved = 0;
+        if (w.foveation == 4) {
+            int old = X.auto_fov.level;
+            if (!X.last_stereo || (w.msaa_now > 1 && !vr_rt_foveation_msaa()) ||
+                vr_core_measuring() || X.direct_ab || (X.fov_set && !X.foveation_ok)) {
+                memset(&X.auto_fov, 0, sizeof X.auto_fov);
+            } else if (!vr_core_menu_open()) {
+                double rate = xbox_vr_world_paced() ? X.refresh : X.title_rate;
+                if (X.auto_fov.level == 0 && vr_core_level_heavy() && X.even &&
+                    X.refresh >= 119.0f && vr_rt_dynres_scale() < 0.96f)
+                    X.auto_fov.level = 1;
+                vr_foveation_step(&X.auto_fov, X.last_gpu_ms, 1000.0 / (rate > 1 ? rate : 60),
+                                   vr_rt_dynres_scale(), X.warm_gpu || X.compositor_busy);
+            }
+            w.foveation = X.auto_fov.level;
+            if (old != w.foveation)
+                LOGF("[VR] auto foveation %d -> %d, GPU %.2f ms, scale %.2f\n",
+                     old, w.foveation, (double)X.last_gpu_ms, (double)vr_rt_dynres_scale());
+        } else {
+            memset(&X.auto_fov, 0, sizeof X.auto_fov);
+        }
         for (e = 0; e < 2 && X.vv.valid; e++) {
             double l = X.vv.tan_l[e], r = X.vv.tan_r[e], u = X.vv.tan_u[e], d = X.vv.tan_d[e];
             if (r - l > 1e-3)
@@ -1429,6 +1468,8 @@ void vr_rt_perf(VrPerf *out)
     int i;
 
     memset(out, 0, sizeof *out);
+    out->game_fps = X.game_fps;
+    out->game_hz = X.game_hz;
     out->title_ms = X.last_title_ms;
     out->wait_ms = X.last_wait_ms;
     out->refresh = X.refresh;
@@ -1456,6 +1497,32 @@ static void poll_events(void)
         if (p_xrPollEvent(X.instance, &ev) != XR_SUCCESS)
             break;
         switch (ev.type) {
+        case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
+            const XrEventDataDisplayRefreshRateChangedFB *r = (const XrEventDataDisplayRefreshRateChangedFB *)&ev;
+            if (r->toDisplayRefreshRate > 1.0f && fabsf(r->toDisplayRefreshRate - X.refresh) > 0.5f) {
+                X.refresh = r->toDisplayRefreshRate;
+                X.title_due = 0;
+                LOGF("[VR] runtime changed display to %.0f Hz\n", X.refresh);
+            }
+            break;
+        }
+        case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT: {
+            const XrEventDataPerfSettingsEXT *p = (const XrEventDataPerfSettingsEXT *)&ev;
+            int gpu = p->domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT;
+            int warning = p->toLevel != XR_PERF_SETTINGS_NOTIF_LEVEL_NORMAL_EXT;
+            if (!gpu && p->domain != XR_PERF_SETTINGS_DOMAIN_CPU_EXT)
+                break;
+            if (p->subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_THERMAL_EXT)
+                vr_pressure_event(&X.thermal[gpu], warning, now_s(), 20.0);
+            else if (p->subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_COMPOSITING_EXT)
+                vr_pressure_event(&X.compositor[gpu], warning, now_s(), 5.0);
+            else
+                break;
+            LOGF("[VR] %s %s notification %d\n", gpu ? "GPU" : "CPU",
+                 p->subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_THERMAL_EXT ? "thermal" : "compositor",
+                 (int)p->toLevel);
+            break;
+        }
         case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
             const XrEventDataSessionStateChanged *s = (const XrEventDataSessionStateChanged *)&ev;
             X.state = s->state;
@@ -1866,13 +1933,14 @@ static struct {
     int      read, said;
     float    min_scale, target, fixed_cost, fixed_scale;
     int      floor;                     /* the deepest level allowed (the governor may lower it) */
+    int      heavy_entry;               /* first scalable stereo frame after loading */
     int      base_floor;                /* ... as vr_dynres_min sets it */
     int      level;                     /* drawn at when not held */
     float    drawn;                     /* the scale the next title frame is drawn at */
     struct { float s; int ok; } q[32];  /* title frames shown, their GPU time not read yet */
     unsigned qh, qn;
     double   fast, slow, last60[60];    /* GPU ms as at the whole size */
-    int      n60, i60, have, over;
+    int      n60, i60, have, over, clear_samples;
     float    tail[60];                  /* GPU ms as drawn, the last 60 timed (governor_tail) */
     int      ntail, itail;
     int      forgot;                    /* the frame shown before the VR menu: timed with it */
@@ -1950,6 +2018,7 @@ static void dynres_forget(void)
     dynres_read();
     rhi_vulkan_gpu_frames_reset();
     D.qn = 0;
+    D.clear_samples = 0;
     D.forgot = 1;
 }
 
@@ -2014,6 +2083,8 @@ static void dynres_frame(void)
         budget = 1000.0 / (double)X.refresh;
         T = 0.80 * budget;
     }
+    if (X.warm_gpu && (defended || D.target <= 1.0f))
+        T = 0.74 * budget;
     if (defended != D.defended) {
         D.defended = defended;
         LOGF("[VR] dynamic resolution: %s\n", defended
@@ -2024,6 +2095,15 @@ static void dynres_frame(void)
     t_hi = T + 0.06 * budget;
     t_lo = T - 0.05 * budget;
     t_panic = T + 0.13 * budget;
+    /* Allow the front end to settle before a driver cache snapshot.
+     * A tracked pause still draws the level and must stay responsive. */
+    static unsigned screen_frames;
+    if (X.last_stereo || vr_core_menu_open())
+        screen_frames = 0;
+    else if (++screen_frames == 60) {
+        rhi_vulkan_cache_checkpoint();
+        screen_frames = 0;
+    }
     n = rhi_vulkan_gpu_frames(ms, 16);
     for (i = 0; i < n && D.qn; i++) {
         float s = D.q[D.qh].s;
@@ -2031,9 +2111,13 @@ static void dynres_frame(void)
         double g1;
         D.qh = (D.qh + 1) % 32u;
         D.qn--;
-        if (!ok || !(ms[i] > 0.0))
+        if (!ok || !(ms[i] > 0.0)) {
+            D.clear_samples = 0;
             continue;
+        }
         g1 = ms[i] / dr_cost(s);
+        D.clear_samples = vr_clear_samples(D.clear_samples, g1, T,
+                                           X.warm_cpu || X.warm_gpu || X.compositor_busy);
         if (!D.have) {
             D.fast = D.slow = g1;
             D.have = 1;
@@ -2064,11 +2148,14 @@ static void dynres_frame(void)
     if (D.level > D.floor)
         D.level = D.floor;              /* the governor raised the floor again */
     held = !(vr_core_dynres() || fixed) || !X.last_stereo || !(X.direct.in || dynres_on_copies()) ||
-           vr_core_menu_open() ||
+           vr_menu_needs_full_scene(vr_core_menu_open(), xbox_vr_menu_redrawing(),
+                                    vr_core_menu_shot_pending()) ||
            vr_core_measuring() || X.direct_ab == 1 || X.direct_ab == 2 ||
            /* SpaceWarp's vectors: made over the part drawn (sw_vectors);
             * vr_dynres_sw 0 holds the frame whole, as before. */
            (X.sw_probe && vr_core_spacewarp() >= 2 && !D.with_sw);
+    if (held || fixed || !n || X.warm_cpu || X.warm_gpu || X.compositor_busy)
+        D.clear_samples = 0;
     D.held_now = held;
     if (held) {
         want = 1.0f;
@@ -2080,7 +2167,13 @@ static void dynres_frame(void)
         /* Held to the title's rate (not world-paced), or drawn at the
          * display's with nothing else to hold it (rate_defended). */
         int lvl = D.level, even = X.even || defended;
-        if (D.have) {
+        if (D.heavy_entry) {
+            D.heavy_entry = 0;
+            lvl = vr_entry_level(lvl, D.floor, X.even, X.refresh);
+            if (lvl != D.level)
+                why = "heavy level entry";
+        }
+        if (D.have && lvl == D.level) {
             if (even && panic && lvl < D.floor && D.frame - D.last_panic >= 2) {
                 /* As far down as the worst of the last second fits, two
                  * steps at most. */
@@ -2095,6 +2188,11 @@ static void dynres_frame(void)
                 lvl++;
                 D.over = 0;
                 why = "over";
+            } else if (even && lvl > 0 && D.clear_samples >= 24 && D.slow < t_lo &&
+                       D.frame - D.last_change >= 20 &&
+                       (!D.last_up || D.last_down < D.last_up || D.frame - D.last_up >= 120)) {
+                lvl--;
+                why = "clear at full size";
             } else if (lvl > 0 && D.frame - D.last_change >= D.up_wait &&
                        (!even || (D.slow * dr_cost(k_dr_scale[lvl - 1]) < t_lo &&
                                   m60 * dr_cost(k_dr_scale[lvl - 1]) < t_hi))) {
@@ -2119,6 +2217,7 @@ static void dynres_frame(void)
                      "now, %.1f followed, %.1f at most in the last 60; target %.1f of %.1f)\n",
                      (double)k_dr_scale[D.level], (double)k_dr_scale[lvl], D.frame, why ? why : "-",
                      D.have ? D.last60[(D.i60 + 59) % 60] : 0.0, D.fast, m60, T, budget);
+            D.clear_samples = 0;
             D.level = lvl;
             D.last_change = D.frame;
         }
@@ -2174,7 +2273,38 @@ static void clocks_frame(void)
     if (xbox_vr_world_paced() && X.refresh > 1.0f)
         budget = 1000.0 / (double)X.refresh;
     vr_core_perf_wants(&w);
+    if (!X.has_perf)
+        return;
     if ((w.cpu != 4 && w.gpu != 4) || !X.last_stereo || vr_core_menu_open() || vr_core_measuring()) {
+        X.clk_n = X.clk_gn = 0;
+        X.clk_cpu = X.clk_gpu = 0.0;
+        X.cpu_busy = X.gpu_busy = 0;
+        return;
+    }
+    /* A sudden change of scene can spend two seconds waiting for the
+     * 120-frame average. At 120 Hz catch short bursts too, including
+     * busy simulation ticks interleaved with cheap redraws. */
+    cpu = X.title_dt * 1000.0;
+    gpu = D.have ? D.fast * dr_cost(k_dr_scale[D.level]) : 0.0;
+    int fast = X.refresh >= 119.0f;
+    X.cpu_busy = w.cpu != 4 || X.auto_cpu >= 3 || X.warm_cpu ? 0 :
+                 vr_busy_window(X.cpu_busy, cpu, budget);
+    X.gpu_busy = w.gpu != 4 || X.auto_gpu >= 3 || X.warm_gpu ? 0 :
+                 vr_busy_window(X.gpu_busy, gpu, budget);
+    int raise_cpu = fast ? vr_busy_burst(X.cpu_busy) : X.cpu_busy == 63;
+    int raise_gpu = fast ? vr_busy_burst(X.gpu_busy) : X.gpu_busy == 63;
+    if (raise_cpu || raise_gpu) {
+        if (raise_cpu) {
+            X.auto_cpu++;
+            X.clk_low_cpu = 0;
+        }
+        if (raise_gpu) {
+            X.auto_gpu++;
+            X.clk_low_gpu = 0;
+        }
+        LOGF("[VR] clocks: early Auto step to CPU %d, GPU %d (%.1f and %.1f ms of %.1f)\n",
+             X.auto_cpu, X.auto_gpu, cpu, gpu, budget);
+        X.cpu_busy = X.gpu_busy = 0;
         X.clk_n = X.clk_gn = 0;
         X.clk_cpu = X.clk_gpu = 0.0;
         return;
@@ -2183,7 +2313,7 @@ static void clocks_frame(void)
         X.clk_gpu += D.slow * dr_cost(k_dr_scale[D.level]);
         X.clk_gn++;
     }
-    X.clk_cpu += X.title_dt * 1000.0;
+    X.clk_cpu += cpu;
     if (++X.clk_n < 120)
         return;
     gpu = X.clk_gn ? X.clk_gpu / X.clk_gn : 0.0;
@@ -2210,7 +2340,7 @@ static void clocks_frame(void)
             X.auto_cpu++;
             X.clk_low_cpu = 0;
             LOGF("[VR] clocks: CPU up to %d (the title %.1f ms a frame of %.1f)\n", X.auto_cpu, cpu, budget);
-        } else if (cpu < 0.45 * budget) {
+        } else if (vr_cpu_can_lower(X.auto_cpu, X.refresh, cpu, budget, X.warm_cpu)) {
             if (++X.clk_low_cpu >= 5 && X.auto_cpu > 1) {
                 X.auto_cpu--;
                 X.clk_low_cpu = 0;
@@ -2276,8 +2406,8 @@ static RhiView *lens_copy(UINT pw, UINT ph, float *u, float *v);   /* below, wit
  * 2x, Siberia's GPU took 16-18 ms a title frame at the floor with every
  * light the governor can take out already out, and the level ran at 49-58
  * frames a second for a minute. Then, while a title frame's GPU work stays
- * over the whole period (not only over the aim: a frame over the aim is
- * still shown on time), dynamic resolution is let down a step below its
+ * over the period on average or for six of the last 60 samples,
+ * dynamic resolution is let down a step below its
  * floor (0.85 -> 0.80 -> 0.75), and the floor goes back up a step after ten
  * seconds with resolution back at or above it. Off with vr_dynres_deep 0
  * (RECOMP_VR_DYNRES_DEEP). */
@@ -2333,7 +2463,7 @@ static void governor_clear(const char *why)
 static void governor_frame(void)
 {
     double budget, T, gpu = G.gpu_ms;
-    int stuck, next, tail = 0, i;
+    int stuck, next, tail = 0, missed = 0, i;
 
     if (!GV.read) {
         GV.read = 1;
@@ -2361,7 +2491,16 @@ static void governor_frame(void)
             GV.last_back = 0;
             GV.last_change = GV.frame;
             GV.gpu = 0.0;
-            D.ntail = D.itail = 0;
+            X.cpu_busy = X.gpu_busy = 0;
+            D.ntail = D.itail = D.over = D.clear_samples = 0;
+            D.n60 = D.i60 = D.have = 0;
+            D.heavy_entry = GV.on && vr_core_level_heavy() && vr_core_dynres() &&
+                            !vr_core_measuring() && !X.direct_ab && !D.fixed_scale;
+            D.last_up = 0;
+            D.up_wait = 45;
+            if (X.auto_cpu < 2)
+                X.auto_cpu = 2;
+            X.clk_low_cpu = 0;
             /* A heavy level (xbox_vr_heavy_level; Siberia was choppy from its
              * start, before any movement): every light that could go out is
              * out from its first frame, rather than on and taken out one at a
@@ -2405,7 +2544,7 @@ static void governor_frame(void)
     /* Only a frame of play counts: in stereo, the menu closed. What is
      * out stays out meanwhile (the front end, a cutscene, the pause). */
     if (!X.last_stereo || vr_core_menu_open() || !(gpu > 0.0)) {
-        GV.over = GV.room = 0;
+        GV.over = GV.room = GV.over_period = 0;
         GV.gpu = 0.0;
         return;
     }
@@ -2423,7 +2562,7 @@ static void governor_frame(void)
     GV.gpu += (gpu - GV.gpu) * 0.2;
     gpu = GV.gpu;
     budget = 1000.0 / X.title_rate;
-    T = 0.80 * budget;                  /* dynamic resolution's own aim */
+    T = D.target > 1.0f ? D.target : (X.warm_gpu ? 0.74 : 0.80) * budget;
     /* Resolution can do no more: off, held whole, or at its floor. */
     stuck = !vr_core_dynres() || D.held_now || D.level >= D.floor;
     /* The slow frames as well as the mean: Siberia outdoors sat at
@@ -2432,11 +2571,17 @@ static void governor_frame(void)
      * in ten of the last 60 timed past 0.96 of the period counts as over
      * too, once the 60 are all from after the last change. */
     if (D.ntail >= 60 && GV.frame - GV.last_change >= 60)
-        for (i = 0; i < 60; i++)
+        for (i = 0; i < 60; i++) {
             if (D.tail[i] > 0.96 * budget)
                 tail++;
+            if (D.tail[i] > budget)
+                missed++;
+        }
     GV.over = stuck && (gpu > T + 0.06 * budget || tail >= 6) ? GV.over + 1 : 0;
-    GV.over_period = stuck && gpu > budget ? GV.over_period + 1 : 0;
+    /* A busy outdoor view can miss repeatedly with a mean just under
+     * budget. Use the same settled window as lighting before allowing
+     * 80% / 75%, and keep single spikes from reducing resolution. */
+    GV.over_period = stuck && (gpu > budget || missed >= 6) ? GV.over_period + 1 : 0;
     /* Room: at the whole size (or resolution not in it), a fifth of the
      * period under the aim -- what the dearest light costs, and more. */
     GV.room = GV.shed && (D.held_now || !vr_core_dynres() || D.level == 0) && gpu < T - 0.20 * budget
@@ -2449,7 +2594,7 @@ static void governor_frame(void)
         GV.shed |= next;
         GV.order[GV.n++] = next;
         GV.outs++;
-        GV.over = 0;
+        GV.over = GV.over_period = 0;
         GV.last_change = GV.frame;
         vr_core_set_shed(GV.shed);
         LOGF("[VR] governor: %s off for now (GPU %.1f ms a title frame of %.1f, aiming for %.1f; "
@@ -3595,7 +3740,8 @@ static void present_title_frame(int stereo, const VrWheelView *wv, int dumping)
      * vignette is drawn onto the eyes -- as on the copy path, where it only
      * ever reached the headset's images. The overlays below draw to the
      * image's own eye views, not to the scene target. */
-    if (direct && vr_core_menu_open() && X.direct.in) {
+    if (direct && vr_core_menu_open() && X.direct.in &&
+        (!xbox_vr_menu_redrawing() || vr_core_menu_shot_pending())) {
         xbox_D3D8VrSceneTarget(NULL, NULL, NULL, 1);
         X.direct.in = 0;
     }
@@ -3968,7 +4114,7 @@ static const char *direct_not(void)
         return "vr_ab (this window copied, to compare)";
     if (X.direct.made < 0)
         return "no swap chain for it";
-    if (vr_core_menu_open())
+    if (vr_core_menu_open() && !xbox_vr_menu_redrawing())
         return "the VR menu";
     /* The scope's lens reads the scene's third layer. Drawn straight, that
      * layer is in the same image as the eyes the lens is drawn into, so its
@@ -4020,8 +4166,10 @@ static RhiView *lens_copy(UINT pw, UINT ph, float *u, float *v)
 
     if (!src || !lw || !lh || X.lens_failed)
         return NULL;
-    iw = (UINT)ceil(s * (double)lw);
-    ih = (UINT)ceil(s * (double)lh);
+    /* Allocate once for the largest lens. Changing the projected size
+     * only changes the copied rectangle and its sampling coordinates. */
+    iw = (UINT)ceil(0.375 * (double)lw);
+    ih = (UINT)ceil(0.375 * (double)lh);
     if (X.lens_img && (X.lens_iw != iw || X.lens_ih != ih)) {
         rhi_view_destroy(X.lens_rtv);
         rhi_view_destroy(X.lens_srv);
@@ -4262,6 +4410,8 @@ static XrResult wait_frame(XrFrameWaitInfo *wi, XrFrameState *fs)
     return r;
 }
 
+static void ls_frame(XrTime displayed, int stereo, int rate);
+
 static void single_pass_frame(int frames)
 {
     static int read;
@@ -4454,22 +4604,16 @@ static void single_pass_frame(int frames)
             }
             /* No HUD layer: the HUD is in the eyes' pictures, on its plane. */
             end_frame(fs.predictedDisplayTime, stereo ? 2 : 0, wv.open);
+            if (k == 0)
+                ls_frame(fs.predictedDisplayTime, stereo, X.even ? X.title_rate : 0);
         } else {
+            if (k == 0)
+                ls_frame(0, 0, 0);
             XrFrameEndInfo fe = { XR_TYPE_FRAME_END_INFO };
             fe.displayTime = fs.predictedDisplayTime;
             fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
             p_xrEndFrame(X.session, &fe);
         }
-    }
-    /* The scene's third layer (the scope's view) only while a scope is up:
-     * otherwise every load, store and clear of the scene is of two layers,
-     * not three. The frame drawn next uses what is set here; the lens shows
-     * from the first frame its layer was drawn in (present_title_frame). */
-    {
-        VrScopeView sv;
-        vr_core_scope_view(&sv);
-        X.views_next = sv.on && sv.sight != XBOX_VR_SIGHT_DOT ? 3 : 2;   /* a dot sight has no view */
-        rhi_vulkan_set_view_limit(X.views_next);
     }
     /* The next title frame's eyes, for when it is expected to be shown. */
     vr_core_eye_frame();
@@ -4494,7 +4638,7 @@ static void single_pass_frame(int frames)
                 X.predicted = fs.predictedDisplayTime;
                 locate_all(X.predicted);
                 X.have_views = X.vv.valid;
-                return;
+                goto views_ready;
             }
         }
     }
@@ -4502,6 +4646,18 @@ static void single_pass_frame(int frames)
         X.predicted = next_display_time();
         locate_all(X.predicted);
         X.have_views = X.vv.valid;
+    }
+views_ready:
+    /* Choose the layer count from the same predicted pose that sets the
+     * scope projection. Only drain the render queue when it changes. */
+    {
+        VrScopeView sv;
+        vr_core_scope_view(&sv);
+        uint32_t views = sv.on && sv.sight != XBOX_VR_SIGHT_DOT ? 3 : 2;
+        if (views != X.views_next) {
+            X.views_next = views;
+            rhi_vulkan_set_view_limit(views);
+        }
     }
 }
 
@@ -4513,9 +4669,9 @@ static void single_pass_frame(int frames)
  *
  * For a test round (scripts/perf_table.py makes a table of it): each
  * level's title frames in stereo with the menu shut, as a histogram of
- * their times (a quarter of a millisecond a bucket, to 100 ms), the GPU's
- * work, the frames that missed the headset's slot (half a slot late or
- * more: 12.5 ms at 120 Hz), and the worst second (the fewest frames) with
+ * their OpenXR display intervals (0.25 ms buckets, to 100 ms), GPU
+ * work, frames later than the current pacing allows (including the
+ * longer interval of a non-integer cadence), and the worst second with
  * where the player was then. fps is the frames over the time they took
  * (played), not over the level's time, which counts the menu and the
  * headset put down too. Written as one [PERF]
@@ -4530,12 +4686,18 @@ static struct {
     double   t0, last_line;             /* the level's start; the last line, s */
     double   played;                    /* the frames counted: their time, s */
     char     name[32];                  /* the level's name, as last seen while it was played */
+    unsigned native_frames, held_frames, missed_slots;
+    double   worst_title_ms;
     unsigned frames, slow;              /* frames counted; those that missed the slot */
     unsigned hist[LS_BUCKETS + 1];      /* the last: 100 ms or more */
     double   worst_ms, gpu_sum;
     float    gpu_max;
+    double   hz;
+    float    scale;
+    char     preset[64];                /* last measured frame, before menu edits or standby */
     /* The second now, and the worst whole one: its frames, when, where. */
-    double   sec_t0;
+    XrTime   previous;                  /* previous fresh stereo frame, excluding repeats */
+    double   sec_t0, sec_played;
     unsigned sec_frames;
     unsigned worst_sec;                 /* frames; 0: none whole yet */
     double   worst_sec_at;
@@ -4561,7 +4723,7 @@ static double ls_pct(double p)
 static void ls_line(const char *why)
 {
     double secs = now_s() - LS.t0;
-    double slot_ms = X.refresh > 0.0f ? 1000.0 / X.refresh : 1000.0 / 72.0;
+    double slot_ms = LS.hz > 0.0 ? 1000.0 / LS.hz : 1000.0 / 72.0;
     char where[64] = "";
 
     if (!LS.on || !LS.started || !LS.frames)
@@ -4569,13 +4731,14 @@ static void ls_line(const char *why)
     if (LS.worst_pos_set)
         snprintf(where, sizeof where, " pos=(%.1f,%.1f,%.1f)", (double)LS.worst_pos[0],
                  (double)LS.worst_pos[1], (double)LS.worst_pos[2]);
-    LOGF("[PERF] level=%u name=\"%s\" why=%s build=\"%s\" preset=\"%s\" hz=%.0f slot_ms=%.2f secs=%.0f "
+    LOGF("[PERF] level=%u name=\"%s\" why=%s build=\"%s\" preset=\"%s\" hz=%.0f slot_ms=%.2f timing=display secs=%.0f "
          "played=%.1f frames=%u fps=%.1f p50=%.2f p95=%.2f p99=%.2f worst=%.1f gpu_avg=%.2f gpu_max=%.1f "
-         "slow=%u worst_sec=%u worst_at=%.0f%s\n",
-         LS.level, LS.name, why, recomp_build_name(), vr_core_preset_name(), (double)X.refresh, slot_ms, secs,
+         "slow=%u worst_sec=%u worst_at=%.0f native=%u held=%u missed_slots=%u title_max_ms=%.2f thermal_cpu=%d thermal_gpu=%d scale=%.2f%s\n",
+         LS.level, LS.name, why, recomp_build_name(), LS.preset, LS.hz, slot_ms, secs,
          LS.played, LS.frames, LS.played > 0.0 ? LS.frames / LS.played : 0.0, ls_pct(0.50), ls_pct(0.95),
          ls_pct(0.99), LS.worst_ms, LS.gpu_sum / LS.frames, (double)LS.gpu_max, LS.slow, LS.worst_sec,
-         LS.worst_sec_at, where);
+         LS.worst_sec_at, LS.native_frames, LS.held_frames, LS.missed_slots, LS.worst_title_ms,
+         X.warm_cpu, X.warm_gpu, (double)LS.scale, where);
     LS.last_line = now_s();
 }
 
@@ -4591,38 +4754,73 @@ static void ls_start(unsigned level, unsigned levels)
     LS.t0 = LS.last_line = LS.sec_t0 = now_s();
 }
 
-/* Each title frame, after its time is known (X.title_dt). */
-static void ls_frame(void)
+/* Count new title submissions on the runtime's display timeline. The
+ * title's CPU work alone excludes the wait and cannot measure fps. */
+static void ls_frame(XrTime displayed, int stereo, int rate)
 {
     static int read;
     unsigned last, levels;
-    double now = now_s(), ms;
+    double now = now_s(), dt, ms, slots = 1.0;
+    double hz = X.refresh > 1.0f ? X.refresh : 72.0;
     int k;
 
     if (!read) {
         read = 1;
         LS.on = recomp_config_bool("RECOMP_VR_LEVEL_STATS", "vr_level_stats", 1);
     }
-    if (!LS.on)
-        return;
     levels = vr_core_levels(&last);
     if (!LS.started || levels != LS.levels) {
         ls_line("level");
         ls_start(last, levels);
-        return;
+        X.game_fps = 0;
     }
-    if (!X.last_stereo || vr_core_menu_open() || X.title_dt <= 0.0 || X.title_dt > 1.0) {
-        LS.sec_t0 = now;                /* a second with the menu up is not a slow second */
+    if (!stereo || vr_core_menu_open())
+        displayed = 0;
+    dt = LS.previous && displayed > LS.previous ? (displayed - LS.previous) * 1e-9 : 0.0;
+    LS.previous = displayed;
+    if (dt <= 0.0 || dt > 1.0) {
+        if (displayed && LS.on)
+            snprintf(LS.preset, sizeof LS.preset, "%s", vr_core_preset_name());
+        LS.sec_t0 = now;
         LS.sec_frames = 0;
+        LS.sec_played = 0.0;
         return;
     }
-    ms = X.title_dt * 1000.0;
+    LS.sec_frames++;
+    LS.sec_played += dt;
+    if (LS.sec_played >= 0.99999) {
+        X.game_fps = (float)(LS.sec_frames / LS.sec_played);
+        X.game_hz = (float)hz;
+        if (LS.on && (!LS.worst_sec || LS.sec_frames < LS.worst_sec)) {
+            LS.worst_sec = LS.sec_frames;
+            LS.worst_sec_at = LS.sec_t0 - LS.t0;
+            LS.worst_pos_set = vr_core_pos(LS.worst_pos);
+        }
+        LS.sec_t0 = now;
+        LS.sec_frames = 0;
+        LS.sec_played = 0.0;
+    }
+    if (!LS.on)
+        return;
+    ms = dt * 1000.0;
     k = (int)(ms * 4.0);
-    LS.hist[k < 0 ? 0 : k > LS_BUCKETS ? LS_BUCKETS : k]++;
+    LS.hist[k > LS_BUCKETS ? LS_BUCKETS : k]++;
     LS.frames++;
-    LS.played += X.title_dt;
-    if (ms > 1.5 * (X.refresh > 0.0f ? 1000.0 / X.refresh : 1000.0 / 72.0))
+    LS.played += dt;
+    LS.hz = hz;
+    LS.scale = vr_rt_dynres_scale();
+    if (rate > 0)
+        slots = ceil(hz / rate - 0.001);
+    if (slots > 1.0)
+        LS.held_frames++;
+    else if (dt * hz >= 0.5 && dt * hz < 1.5)
+        LS.native_frames++;
+    if (dt * hz >= slots + 0.5) {
         LS.slow++;
+        LS.missed_slots += (unsigned)(dt * hz + 0.5 - slots);
+    }
+    if (1000.0 * X.title_dt > LS.worst_title_ms)
+        LS.worst_title_ms = 1000.0 * X.title_dt;
     /* The name while this level is the one played: the next level's is set
      * before its count changes, so it is not read at the line. */
     if (last == LS.level && vr_core_level_name()[0])
@@ -4632,16 +4830,6 @@ static void ls_frame(void)
     LS.gpu_sum += X.last_gpu_ms;
     if (X.last_gpu_ms > LS.gpu_max)
         LS.gpu_max = X.last_gpu_ms;
-    LS.sec_frames++;
-    if (now - LS.sec_t0 >= 1.0) {
-        if (!LS.worst_sec || LS.sec_frames < LS.worst_sec) {
-            LS.worst_sec = LS.sec_frames;
-            LS.worst_sec_at = LS.sec_t0 - LS.t0;
-            LS.worst_pos_set = vr_core_pos(LS.worst_pos);
-        }
-        LS.sec_t0 = now;
-        LS.sec_frames = 0;
-    }
     if (now - LS.last_line >= 60.0)
         ls_line("minute");
 }
@@ -4786,7 +4974,17 @@ static void menu_move(XrTime t)
  * head looked as it opened, level). */
 static void menu_live_begin(void)
 {
-    if (!vr_core_menu_open() || !vr_core_menu_live()) {
+    /* A frozen level and a live network match share just the panel. The
+     * frozen title keeps rendering, with the game clock and sound held. */
+    int frozen = xbox_vr_menu_redrawing();
+    if (X.menu_audio_held != frozen) {
+        X.menu_audio_held = frozen;
+        recomp_audio_output_pause(frozen);
+        LS.previous = 0;
+        G.gpu_total = rhi_vulkan_gpu_ms_total();
+        dynres_forget();
+    }
+    if (!frozen && !vr_core_menu_live()) {
         X.menu_live = 0;
         X.menu_placed = 0;
         return;
@@ -4797,7 +4995,7 @@ static void menu_live_begin(void)
         if (t && locate(X.view, t, &head)) {
             menu_place(head);
             X.menu_placed = 1;
-            LOGF("[VR] menu: over the running game, its panel a layer of each frame\n");
+            LOGF("[VR] menu: panel layered over fresh eye views\n");
         }
     }
     X.menu_live = X.menu_placed;
@@ -4971,6 +5169,7 @@ void vr_rt_title_frame(int frame_whole)
          * far is written once, in case the game is not taken up again. */
         if (LS.started && LS.last_line < X.last_end)
             ls_line("paused");
+        LS.previous = 0;
         usleep(16000);
         return;
     }
@@ -4984,10 +5183,9 @@ void vr_rt_title_frame(int frame_whole)
         X.title_dt = 0;
     }
     sync_input();
-    menu_live_begin();                  /* the VR menu over a game that goes on, if it is open so */
+    menu_live_begin();
     X.title_frames++;
     report();
-    ls_frame();
 
     if (xbox_vr_single_pass()) {
         /* The headset frames a title frame is shown for, as below -- but
@@ -5008,18 +5206,20 @@ void vr_rt_title_frame(int frame_whole)
         X.due -= frames;
         if (X.due < 0)
             X.due = 0;
-        if (xbox_vr_world_paced()) {
+        if (xbox_vr_world_paced() || xbox_vr_menu_redrawing()) {
             frames = 1;
             X.due = 0;
         }
         {
             double in = now_s(), waited = X.t_wait;
             single_pass_frame(frames);
-            rate_frame(X.title_dt, (now_s() - in) - (X.t_wait - waited));
+            if (!xbox_vr_menu_redrawing())
+                rate_frame(X.title_dt, (now_s() - in) - (X.t_wait - waited));
         }
-        if (vr_core_menu_open() && vr_core_menu_live()) {
-            menu_live_end();            /* a network game: the title is not held */
+        if (vr_core_menu_live() || xbox_vr_menu_redrawing()) {
+            menu_live_end();
         } else if (vr_core_menu_open()) {
+            LS.previous = 0;
             menu_pause(X.last_stereo);
             /* The menu's own frames are not a title frame's work (rate_frame). */
             G.gpu_total = rhi_vulkan_gpu_ms_total();
@@ -5090,7 +5290,11 @@ void vr_rt_title_frame(int frame_whole)
             play_haptics();
             vr_core_frame_tick(1.0 / (X.refresh > 1.0f ? X.refresh : 72.0));
             end_frame(fs.predictedDisplayTime, stereo, wv.open);
+            if (k == 0)
+                ls_frame(fs.predictedDisplayTime, stereo, 60);
         } else {
+            if (k == 0)
+                ls_frame(0, 0, 0);
             XrFrameEndInfo fe = { XR_TYPE_FRAME_END_INFO };
             fe.displayTime = fs.predictedDisplayTime;
             fe.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

@@ -34,6 +34,7 @@ int rhi_vulkan_gpu_frames(double *ms, int max);
 /* ... none waiting: what is in flight is waited for and dropped (the VR
  * menu's frames). */
 void rhi_vulkan_gpu_frames_reset(void);
+void rhi_vulkan_cache_checkpoint(void);
 
 typedef struct RhiVulkanXrHooks {
     void *ctx;

@@ -1627,7 +1627,7 @@ static void row_control(int L, const VrMenuView *mv, int i, float lend, float rx
                 w[k] = 48.0f;
             total += w[k] + (k ? 4.0f : 0.0f);
         }
-        if (n > 0 && n <= 4 && rx - total >= lend + 24.0f) {
+        if (n > 0 && n <= 5 && rx - total >= lend + 24.0f) {
             /* A few short options side by side, the set one filled. */
             float x = rx - total + 4.0f;
             box(L, rx - total, cy - 18.0f, rx, cy + 18.0f, 8.0f, C_WELL, 1.0f, C_WELL_ED, 1.0f, 1.0f, 1.0f);

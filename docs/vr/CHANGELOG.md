@@ -3,6 +3,31 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.3.0
+
+- **Siberia Dam** joins local Arcade Custom Deathmatch and Team Deathmatch
+  on both platforms, with no unlock required. See [arena details](siberia-dam.md).
+- The VR menu keeps tracking head movement while single-player levels are paused.
+- Quest saves graphics settings more reliably and shows Robot Factory
+  cutaways on a virtual screen.
+- PC VR adds directional lighting, shadows, optional ray tracing and High,
+  Ultra and Cinematic presets. The Windows launcher has a new layout and icon.
+- [Full release notes](../../release/notes/v1.3.0.md)
+
+- Both builds reuse recent Vulkan pipelines and save pipeline cache
+  snapshots on the virtual screen. Level reports show how many frames
+  arrived one refresh apart at full rate, how many ran at the held rate,
+  and how many extra display intervals were lost.
+- Quest queues repeated HUD passes and skips redundant rendering commands.
+  At 120 Hz, automatic clocks respond to short bursts of work and keep
+  more CPU capacity in reserve. Manual clocks and thermal limits still apply.
+- PC VR prepares lighting shaders in the background in the front end.
+  At 120 Hz, a nearly ready frame can still reach the headset when the
+  GPU has room. Auto retries full rate sooner after a long stable run.
+- A 120 Hz display can show either native frames or a combination of game
+  frames and synthesized frames. Quest's Steady 60 with SpaceWarp targets
+  60 game frames per second at 120 Hz.
+
 ## 1.2.1
 
 - PC VR: while the game works on its next frame, a thread of its own keeps

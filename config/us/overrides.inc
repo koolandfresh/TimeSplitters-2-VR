@@ -82,8 +82,26 @@ const Ts2Rando k_ts2_rando = { 0x002D0F48, 0x004A46EC, 0x004AD80C, 0x002CF858, 0
 const Ts2RandoSupplies k_ts2_rando_supplies = { 0x003441C0, 0x002D0340, 0x002D7950 };
 extern void sub_000DD430_gen(void);
 void sub_000DD430(void) { ts2_rando_level_load(sub_000DD430_gen); }
+#include "../../src/ts2_dam.h"
+
 extern void sub_00086560_gen(void);
-void sub_00086560(void) { ts2_rando_mounts(sub_00086560_gen); }
+void sub_00086560(void)
+{
+    ts2_rando_mounts(sub_00086560_gen);
+    ts2_dam_preview();
+}
+
+/* Arcade Custom's stage selector and the Arcade descriptor lookup.
+ * The Story lookup (0xDEAB0) and the stock selection action (0x941F0)
+ * stay native. Keep the wrappers here so the lifter sees both originals. */
+extern void sub_00094360_gen(void);
+void sub_00094360(void) { ts2_dam_selector(sub_00094360_gen); }
+extern void sub_000DEA80_gen(void);
+void sub_000DEA80(void)
+{
+    sub_000DEA80_gen();
+    g_eax = ts2_dam_descriptor(g_eax);
+}
 
 /* The cheats (docs/vr/ts2-game-hooks.md, "Cheats"): the 13 at 0x2BDC18, in
  * force when switched on (0x4AD690, bit n for entry n), allowed in this
@@ -692,8 +710,8 @@ extern void sub_000220A0_gen(void);
  * drew it / have its matrices built, +0x3C its model: +4 bones, +8..+0x14
  * this camera's matrices); sub_0014D0F0, in the world's step, clears the
  * bits and pointers each step (ts2_level_frame says why that matters). */
-static const Ts2Entities k_ts2_entities = { 0x003EC504u, 0x00494C0Cu, 0x288u };
-void sub_000220A0(void) { ts2_level_frame(sub_000220A0_gen, &k_ts2_entities); }
+static const Ts2Entities k_ts2_entities = { 0x003EC504u, 0x00494C0Cu, 0x288u, 0x0038C0F4u };
+void sub_000220A0(void) { ts2_level_frame(sub_000220A0_gen, &k_ts2_entities, &k_ts2_frame_clock); }
 extern void sub_000DDAA0_gen(void);
 void sub_000DDAA0(void) { ts2_world_step(sub_000DDAA0_gen, 1); }
 extern void sub_00043F80_gen(void);

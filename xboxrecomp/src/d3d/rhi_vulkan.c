@@ -64,6 +64,7 @@ struct wl_surface;
 #include <vulkan/vulkan_wayland.h>
 #if defined(__ANDROID__)
 #include <android/native_window.h>
+#include <pthread.h>
 #include <vulkan/vulkan_android.h>
 #endif
 #endif
@@ -392,7 +393,8 @@ static struct {
     uint32_t                 ntrash, trash_cap;
 
     Pipe                   **pipes;
-    uint32_t                 pipe_cap, npipes;
+    uint32_t                 pipe_cap, npipes, checkpoint_pipes;
+    Pipe                    *recent[64];  /* non-owning, stable through table growth */
     uint64_t                 next_id;
 
     /* dummies for what a draw leaves unbound */
@@ -2943,12 +2945,67 @@ static void *pcache_load(size_t *bytes)
     return data;
 }
 
-static void pcache_save(void)
+#ifdef __ANDROID__
+/* Keep the Vulkan calls on the renderer. A single worker owns only an
+ * immutable copy and its path. Never queue a second copy behind slow I/O.
+ * The renderer joins the writer before shutdown's final synchronous save. */
+static struct {
+    pthread_t thread;
+    int started, done;
+    char path[1024];
+    void *data;
+    size_t bytes;
+} cache_job;
+
+static void *pcache_writer(void *unused)
+{
+    (void)unused;
+    double start = stats_now_ms();
+    int ok = rhi_cache_file_write(cache_job.path, cache_job.data, cache_job.bytes);
+    double ms = stats_now_ms() - start;
+    free(cache_job.data);
+    if (!ok || ms >= 4.0)
+        fprintf(stderr, "[RHI] Vulkan cache worker: %zu bytes in %.2f ms%s\n",
+                cache_job.bytes, ms, ok ? "" : " (write failed)");
+    __atomic_store_n(&cache_job.done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int pcache_idle(int drain)
+{
+    if (!cache_job.started)
+        return 1;
+    if (!drain && !__atomic_load_n(&cache_job.done, __ATOMIC_ACQUIRE))
+        return 0;
+    pthread_join(cache_job.thread, NULL);
+    cache_job.started = 0;
+    return 1;
+}
+
+static void pcache_enqueue(const char *path, void *data, size_t bytes)
+{
+    snprintf(cache_job.path, sizeof cache_job.path, "%s", path);
+    cache_job.data = data;
+    cache_job.bytes = bytes;
+    __atomic_store_n(&cache_job.done, 0, __ATOMIC_RELAXED);
+    cache_job.started = pthread_create(&cache_job.thread, NULL, pcache_writer, NULL) == 0;
+    if (!cache_job.started)
+        free(data);                    /* the next checkpoint can try again */
+}
+#endif
+
+static void pcache_save(int final)
 {
     char path[1024];
     size_t n = 0;
     void *data;
 
+#ifdef __ANDROID__
+    if (!pcache_idle(final))
+        return;
+#else
+    (void)final;
+#endif
     if (!V.pcache || !rhi_cache_file_path(PIPELINE_CACHE_DIR, PIPELINE_CACHE_FILE,
                                           path, sizeof path))
         return;
@@ -2961,8 +3018,25 @@ static void pcache_save(void)
         free(data);
         return;
     }
+#ifdef __ANDROID__
+    if (!final) {
+        pcache_enqueue(path, data, n);
+        if (cache_job.started)
+            V.checkpoint_pipes = V.npipes;
+        return;
+    }
+#endif
     rhi_cache_file_write(path, data, n);
     free(data);
+}
+
+/* XR can leave through _exit. Keep checkpoints, but coalesce pipeline
+ * bursts and only take the driver snapshot on the virtual screen. */
+void rhi_vulkan_cache_checkpoint(void)
+{
+    rhi_thread_sync();
+    if (V.dev && V.npipes > V.checkpoint_pipes)
+        pcache_save(0);
 }
 
 static int create_layouts(void)
@@ -3386,7 +3460,7 @@ static void v_device_destroy(void)
     if (SC.sc) vkDestroySwapchainKHR(V.dev, SC.sc, NULL);
     vkDestroySemaphore(V.dev, V.timeline, NULL);
     if (V.occl_pool) vkDestroyQueryPool(V.dev, V.occl_pool, NULL);
-    pcache_save();
+    pcache_save(1);
     vkDestroyPipelineCache(V.dev, V.pcache, NULL);
     vkDestroyPipelineLayout(V.dev, V.pipe_layout, NULL);
     vkDestroyDescriptorSetLayout(V.dev, V.set_layout, NULL);
@@ -5590,19 +5664,45 @@ static Pipe *find_pipeline(void)
     }
     if (!k.color)
         memset(&k.blend, 0, sizeof k.blend);
+    /* Most batches reuse a small set of pipelines. Skip the byte-wise
+     * hash on hits. Compare every byte, including scope and MSAA state.
+     * Individual Pipe allocations live until the device is destroyed. */
+    unsigned slot = (unsigned)(k.vs * 31u + k.ps * 17u + k.layout * 7u +
+                               k.topo_class + k.samples * 3u + k.view_mask) & 63u;
+    Pipe *recent = V.recent[slot];
+    if (recent && !memcmp(&recent->key, &k, sizeof k))
+        return recent;
     if (V.npipes * 10 >= V.pipe_cap * 7 && !pipes_grow())
         return NULL;
     s = pipe_slot(&k);
     if (!*s) {
+#ifdef __ANDROID__
+        double start = stats_now_ms();
+#endif
         *s = build_pipeline(&k);
+#ifdef __ANDROID__
+        double built = stats_now_ms();
+#endif
         if (*s) {
             V.npipes++;
             /* Saved as it grows too, not only at shutdown: a run that is
              * killed or crashes never reaches the destroy path. */
-            if (V.npipes % 32 == 0)
-                pcache_save();
+            if (!g_xr_set && V.npipes % 32 == 0)
+                pcache_save(0);
         }
+#ifdef __ANDROID__
+        double snapshot = stats_now_ms() - built;
+        if (built - start >= 4.0 || snapshot >= 4.0) {
+            static unsigned slow;
+            if (++slow <= 24 || slow % 100 == 0)
+                fprintf(stderr, "[RHI] Vulkan frame %llu: pipeline %u (vs %u ps %u, %ux, fdm %u) "
+                        "build %.2f ms, cache snapshot %.2f ms\n",
+                        (unsigned long long)V.frame_no, V.npipes, (unsigned)k.vs, (unsigned)k.ps,
+                        (unsigned)k.samples, (unsigned)k.fdm, built - start, snapshot);
+        }
+#endif
     }
+    V.recent[slot] = *s;
     return *s;
 }
 

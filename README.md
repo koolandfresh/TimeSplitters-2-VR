@@ -2,7 +2,7 @@
 
 A full VR version of TimeSplitters 2, for the Meta Quest and for PC VR headsets.
 
-I bought TimeSplitters 2 when it came out, nearly 25 years ago, and always thought it would make a great VR game. None existed, so I made one. It took a long time and was well worth it. I made it for myself first and I'm sharing it for anyone who wants to play it. If you enjoy it, you can buy me a coffee: https://buymeacoffee.com/koolandfresh
+[Support the project](https://buymeacoffee.com/koolandfresh)
 
 [Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
 
@@ -16,7 +16,7 @@ recompilation of the Xbox game.
 - PC VR on Windows, through Virtual Desktop, SteamVR or Quest Link (tested with Virtual Desktop and SteamVR)
 - Motion-controlled guns, including dual wielding and gun melee
 - Head tracking and room-scale movement
-- 120 Hz at full speed on a Quest 3, with settings to balance performance and looks
+- 120 Hz display support on Quest 3, with settings to balance performance and image quality
 - Online multiplayer by IP address (System Link), Quest and PC players together
 - Dynamic resolution
 - 3D binaural audio
@@ -26,7 +26,9 @@ recompilation of the Xbox game.
 - Backup and restore for saves and custom maps
 - Haptics
 - Cheats, which can be switched on at any time
-- A new lighting system for VR (Quest; PC VR uses the game's own lighting for now)
+- Enhanced lighting on Quest and PC VR, with shadow presets and optional hardware ray tracing on PC VR
+- [Siberia Dam](docs/vr/siberia-dam.md) in local Arcade Custom Deathmatch and Team Deathmatch
+- Room-scale viewing while paused in single-player levels
 - Colour settings, from black and white to neon yellow
 - And much more
 
@@ -36,7 +38,7 @@ headset or on your PC.
 
 ## AI Disclaimer
 
-Claude was used for development; without it this project would not exist. It still took a month of hands-on testing and constant code checking, and a good while working out by hand how the game's 2D effects are drawn on the HUD plane. It was a learning experience.
+Development used Claude alongside manual code review, headset testing and analysis of the original HUD rendering.
 
 ## What you need
 
