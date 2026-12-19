@@ -6,31 +6,37 @@ A full VR version of TimeSplitters 2, for the Meta Quest and for PC VR headsets.
 
 [Click here to download the latest release](https://github.com/koolandfresh/TimeSplitters-2-VR/releases/latest)
 
+Enjoy a full VR version of TimeSplitters 2!
+
 This is a fan project, built on
 [split2-recomp](https://github.com/phobos665/split2-recomp), a static
 recompilation of the Xbox game.
 
+I first bought TS2 on release, nearly 25 years ago (actually, I may have rented it from Blockbuster a few times first!) Loved it, it beat Perfect Dark hands down for me. Recently, I realised a VR version would be pretty awesome. None existed, so here we are with mine, which has taken quite a while but was very much worth it. I made this for myself primarily - I'm sharing it for others. If you like it, feel free to buy me a coffee: https://buymeacoffee.com/koolandfresh
+
 ## Features
 
-- Stereo 3D on Quest 3 and Quest 2 (tested mainly on Quest 3)
-- PC VR on Windows, through Virtual Desktop, SteamVR or Quest Link (tested with Virtual Desktop and SteamVR)
-- Motion-controlled guns, including dual wielding and gun melee
+Features:
+- Stereo 3D in-game on Quest 3 and Quest 2 (tested mainly on Quest 3)
+- Full PCVR version available with enhanced lighting and raytracing
+- Motion control for guns, including dual wielding and gun melee
 - Head tracking and room-scale movement
-- 120 Hz display support on Quest 3, with settings to balance performance and image quality
-- Online multiplayer by IP address (System Link), Quest and PC players together
+- Support for 120hz at full speed on a Quest 3, with many customisation options to get the performance and look you want
+- Online multiplayer via IP (System Link), including Quest players against PC players
 - Dynamic resolution
-- 3D binaural audio
-- Punching with your own hands
-- A Story mode randomizer
-- MapMaker generator: new, fully featured maps in seconds, with many options, missions included
-- Backup and restore for saves and custom maps
+- 3D binaural surround sound audio
+- Manual punching
+- Randomizer for story mode
+- Map Maker randomizer to create new fully featured maps in seconds with a shedload of options including missions
+- Full save backup and restore options for saves and custom maps
 - Haptics
-- Cheats, which can be switched on at any time
-- Enhanced lighting on Quest and PC VR, with shadow presets and optional hardware ray tracing on PC VR
-- [Siberia Dam](docs/vr/siberia-dam.md) in local Arcade Custom Deathmatch and Team Deathmatch
-- Room-scale viewing while paused in single-player levels
-- Colour settings, from black and white to neon yellow
-- And much more
+- Cheats (can be applied at any time)
+- A new lighting system for VR
+- Completed models for every weapon and item that did not originally have full grip/underside meshes in the original flat game
+- Colour settings - want to play in black and white? go ahead.
+- New multiplayer arenas from the story campaign that were not available in arcade mode previously (only Siberia Dam so far)
+- and much more, plus more to come!
+
 
 **You need your own copy of TimeSplitters 2: the USA Xbox release (PAL is not supported yet).** This repository and its downloads contain no game
 code or data. The game asks for your copy and builds itself from it, on the
