@@ -3329,16 +3329,19 @@ static int sight_dot_clip(int e, const VrScopeView *sv, float out[16], float *se
     double rad = sv->size * 0.5, t, off, h;
     int k;
 
-    if (tr - tl < 1e-4 || tu - td < 1e-4 || rad <= 0.0)
+    if (tr - tl < 1e-4 || tu - td < 1e-4)
         return 0;
-    t = v3_dot(v3_sub(sv->lens.p, eye.p), d);
-    if (t <= 0.0)
-        return 0;                       /* the glass is behind the eye */
-    at = v3_add(eye.p, v3_scale(d, t));
-    off = v3_len(v3_sub(at, sv->lens.p));
-    if (off >= rad)
-        return 0;
-    *seen = off <= 0.75 * rad ? 1.0f : (float)((rad - off) / (0.25 * rad));
+    *seen = 1.0f;
+    if (!sv->mounted) {
+        t = v3_dot(v3_sub(sv->lens.p, eye.p), d);
+        if (t <= 0.0 || rad <= 0.0)
+            return 0;
+        at = v3_add(eye.p, v3_scale(d, t));
+        off = v3_len(v3_sub(at, sv->lens.p));
+        if (off >= rad)
+            return 0;
+        *seen = off <= 0.75 * rad ? 1.0f : (float)((rad - off) / (0.25 * rad));
+    }
     far = v3_add(eye.p, v3_scale(d, 30.0));
     h = 30.0 * tan(0.4 * M_PI / 180.0);
     for (k = 0; k < 4; k++) {

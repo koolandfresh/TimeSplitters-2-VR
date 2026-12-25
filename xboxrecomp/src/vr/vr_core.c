@@ -210,6 +210,9 @@ static struct VrCoreState {
     double  gun_scale;
     double  gun_title_scale[2];         /* xbox_vr_set_gun_scale: the title's, by hand (0: 1) */
     double  gun_offset[3];              /* metres, in the hand: right, up, back */
+    double  gun_angle;                  /* GUN ANGLE: degrees the gun is tipped in the hand, + up */
+    double  aim_tip[2];                 /* ... how much of it is in S.v.aim now, by hand (angle_apply) */
+    int     bare_hands;                 /* xbox_vr_set_bare_hands: fists, not guns, on the hands */
     double  recoil[2];
 
     /* the wheel */
@@ -482,6 +485,9 @@ static int ears_setting(void)
     return n;
 }
 
+#define GUN_ANGLE_MAX 45.0              /* GUN ANGLE, degrees each way */
+static double clampd(double v, double lo, double hi);
+
 static void read_settings(void)
 {
     int i, k;
@@ -638,6 +644,8 @@ static void read_settings(void)
         if (v && *v)
             sscanf(v, "%lf,%lf,%lf", &S.gun_offset[0], &S.gun_offset[1], &S.gun_offset[2]);
     }
+    S.gun_angle = clampd(recomp_config_float("RECOMP_VR_GUN_ANGLE", "vr_gun_angle", 0.0),
+                         -GUN_ANGLE_MAX, GUN_ANGLE_MAX);
     /* The eyes drawn in the title's own frame through multiview, instead of
      * the frame drawn again for each eye (vr_internal.h). 0 is the replay,
      * kept as the fallback. */
@@ -904,6 +912,16 @@ void xbox_vr_set_laser_allowed(int allowed)
     VR_DEVICE_RUN(set_laser_allowed_run, allowed);
 }
 
+static void set_bare_hands_run(const void *p)
+{
+    S.bare_hands = !!*(const int *)p;
+}
+
+void xbox_vr_set_bare_hands(int bare)
+{
+    VR_DEVICE_RUN(set_bare_hands_run, bare);
+}
+
 static void set_scope_muzzle_run(const void *p)
 {
     const VrSetArgs *a = (const VrSetArgs *)p;
@@ -964,6 +982,17 @@ int xbox_vr_take_swing(void)
     return h;
 }
 
+void xbox_vr_turn_stick(float *x, float *y)
+{
+    int gun = S.left_handed ? 0 : 1;
+    *x = *y = 0.0f;
+    if (!S.active || S.mode != XBOX_VR_MODE_STEREO || S.menu_open || S.title_menu ||
+        S.open || (S.c.stick_click[0] && S.c.stick_click[1]))
+        return;
+    *x = S.c.stick_x[gun];
+    *y = S.c.stick_y[gun];
+}
+
 float xbox_vr_scope_stick(void)
 {
     int gun = S.left_handed ? 0 : 1;
@@ -984,13 +1013,76 @@ int xbox_vr_scope_layer(void)
     return S.scope_layer;
 }
 
+typedef struct VrMountedSight {
+    int on;
+    float yaw, pitch;
+} VrMountedSight;
+static VrMountedSight mounted_sight;
+
+static void mounted_sight_run(const void *p)
+{
+    mounted_sight = *(const VrMountedSight *)p;
+}
+
+void xbox_vr_set_mounted_sight(int on, float yaw, float pitch)
+{
+    VrMountedSight a = { on, yaw, pitch };
+    VR_DEVICE_RUN(mounted_sight_run, a);
+}
+
 void vr_core_scope_view(VrScopeView *out)
 {
     memset(out, 0, sizeof *out);
+    if (mounted_sight.on && S.active && S.v.valid && !S.menu_open && !S.title_menu &&
+        S.mode == XBOX_VR_MODE_STEREO) {
+        /* Same far-field dot as the reflex sight, fixed in tracking space.
+         * The headset can move freely without steering it. */
+        out->mounted = out->on = 1;
+        out->sight = XBOX_VR_SIGHT_DOT;
+        out->lens.q = q_mul(q_mul(S.body.q, q_from_yaw(mounted_sight.yaw)),
+                            q_axis_angle(v3(1, 0, 0), mounted_sight.pitch));
+        return;
+    }
     out->on = S.scope_vis;
     out->lens = S.scope_lens;
     out->size = (float)S.scope_size;
     out->sight = S.sight;
+}
+
+/* GUN ANGLE (the GUN page): the controller's own aim points up when the
+ * wrist is held straight, more for some hands and seats than others, so the
+ * gun can be tipped in the hand, up or down, about the grip. It goes into
+ * the hands' aim itself, once for each new view and before anything reads
+ * it, so the gun, its shots, its laser and its scope stay one line.
+ * Only while guns are in the hands: the virtual screen's pointer, the VR
+ * menu's (which finds the controllers itself) and bare fists keep the
+ * controller's aim, and what goes by the arm rather than the gun (the wrist
+ * HUD, FLICK RELOAD) takes it from aim_untipped. */
+static void angle_apply(void)
+{
+    int h;
+
+    for (h = 0; h < 2; h++) {
+        VrQ was = S.v.aim[h].q, now;
+        VrV3 g = S.v.grip[h].p;
+
+        S.aim_tip[h] = 0.0;
+        if (S.gun_angle == 0.0 || S.bare_hands || S.mode != XBOX_VR_MODE_STEREO || !S.v.hand_valid[h])
+            continue;
+        now = q_norm(q_mul(was, q_axis_angle(v3(1, 0, 0), S.gun_angle * M_PI / 180.0)));
+        S.v.aim[h].q = now;
+        S.v.aim[h].p = v3_add(g, q_rotate(q_mul(now, q_conj(was)), v3_sub(S.v.aim[h].p, g)));
+        S.aim_tip[h] = S.gun_angle;
+    }
+}
+
+/* A hand's aim without GUN ANGLE. Through two hands the gun points along
+ * them, with no angle in it to take out (steady_apply). */
+static VrQ aim_untipped(int hand)
+{
+    if (S.aim_tip[hand] == 0.0)
+        return S.v.aim[hand].q;
+    return q_norm(q_mul(S.v.aim[hand].q, q_axis_angle(v3(1, 0, 0), -S.aim_tip[hand] * M_PI / 180.0)));
 }
 
 /* Two hands on a rifle (the GUN page's TWO HANDS): the off hand's grip held
@@ -1030,6 +1122,7 @@ static void steady_apply(void)
     if (s < 1e-6)
         return;
     S.v.aim[gun].q = q_norm(q_mul(q_axis_angle(v3_scale(ax, 1.0 / s), atan2(s, c)), S.v.aim[gun].q));
+    S.aim_tip[gun] = 0.0;
 }
 
 /* ── holding the breath ─────────────────────────────────────────────────
@@ -1178,6 +1271,7 @@ void vr_core_set_views(const VrViews *v)
         if (fabs(rt.y) + fabs(up.y) > 1e-3)
             S.ear_roll = (float)atan2(rt.y, up.y);
     }
+    angle_apply();
     steady_apply();
     breath_apply();
     if (v->valid && !S.have_body)
@@ -1647,7 +1741,7 @@ static const struct { const char *name; double b, c, s, g, w; } k_vis[VIS_PRESET
  * the menu's preview once OPTIONS and NETWORK were both in). */
 enum {
     I_PAGE, I_RESUME, I_RECENTRE, I_SNAP, I_TURN_SPEED, I_HUD_DIST, I_SHOT, I_QUIT,
-    I_GUN_SCALE, I_GUN_FWD, I_GUN_UP, I_GUN_RIGHT, I_BUTTON_TEST, I_LOOSE_2D, I_GLOW_DIST,
+    I_GUN_SCALE, I_GUN_FWD, I_GUN_UP, I_GUN_RIGHT, I_GUN_ANGLE, I_BUTTON_TEST, I_LOOSE_2D, I_GLOW_DIST,
     I_EYE_RES, I_REFRESH, I_SPACEWARP, I_DYNRES, I_CPU, I_GPU, I_SUPERSAMPLE, I_SHARPEN, I_ANISO, I_FOVEATION, I_GLOWS, I_OWN_LIGHTS, I_LIGHT_POOLS, I_LIGHT_SHADOWS, I_AO, I_LIGHTS_HALF, I_RENDER_THREAD, I_DEVICE_THREAD, I_RESET_BINDS,
     I_HIDE_PIECE, I_SCOPE_SIZE, I_SCOPE_UP, I_SCOPE_BACK, I_SPREAD,
     I_TWO_HAND, I_BREATH, I_LASER, I_FLICK, I_PUNCH, I_GUN_MELEE, I_GUN_SWAY, I_ARM_SWAY, I_VIGNETTE,
@@ -1665,7 +1759,8 @@ enum {
     I_HAND, I_SCREEN_DIST, I_SCREEN_SIZE, I_ADVANCED, I_ADV_MORE, I_SW_MODE, I_HUD_LAYER,
     I_PAGE_LOCK, I_PAGE_DEFAULTS,      /* the two buttons at the top of every page */
     I_SWAP_CROUCH,                     /* SWAP CROUCH AND USE */
-    I_TITLE = 100,                     /* + a title option, TITLE_OPTS of them */
+    I_OWN_END,                          /* past the menu's own rows */
+    I_TITLE = 160,                     /* + a title option, TITLE_OPTS of them */
     I_PERF_EYES = I_TITLE + TITLE_OPTS, I_PERF_FPS, I_PERF_TIME, I_PERF_RATE, I_PLAY_NONE,   /* shown, not picked */
     I_SAVE_INFO, I_SAVES_HINT,
     I_ABOUT_NAME, I_ABOUT_BY, I_ABOUT_VERSION, I_ABOUT_COMMIT, I_ABOUT_BUILT,   /* ABOUT: this build */
@@ -1677,6 +1772,9 @@ enum {
     I_COLLECT_LOGS,                     /* ABOUT: the logs into one folder (vr_saves_collect_logs) */
     I_UPDATE                            /* ABOUT: the latest release from GitHub (vr_rt_update) */
 };
+/* The menu's own rows end below the title's first: past it, a row of the
+ * title's is taken for one of the menu's (its default did not come back). */
+typedef char vr_own_rows_fit[I_OWN_END <= I_TITLE ? 1 : -1];
 
 /* The GitHub project the title names in the foot ("github.com/<owner>/<repo>"),
  * as "<owner>/<repo>", or NULL: the UPDATE TO LATEST row's source. */
@@ -2090,6 +2188,8 @@ static void menu_store_apply(void)
     S.gun_offset[0] = menu_store_num("RECOMP_VR_GUN_OFFSET", "vr_gun_right", S.gun_offset[0]);
     S.gun_offset[1] = menu_store_num("RECOMP_VR_GUN_OFFSET", "vr_gun_up", S.gun_offset[1]);
     S.gun_offset[2] = menu_store_num("RECOMP_VR_GUN_OFFSET", "vr_gun_back", S.gun_offset[2]);
+    S.gun_angle = clampd(menu_store_num("RECOMP_VR_GUN_ANGLE", "vr_gun_angle", S.gun_angle),
+                         -GUN_ANGLE_MAX, GUN_ANGLE_MAX);
     S.snap = (int)menu_store_num("RECOMP_VR_SNAP_TURN", "vr_snap_turn", S.snap);
     S.smooth_speed = menu_store_num("RECOMP_VR_TURN_SPEED", "vr_turn_speed", S.smooth_speed);
     S.hud_dist = (float)menu_store_num("RECOMP_VR_HUD_DISTANCE", "vr_hud_distance", S.hud_dist);
@@ -2620,6 +2720,7 @@ static int menu_store_save(const char *why)
                 "# Read at the start over the settings file; delete this file to forget them.\n");
     fprintf(fp, "vr_gun_scale=%.2f\nvr_gun_right=%.2f\nvr_gun_up=%.2f\nvr_gun_back=%.2f\n",
             S.gun_scale, S.gun_offset[0], S.gun_offset[1], S.gun_offset[2]);
+    fprintf(fp, "vr_gun_angle=%.0f\n", S.gun_angle);
     fprintf(fp, "vr_snap_turn=%d\nvr_turn_speed=%.0f\nvr_hud_distance=%.1f\n",
             S.snap, S.smooth_speed, (double)S.hud_dist);
     fprintf(fp, "vr_loose_2d=%d\nvr_glow_distance=%.0f\n", S.loose_2d, S.glow_dist);
@@ -3535,7 +3636,7 @@ static int page_items(int page, int *it, const char **sec)
     }
     case P_GUN:
         HEAD("POSITION IN HAND");
-        ADD(I_GUN_SCALE); ADD(I_GUN_FWD); ADD(I_GUN_UP); ADD(I_GUN_RIGHT);
+        ADD(I_GUN_SCALE); ADD(I_GUN_ANGLE); ADD(I_GUN_FWD); ADD(I_GUN_UP); ADD(I_GUN_RIGHT);
         HEAD("HANDLING");
         ADD(I_TWO_HAND); ADD(I_BREATH); ADD(I_LASER); ADD(I_FLICK); ADD(I_PUNCH); ADD(I_GUN_MELEE);
         ADD(I_SPREAD); ADD(I_GUN_SWAY); ADD(I_ARM_SWAY);
@@ -3867,6 +3968,7 @@ static void item_text(int item, char *label, size_t ln, char *value, size_t vn)
     case I_GUN_FWD:     L("Gun back"); V("%+.0f cm", S.gun_offset[2] * 100.0); break;
     case I_GUN_UP:      L("Gun up"); V("%+.0f cm", S.gun_offset[1] * 100.0); break;
     case I_GUN_RIGHT:   L("Gun right"); V("%+.0f cm", S.gun_offset[0] * 100.0); break;
+    case I_GUN_ANGLE:   L("Gun angle"); V(S.gun_angle != 0.0 ? "%+.0f\xB0" : "%.0f\xB0", S.gun_angle); break;
     case I_SNAP:        L("Snap turn");
                         if (S.snap > 0) V("%d\xB0", S.snap); else V("Off");
                         break;
@@ -4340,6 +4442,8 @@ static const char *item_help(int item)
     case I_GUN_FWD:     return "Moves the gun forward or back in your hand.";
     case I_GUN_UP:      return "Moves the gun up or down in your hand.";
     case I_GUN_RIGHT:   return "Moves the gun left or right in your hand.";
+    case I_GUN_ANGLE:   return "Tips the gun up or down in your hand. If it points too high with your wrist "
+                               "straight, go below zero. Shots, laser and scope follow it.";
     case I_SCOPE_SIZE:  return "How big the scope's picture is on the gun's sight.";
     case I_SCOPE_UP:    return "Moves the scope's picture up or down on the gun.";
     case I_SCOPE_BACK:  return "Moves the scope's picture forward or back along the gun.";
@@ -4706,6 +4810,7 @@ static void item_ctl(int item, VrMenuView *out, int i)
     case I_GUN_FWD:     SLIDE(S.gun_offset[2], -0.3, 0.3); break;
     case I_GUN_UP:      SLIDE(S.gun_offset[1], -0.3, 0.3); break;
     case I_GUN_RIGHT:   SLIDE(S.gun_offset[0], -0.3, 0.3); break;
+    case I_GUN_ANGLE:   SLIDE(S.gun_angle, -GUN_ANGLE_MAX, GUN_ANGLE_MAX); break;
     case I_SCOPE_SIZE:  SLIDE(S.lens_scale, 0.3, 4.0); break;
     case I_SCOPE_UP:    SLIDE(S.lens_up, -0.15, 0.15); break;
     case I_SCOPE_BACK:  SLIDE(S.lens_back, -0.3, 0.3); break;
@@ -4886,6 +4991,7 @@ static int item_default(int item)
     case I_GUN_FWD:       S.gun_offset[2] = d->gun_offset[2]; break;
     case I_GUN_UP:        S.gun_offset[1] = d->gun_offset[1]; break;
     case I_GUN_RIGHT:     S.gun_offset[0] = d->gun_offset[0]; break;
+    case I_GUN_ANGLE:     S.gun_angle = d->gun_angle; break;
     case I_SNAP:          S.snap = d->snap; break;
     case I_TURN_SPEED:    S.smooth_speed = d->smooth_speed; break;
     case I_VIS_PRESET:    S.vis_preset = d->vis_preset; break;
@@ -5062,6 +5168,7 @@ static void menu_change(int dir)
     case I_GUN_FWD:   S.gun_offset[2] = clampd(S.gun_offset[2] + 0.01 * dir, -0.3, 0.3); break;
     case I_GUN_UP:    S.gun_offset[1] = clampd(S.gun_offset[1] + 0.01 * dir, -0.3, 0.3); break;
     case I_GUN_RIGHT: S.gun_offset[0] = clampd(S.gun_offset[0] + 0.01 * dir, -0.3, 0.3); break;
+    case I_GUN_ANGLE: S.gun_angle = clampd(S.gun_angle + dir, -GUN_ANGLE_MAX, GUN_ANGLE_MAX); break;
     case I_SNAP:
         for (k = 0; k < 4 && k_snaps[k] != S.snap; k++)
             ;
@@ -5242,8 +5349,15 @@ static void menu_change(int dir)
  * grabbed by the trigger or the grip pulled on it -- its thumb where the
  * hand took it, its track with the thumb's middle brought to the hand --
  * and follows the hand up and down until that is let go; a grip that grabs
- * it does not turn the page. The stick still moves the highlight; the
- * pointer takes it back only once the hand moves. */
+ * it does not turn the page.
+ *
+ * Either stick moves the highlight too, and has the menu once it does: the
+ * dot goes and nothing under it is picked out, so a hand that only shakes
+ * or drifts does not take the highlight back. The pointer returns when the
+ * hand swings to point somewhere else (PTR_WAKE) or a trigger is pulled on
+ * the panel, a pull that does nothing more, its dot not having been seen. */
+#define PTR_WAKE   90.0f                /* design units off where it rested: about 5 degrees */
+#define PTR_REST_S 0.5                  /* the resting place follows a drift, this slowly */
 static struct {
     VrPose panel, aim[2];
     float  w, h, radius;                /* the panel (vr_core_menu_aim) */
@@ -5253,6 +5367,9 @@ static struct {
     float  x, y;                        /* ... here (design units, VR_MENU_W x VR_MENU_H) */
     float  hx, hy;                      /* where it was when the highlight was last its */
     int    sel;                         /* the highlight is where the pointer put it */
+    int    stick;                       /* a stick has the menu, the pointer put away */
+    float  rx, ry;                      /* ... and where the hand then rested */
+    double rt;
     int    drag;                        /* a slider's row, held by the trigger; -1 none */
     float  t0, t1;
     int    trig_was[2];
@@ -5270,6 +5387,72 @@ static struct {
     int    rep_row, rep_arg, rep_n;
     double rep_t;
 } g_mp;
+
+/* A menu pointer's aim, steadied: on a PC headset a hand's shake, and the
+ * streaming's, came through to the dot. The aim follows the hand with a
+ * time constant of 0.8 ms a per cent (60: 48 ms), and fully once it is 10
+ * cm or about 16 degrees behind, so a swing is not held back and a hand
+ * held still is met exactly. Only the menus' pointers ask for it, on
+ * copies of their own: the guns, the laser and a mounted gun use the hands
+ * as they are. Off on a headset by itself. RECOMP_VR_POINTER_STEADY sets
+ * it, 0 (off) to 75. */
+typedef struct AimSteady {
+    VrPose was[2];
+    double t[2];
+    int    ok[2];
+} AimSteady;
+
+static double pointer_steadiness(void)
+{
+    static double v = -1.0;
+
+    if (v < 0.0) {
+        const char *s = getenv("RECOMP_VR_POINTER_STEADY");
+#ifdef _WIN32
+        v = 60.0;
+#else
+        v = 0.0;
+#endif
+        if (s && *s)
+            v = atof(s);
+        v = v > 0.0 ? v < 75.0 ? v : 75.0 : 0.0;
+    }
+    return v;
+}
+
+static VrPose aim_steady(AimSteady *s, int h, VrPose aim, int valid)
+{
+    double per = pointer_steadiness(), dt = S.now - s->t[h];
+
+    if (per <= 0.0 || !valid) {
+        s->ok[h] = 0;
+        return aim;
+    }
+    if (s->ok[h] && dt >= 0.0 && dt < 0.10) {
+        VrPose was = s->was[h];
+        VrV3 off = v3_sub(aim.p, was.p);
+        double dot = aim.q.x * was.q.x + aim.q.y * was.q.y + aim.q.z * was.q.z + aim.q.w * was.q.w;
+        double turn = (1.0 - fabs(dot)) * 100.0, far = v3_dot(off, off) / 0.01;
+        double keep = exp(-dt / (0.0008 * per)) * (1.0 - clampd(turn > far ? turn : far, 0.0, 1.0));
+        double w = dot < 0.0 ? -keep : keep, n;
+        VrQ q;
+
+        q.x = (1.0 - keep) * aim.q.x + w * was.q.x;
+        q.y = (1.0 - keep) * aim.q.y + w * was.q.y;
+        q.z = (1.0 - keep) * aim.q.z + w * was.q.z;
+        q.w = (1.0 - keep) * aim.q.w + w * was.q.w;
+        n = sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (n > 1e-9) {
+            q.x /= n; q.y /= n; q.z /= n; q.w /= n;
+            aim.q = q;
+            aim.p = v3_sub(aim.p, v3_scale(off, keep));
+        }
+    }
+    s->was[h] = aim;
+    s->t[h] = S.now;
+    s->ok[h] = 1;
+    return aim;
+}
 
 /* A change PAGE LOCK held back: felt in the hand that points, and said in
  * the log once for a row (again after two seconds), not at every step a
@@ -5290,9 +5473,12 @@ static void lock_held(int item)
     fprintf(stderr, "[VR] menu: page %s is locked: %s left as it is\n", page_name(S.menu_page), row);
 }
 
+static AimSteady g_mp_steady;
+
 static void menu_ptr_reset(void)
 {
-    g_mp.have = g_mp.on = g_mp.sel = 0;
+    g_mp.have = g_mp.on = g_mp.sel = g_mp.stick = 0;
+    memset(&g_mp_steady, 0, sizeof g_mp_steady);
     g_mp.drag = -1;
     g_mp.sdrag = -1;
     g_mp.mdrag = -1;
@@ -5316,8 +5502,8 @@ void vr_core_menu_aim(const VrPose *panel, float w, float h, float radius, const
     g_mp.w = w;
     g_mp.h = h;
     g_mp.radius = radius;
-    g_mp.aim[0] = aim[0];
-    g_mp.aim[1] = aim[1];
+    g_mp.aim[0] = aim_steady(&g_mp_steady, 0, aim[0], valid[0]);
+    g_mp.aim[1] = aim_steady(&g_mp_steady, 1, aim[1], valid[1]);
     g_mp.valid[0] = valid[0];
     g_mp.valid[1] = valid[1];
     g_mp.have = w > 0.0f && h > 0.0f;
@@ -5720,6 +5906,29 @@ static int menu_ptr_update(const VrControls *c, int *edge, double now_s)
         g_mp.drag = -1;
     }
 
+    if (g_mp.stick) {
+        /* A stick has the menu: is the hand pointing again? */
+        float dx = g_mp.x - g_mp.rx, dy = g_mp.y - g_mp.ry;
+        double k_rest = clampd((now_s - g_mp.rt) / PTR_REST_S, 0.0, 1.0);
+
+        g_mp.rt = now_s;
+        g_mp.rep_arg = 0;
+        if (edge[h]) {
+            g_mp.stick = 0;
+            g_mp.hx = g_mp.x;
+            g_mp.hy = g_mp.y;
+            haptic(h, 0.10f, 0.010f, 0.0f);
+            return 1;
+        }
+        if (dx * dx + dy * dy <= PTR_WAKE * PTR_WAKE) {
+            g_mp.rx += dx * (float)k_rest;
+            g_mp.ry += dy * (float)k_rest;
+            g_mp.on = 0;
+            return 0;
+        }
+        g_mp.stick = 0;
+    }
+
     vr_draw_menu_hit(g_mp.x, g_mp.y, &hit);
     if (hit.kind == VR_HIT_MOVE && (edge[h] || gedge[h])) {
         /* The grab bar taken: by the trigger or the grip, held to move. */
@@ -5994,9 +6203,14 @@ static void menu_input(const VrControls *c, double now_s)
         if (c->squeeze[1] > 0.6f && S.prev.squeeze[1] <= 0.6f) { menu_page(+1); S.menu_sel = 0; return; }
     }
     if (dy || dx) {
-        /* The stick has the highlight: the pointer takes it back once the
-         * hand moves. */
+        /* The stick has the menu, until the hand points again
+         * (menu_ptr_update). */
         g_mp.sel = 0;
+        g_mp.stick = 1;
+        g_mp.on = 0;
+        g_mp.rx = g_mp.x;
+        g_mp.ry = g_mp.y;
+        g_mp.rt = now_s;
         g_mp.hx = g_mp.x;
         g_mp.hy = g_mp.y;
     }
@@ -6504,7 +6718,7 @@ void vr_core_menu_frame(float w, float h)
 /* Where the gun hand's aim meets the virtual screen (placed as the
  * runtime places it: screen_dist ahead of where it came up, screen_deg
  * wide, 4:3). */
-static int pointer_hit(int hand, float *u, float *v)
+static int pointer_hit(int hand, VrPose aim, float *u, float *v)
 {
     VrPose at, inv;
     VrV3 o, d, fw;
@@ -6520,9 +6734,9 @@ static int pointer_hit(int hand, float *u, float *v)
         at.p = pose_apply(sp, v3(0, 0, -S.screen_dist));
     }
     inv = pose_inv(at);
-    fw = q_rotate(S.v.aim[hand].q, v3(0, 0, -1));
-    o = pose_apply(inv, S.v.aim[hand].p);
-    d = v3_sub(pose_apply(inv, v3_add(S.v.aim[hand].p, fw)), o);
+    fw = q_rotate(aim.q, v3(0, 0, -1));
+    o = pose_apply(inv, aim.p);
+    d = v3_sub(pose_apply(inv, v3_add(aim.p, fw)), o);
     if (o.z <= 0.0 || d.z > -1e-6)
         return 0;
     t = -o.z / d.z;
@@ -6547,11 +6761,16 @@ static int pointer_update(const VrControls *c, int gun, double now)
     g_ptr.trig_was = trig;
     {
         float u = 0.0f, v = 0.0f;
-        int on = pointer_hit(gun, &u, &v);
-        int sees = g_ptr.gw > 0.0f && g_ptr.gh > 0.0f && on;
-        g_ptr.au = u;                   /* for a view steered by it (xbox_vr_screen_aim) */
+        static AimSteady steady;
+        /* A view steered by it (xbox_vr_screen_aim) has the hand as it is. */
+        int on = pointer_hit(gun, S.v.aim[gun], &u, &v), sees;
+        g_ptr.au = u;
         g_ptr.av = v;
         g_ptr.asees = on;
+        u = v = 0.0f;
+        on = pointer_hit(gun, aim_steady(&steady, gun, S.v.aim[gun], S.v.valid && S.v.hand_valid[gun]),
+                         &u, &v);
+        sees = g_ptr.gw > 0.0f && g_ptr.gh > 0.0f && on;
         g_ptr.su = u;
         g_ptr.sv = v;
         g_ptr.sees = sees;
@@ -7132,7 +7351,7 @@ void vr_core_set_controls(const VrControls *in, double now_s)
      * moving as a hit does (faster than FLICK_HIT_SPEED) or a punch or
      * swing came within FLICK_HIT_S of it. */
     if (S.flick && S.v.hand_valid[gun]) {
-        VrV3 fw = q_rotate(S.v.aim[gun].q, v3(0, 0, -1));
+        VrV3 fw = q_rotate(aim_untipped(gun), v3(0, 0, -1));
         double pitch = asin(fw.y < -1 ? -1 : fw.y > 1 ? 1 : fw.y), dt = now_s - S.flick_t;
         if (dt > 0.0 && dt < 0.1) {
             double rate = (pitch - S.flick_pitch) / dt;
@@ -8302,7 +8521,7 @@ static int wrist_frame(int off, VrV3 *c, VrV3 *r, VrV3 *u, double *facing, doubl
     g = S.v.grip[off];
     ds = (off == XBOX_VR_HAND_LEFT ? -1.0 : 1.0) * (S.wrist_side ? -1.0 : 1.0);
     n = q_rotate(g.q, v3(ds, 0, 0));
-    *c = v3_add(v3_add(g.p, q_rotate(S.v.aim[off].q, v3(0, 0, S.wrist_along))), v3_scale(n, S.wrist_out));
+    *c = v3_add(v3_add(g.p, q_rotate(aim_untipped(off), v3(0, 0, S.wrist_along))), v3_scale(n, S.wrist_out));
     to_head = v3_sub(S.v.head.p, *c);
     len = v3_len(to_head);
     if (len < 0.08)

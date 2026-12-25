@@ -82,25 +82,36 @@ const Ts2Rando k_ts2_rando = { 0x002D0F48, 0x004A46EC, 0x004AD80C, 0x002CF858, 0
 const Ts2RandoSupplies k_ts2_rando_supplies = { 0x003441C0, 0x002D0340, 0x002D7950 };
 extern void sub_000DD430_gen(void);
 void sub_000DD430(void) { ts2_rando_level_load(sub_000DD430_gen); }
-#include "../../src/ts2_dam.h"
+#include "../../src/ts2_arenas.h"
 
 extern void sub_00086560_gen(void);
 void sub_00086560(void)
 {
     ts2_rando_mounts(sub_00086560_gen);
-    ts2_dam_preview();
+    ts2_arena_preview();
+    ts2_arena_pack();
+    ts2_arena_doors();
 }
 
 /* Arcade Custom's stage selector and the Arcade descriptor lookup.
  * The Story lookup (0xDEAB0) and the stock selection action (0x941F0)
  * stay native. Keep the wrappers here so the lifter sees both originals. */
 extern void sub_00094360_gen(void);
-void sub_00094360(void) { ts2_dam_selector(sub_00094360_gen); }
+void sub_00094360(void) { ts2_arena_selector(sub_00094360_gen); }
 extern void sub_000DEA80_gen(void);
 void sub_000DEA80(void)
 {
     sub_000DEA80_gen();
-    g_eax = ts2_dam_descriptor(g_eax);
+    g_eax = ts2_arena_descriptor(g_eax);
+}
+/* A level's bot pads and links, read from its levelNN.raw (called only by
+ * sub_00130B30, which then builds the room lists): counts 0x498360 and
+ * 0x49835C, arrays [0x3A2F28] (32 bytes each) and [0x3A2F2C] (20 each). */
+extern void sub_0012FF30_gen(void);
+void sub_0012FF30(void)
+{
+    sub_0012FF30_gen();
+    ts2_arena_pads();
 }
 
 /* The cheats (docs/vr/ts2-game-hooks.md, "Cheats"): the 13 at 0x2BDC18, in
@@ -191,6 +202,17 @@ void sub_00144EB0(void) { ts2_vr_walk(sub_00144EB0_gen, 0x00147047); }
  * load (sub_0012E440) and the tiles are tied for the bots (sub_00130720). */
 const Ts2MapGen k_ts2_mapgen = { 0x003476C8, 0x004C6D00, { 67, 222 }, { 54, 64 }, { 1678, 1700 },
                                  { 2461, 2469 }, 4000, 0x002D3010, 0x00347650 };
+
+/* MapMaker's memory meter, a map read from a save and the level built from
+ * it (src/ts2_mapsize.h). */
+extern void sub_00114FB0_gen(void);
+void sub_00114FB0(void) { ts2_map_meter(sub_00114FB0_gen); }
+extern void sub_00114E80_gen(void);
+void sub_00114E80(void) { ts2_map_cost(sub_00114E80_gen); }
+extern void sub_0011F6B0_gen(void);
+void sub_0011F6B0(void) { ts2_map_read(sub_0011F6B0_gen); }
+extern void sub_000E1D80_gen(void);
+void sub_000E1D80(void) { ts2_map_built(sub_000E1D80_gen); }
 
 /* front_end_scene is sub_0009F180 (PAL 0x0009F1C0): it builds its camera
  * through sub_00095CA0 (PAL 0x00095CE0), which calls build_projection. */
@@ -715,7 +737,15 @@ void sub_000220A0(void) { ts2_level_frame(sub_000220A0_gen, &k_ts2_entities, &k_
 extern void sub_000DDAA0_gen(void);
 void sub_000DDAA0(void) { ts2_world_step(sub_000DDAA0_gen, 1); }
 extern void sub_00043F80_gen(void);
-void sub_00043F80(void) { ts2_world_step(sub_00043F80_gen, 8); }
+#include "../../src/ts2_crowd.h"
+void sub_00043F80(void)
+{
+    ts2_world_step(sub_00043F80_gen, 8);
+#ifdef __ANDROID__
+    if (!ts2_drawing_only() && ts2_vr_stereo_now())
+        ts2_crowd_detail();
+#endif
+}
 extern void sub_000B72F0_gen(void);
 void sub_000B72F0(void) { ts2_world_step(sub_000B72F0_gen, 4); }
 extern void sub_001463D0_gen(void);
@@ -932,6 +962,14 @@ void sub_000AF440(void) { ts2_vr_flash(sub_000AF440_gen, sub_001C98AF); }
  * a muzzle flash at the game's own gun (ts2_vr_particles). */
 extern void sub_000B8710_gen(void);
 void sub_000B8710(void) { ts2_vr_particles(sub_000B8710_gen, sub_001C98AF); }
+/* The effects' pass the same way: sub_00139FE0 (called by the world's draw
+ * sub_000DE610 alone, returning to 0x000DE6E2, 0x000DE7CF, 0x000DE857) goes through
+ * the lists of effects (their types at 0x2D3F30, 0x80 each: sparks, smoke,
+ * spray, liquid from a shot barrel), many of them sprites the game projects
+ * itself. In a batch shared with other sprites nearer than the world,
+ * Chicago's whisky was taken for 2D and followed the view. */
+extern void sub_00139FE0_gen(void);
+void sub_00139FE0(void) { ts2_vr_particles(sub_00139FE0_gen, sub_001C98AF); }
 /* The particle pool's two makers, sub_000B8B30 and sub_000B8CA0 (type,
  * owner, where, velocity, size; their 359 bytes alike), called for the
  * guns by fire (0x000B0C6D), the hand's firing start sub_000B35C0
@@ -963,6 +1001,16 @@ void sub_0012A5F0(void) { ts2_vr_instance_draw(sub_0012A5F0_gen, sub_001C98AF); 
  * (ts2_vr_lock_marks). */
 extern void sub_000C3E60_gen(void);
 void sub_000C3E60(void) { ts2_vr_lock_marks(sub_000C3E60_gen); }
+/* HUD type 8. The mounted sight is fixed to the screen. When aiming
+ * independently, keep its world-space locks and use the stereo dot. */
+extern void sub_000C7D40_gen(void);
+void sub_000C7D40(void)
+{
+    if (ts2_turret_stick(ts2_vr_current()) && ts2_vr_live(ts2_vr_current()))
+        sub_000C3E60();
+    else
+        sub_000C7D40_gen();
+}
 
 /* VR: the player's own sounds at the head and the gun (ts2_own_sound_start, _place).
  * sound_start is sub_001C6210 (cdecl, ten arguments: the second the

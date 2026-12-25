@@ -34,7 +34,7 @@ Features:
 - A new lighting system for VR
 - Completed models for every weapon and item that did not originally have full grip/underside meshes in the original flat game
 - Colour settings - want to play in black and white? go ahead.
-- New multiplayer arenas from the story campaign that were not available in arcade mode previously (only Siberia Dam so far)
+- New multiplayer arenas from the story campaign that were not available in arcade mode previously: [Siberia Dam](docs/vr/siberia-dam.md), [Wild West](docs/vr/wild-west.md), [Notre Dame](docs/vr/notre-dame.md), [Chicago](docs/vr/chicago.md) and [NeoTokyo](docs/vr/neotokyo.md)
 - and much more, plus more to come!
 
 

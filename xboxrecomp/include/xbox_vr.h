@@ -218,6 +218,10 @@ void  xbox_vr_set_scope_muzzle(int set, float x, float y, float z);
  * 0 while what is in hand is not a gun (fists, a thrown weapon, a gadget)
  * or nothing is in play. Until a title says, it shows whenever it is on. */
 void  xbox_vr_set_laser_allowed(int allowed);
+/* Whether the hands are bare (the title draws fists on them, not guns): the
+ * VR menu's GUN ANGLE tips guns in the hand, and leaves fists as they are.
+ * 0 until a title says. */
+void  xbox_vr_set_bare_hands(int bare);
 
 /* The title's own HUD counter for a gun (its ammo), drawn on that gun in
  * the hand (the HUD page's AMMO ON GUN): the title draws it as it always
@@ -822,6 +826,10 @@ int  xbox_vr_wheel_open(void);
  * left (snap or smooth, as set). Once a title calls this, the turning
  * stick is no longer handed to it as its own right stick. */
 float xbox_vr_take_turn(void);
+/* A fixed gun uses the unsnapped turning stick. Sight angles in radians
+ * relative to the body's forward, positive left and up. */
+void xbox_vr_turn_stick(float *x, float *y);
+void xbox_vr_set_mounted_sight(int on, float yaw, float pitch);
 
 /* For a title that keeps its world at the console's pace itself while it
  * is drawn faster (an Xbox title steps its world at least once a frame it

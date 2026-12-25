@@ -4883,8 +4883,11 @@ static BOOL vr_2d_wild(const void *vertices, UINT stride, UINT count)
         g_vr_2d_zhi = used ? zhi : 0.0f;
         if (!used)
             return FALSE;               /* nothing drawn: none of it is known */
-        /* At the world's depths, all of it or nearly: three in four of the
-         * vertices that have a depth on the screen. Those that have none do
+        /* At the world's depths, most of it: more than half of the
+         * vertices that have a depth on the screen (three in four until a
+         * batch with a third of them nearer, 12 against 6, took
+         * TimeSplitters 2's spilt whisky onto the HUD's plane with it; a
+         * HUD's own batches have none there). Those that have none do
          * not count either way. They used to count against, so a batch of
          * flames with over a quarter of its sprites beside the camera --
          * torches to the player's left and right, where the title's
@@ -4895,7 +4898,7 @@ static BOOL vr_2d_wild(const void *vertices, UINT stride, UINT count)
          * vertices, 364 at the world's depths, z -79.14..0.96). Put back in
          * the world, a sprite beside the camera lands beside each eye, where
          * it is. */
-        g_vr_2d_depth_ok = has_z && world > 0 && world >= nearer * 3;
+        g_vr_2d_depth_ok = has_z && world > nearer;
         g_vr_2d_zmid = has_z ? (world ? (wlo + whi) * 0.5f : (zlo + zhi) * 0.5f) : 0.0f;
         g_vr_2d_zbox[0] = has_z ? (world ? wlo : zlo) : 0.0f;
         g_vr_2d_zbox[1] = has_z ? (world ? whi : zhi) : 0.0f;

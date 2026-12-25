@@ -222,6 +222,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/input_mouse)         # portable: mouse: bindings and mouse look
     add_subdirectory(tests/guest_lock_wake)     # portable: the guest lock handed to a waiting host thread
     add_subdirectory(tests/vr_eye_memo)         # portable: the VR core's kept eye matrices against worked-out ones
+    add_subdirectory(tests/vr_gun_angle)        # portable: GUN ANGLE tips the gun, its shots and its scope and nothing else
     add_subdirectory(tests/vr_menu_lock)        # portable: the VR menu's PAGE LOCK and PAGE DEFAULTS, driven by the controllers
     add_subdirectory(tests/vr_muzzle_sprite)    # portable: which screen sprites go to the gun hand as a muzzle flash
     add_subdirectory(tests/vr_screen_button)    # portable: the VR menu's button beside the virtual screen

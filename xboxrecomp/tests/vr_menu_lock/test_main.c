@@ -29,6 +29,12 @@
  * and the right-hand column say, all the way round (TEXTURE FILTER and SNAP
  * TURN once always showed 16x and Off).
  *
+ * And the stick and the pointer: a stick takes the menu from a hand that
+ * still points at it, through its shake and a slow drift, until the hand
+ * swings somewhere else or a trigger is pulled, which itself changes
+ * nothing; and the pointer's aim, steadied, shakes less than the hand and
+ * still arrives where it points.
+ *
  * The user folder is a fresh one (RECOMP_USER_DIR), so nothing kept from
  * the player's own runs is read or written.
  */
@@ -289,6 +295,107 @@ static void check_quest_pacing(void)
           !vr_clear_samples(clear, 10.0, 13.3, 1), "resolution recovery needs spare capacity");
 }
 
+/* A flat panel 1.555 m across, a metre ahead; the right hand at the middle,
+ * aimed by these angles (radians; right and down are negative). */
+static void point(double yaw, double pitch)
+{
+    VrPose at, aim[2];
+    int ok[2] = { 0, 1 };
+
+    memset(&at, 0, sizeof at);
+    at.q.w = 1.0;
+    at.p.z = -1.0;
+    memset(aim, 0, sizeof aim);
+    aim[0].q.w = 1.0;
+    aim[1].q = q_mul(q_from_yaw(yaw), q_axis_angle(v3(1, 0, 0), pitch));
+    vr_core_menu_aim(&at, 1.555f, 1.555f * VR_MENU_H / VR_MENU_W, 0.0f, aim, ok);
+}
+
+static void point_for(double yaw, double pitch, double shake, int frames)
+{
+    VrControls c;
+    int i;
+
+    memset(&c, 0, sizeof c);
+    for (i = 0; i < frames; i++) {
+        point(yaw + (i & 1 ? shake : -shake), pitch + (i & 2 ? shake : -shake));
+        frame(&c);
+    }
+}
+
+static void check_stick_and_pointer(void)
+{
+    VrControls c;
+    int i, sel, moved = 0, seen = 0;
+    float lo = 1e9f, hi = -1e9f, x;
+
+    CHECK(vr_core_menu_open(), "the menu is not open for the pointer");
+    point_for(0.0, 0.0, 0.0, 40);
+    CHECK(g_v.ptr_on, "the hand points at the panel and there is no dot");
+
+    /* The aim: steadied, a shake of 0.3 degrees each way is well under half
+     * itself at the dot, and a new aim is reached. */
+    for (i = 0; i < 60; i++) {
+        point(i & 1 ? 0.0052 : -0.0052, 0.0);
+        memset(&c, 0, sizeof c);
+        frame(&c);
+        if (i >= 20) {
+            if (g_v.ptr_x < lo) lo = g_v.ptr_x;
+            if (g_v.ptr_x > hi) hi = g_v.ptr_x;
+        }
+    }
+    CHECK(hi - lo < 0.4f * 2.0f * 0.0052f / 1.555f * VR_MENU_W, "the dot shakes by %.1f", (double)(hi - lo));
+    point_for(0.10, 0.0, 0.0, 40);
+    x = (float)((0.5 - tan(0.10) / 1.555) * VR_MENU_W);
+    CHECK(g_v.ptr_x > x - 1.0f && g_v.ptr_x < x + 1.0f, "the dot is at %.1f, not %.1f", (double)g_v.ptr_x, (double)x);
+    point_for(0.0, 0.0, 0.0, 40);
+
+    /* The stick, with the hand still pointing: each push moves one row and
+     * the highlight stays there while the hand shakes and drifts. */
+    keep_values();
+    for (i = 0; i < 6; i++) {
+        sel = g_v.sel;
+        memset(&c, 0, sizeof c);
+        c.stick_y[0] = i < 3 ? -1.0f : 1.0f;
+        point(0.0, 0.0);
+        frame(&c);
+        moved += g_v.sel != sel;
+        sel = g_v.sel;
+        point_for(0.0, 0.0, 0.012, 30);
+        CHECK(g_v.sel == sel, "the hand's shake took the highlight from the stick");
+        CHECK(!g_v.ptr_on, "the dot is there while the stick has the menu");
+    }
+    CHECK(moved == 6, "the stick moved the highlight %d times of 6 while pointed at", moved);
+    sel = g_v.sel;
+    for (i = 0; i < 360; i++) {             /* 8 degrees in five seconds */
+        point(0.14 * i / 360.0, 0.0);
+        memset(&c, 0, sizeof c);
+        frame(&c);
+        seen |= g_v.ptr_on;
+    }
+    CHECK(!seen && g_v.sel == sel, "a slow drift brought the pointer back");
+
+    /* A trigger brings it back and does nothing more. */
+    memset(&c, 0, sizeof c);
+    c.trigger[1] = 1.0f;
+    point(0.14, 0.0);
+    frame(&c);
+    CHECK(vr_core_menu_open() && changed_row() < 0, "the pull that brings the pointer back acted");
+    point_for(0.14, 0.0, 0.0, 3);
+    CHECK(g_v.ptr_on, "a trigger did not bring the pointer back");
+
+    /* So does pointing somewhere else. */
+    memset(&c, 0, sizeof c);
+    c.stick_y[1] = -1.0f;
+    point(0.14, 0.0);
+    frame(&c);
+    point_for(0.14, 0.0, 0.0, 5);
+    CHECK(!g_v.ptr_on, "the stick did not take the menu again");
+    point_for(-0.10, 0.10, 0.0, 20);
+    CHECK(g_v.ptr_on, "pointing somewhere else did not bring the pointer back");
+    CHECK(changed_row() < 0, "%s changed", g_v.label[changed_row()]);
+}
+
 int main(int argc, char **argv)
 {
     char dir[512], path[600], line[256];
@@ -308,6 +415,7 @@ int main(int argc, char **argv)
     put_env("RECOMP_VR_MENU_ADVANCED", "1");
     put_env("RECOMP_VR_SINGLE_PASS", "1");
     put_env("RECOMP_VR_MENU_LIVE", "0");
+    put_env("RECOMP_VR_POINTER_STEADY", "60");
 
     fp = fopen(path, "w");
     if (!fp)
@@ -453,6 +561,11 @@ int main(int argc, char **argv)
           value_of("Heat haze"));
     press(K_LEFT);
     CHECK(!strcmp(value_of("Heat haze"), "VR"), "HEAT HAZE did not go back (%s)", value_of("Heat haze"));
+
+    check_stick_and_pointer();
+    vr_core_menu_aim(&(VrPose){ { 0, 0, 0, 1 }, { 0, 0, 0 } }, 0, 0, 0,
+                     (VrPose[2]){ { { 0, 0, 0, 1 }, { 0, 0, 0 } }, { { 0, 0, 0, 1 }, { 0, 0, 0 } } },
+                     (int[2]){ 0, 0 });
 
     /* Saving a preset must hit disk even without a later close event. */
     CHECK(go_to("Save these to slot 1"), "cannot reach the preset save button");

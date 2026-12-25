@@ -3685,6 +3685,8 @@ static void ts2_sound_occlusion_frame(void);  /* below: sounds heard through wal
 static void ts2_fade_trace(void);   /* below: the screen effects around a death, logged */
 static void ts2_vr_fade_rect(void (*rect)(void));   /* below: the Story death's red, left out */
 
+static void ts2_turret_sight(void);
+
 static void ts2_present(void (*present)(void))
 {
     static int interp_said;
@@ -3695,6 +3697,7 @@ static void ts2_present(void (*present)(void))
         ts2_gun_faces();
         ts2_logo_vr_init();
     }
+    ts2_turret_sight();
     present();
     ts2_vr_frame();
     if (xbox_vr_enabled())
@@ -5719,10 +5722,13 @@ static uint32_t ts2_vr_player(void);
 static int ts2_vr_ok(uint32_t va, uint32_t n);
 
 static uint32_t ts2_pause_camera(uint32_t saved[3]);
+static int ts2_turret_free(uint32_t player);
 
 static void ts2_camera_update(void (*camera_update)(void))
 {
-    uint32_t saved[3], forward = xbox_vr_menu_redrawing() ? ts2_pause_camera(saved) : 0;
+    uint32_t saved[3], forward = 0;
+    if (xbox_vr_menu_redrawing() || (xbox_vr_active() && ts2_turret_free(ts2_vr_player())))
+        forward = ts2_pause_camera(saved);
     g_ts2_vr_px_scale = 0.0f;
     camera_update();
     if (forward)
@@ -6379,6 +6385,64 @@ static int ts2_vr_live(uint32_t player)
     return xbox_vr_active() && player && player == ts2_vr_player() && ts2_vr_playing();
 }
 
+/* The native mounted state (7) uses the player's yaw and pitch as the
+ * gun's bearing. State 6 still belongs to the mount animation, 8 to CCTV. */
+static float g_turret_control, g_turret_invert, g_turret_speed = 100.0f;
+static int ts2_turret_stick(uint32_t player)
+{
+    return g_turret_control > 0.5f && ts2_vr_ok(player, TS2P_STATE + 4) &&
+           TS2_MEM32(player + TS2P_STATE) == 7;
+}
+
+/* State 6 is getting on. The game turns the player onto the gun a few
+ * degrees a step (sub_001460D0) and moves to state 7 only when position,
+ * yaw and pitch are exactly the gun's (sub_0015F800). Writing the head's
+ * angles over them every frame undid each step, so the player hung in
+ * state 6 unless the head was already within a step of the gun. While
+ * getting on, as on a gun the stick aims, the game keeps the player's
+ * angles and only the camera follows the head. */
+static int ts2_turret_free(uint32_t player)
+{
+    return ts2_vr_ok(player, TS2P_STATE + 4) &&
+           (TS2_MEM32(player + TS2P_STATE) == 6 || ts2_turret_stick(player));
+}
+
+static void ts2_turret_menu(void)
+{
+    static const char *const controls[] = { "Head", "Stick" };
+    static const char *const invert[] = { "Off", "On" };
+    const int page = XBOX_VR_PAGE_WEAPONS;
+    xbox_vr_page_choice_at(page, "MOUNTED GUNS", "TURRET CONTROL", &g_turret_control, controls, 2);
+    xbox_vr_row_help_at(page, "TURRET CONTROL",
+        "Head aims as you look. Stick aims with the turning stick while you look around freely. "
+        "Release the stick to hold aim. The trigger fires as usual.");
+    xbox_vr_page_option_at(page, "TURRET STICK", "TURRET SPEED %", &g_turret_speed, 50, 200, 10);
+    xbox_vr_page_choice_at(page, "TURRET STICK", "INVERT TURRET Y", &g_turret_invert, invert, 2);
+    xbox_vr_page_shown_when(page, "TURRET STICK", &g_turret_control, 1.0f);
+    xbox_vr_row_help_at(page, "TURRET SPEED %", "Turning speed for mounted guns. Small stick movements give finer aim.");
+    xbox_vr_row_help_at(page, "INVERT TURRET Y", "Pull the stick down to raise the barrel.");
+}
+
+/* Apply once per player simulation step, before sub_00148A60 wraps and
+ * clamps both angles to this gun's stops. Leave the native look input
+ * zero so stick acceleration and the game's invert setting cannot stack. */
+static void ts2_turret_move(uint32_t player, float x, float y, float ticks)
+{
+    const float dead = 0.15f;
+    float r = sqrtf(x * x + y * y), amount, step;
+    if (!(r > dead) || !(ticks > 0.0f) || g_ts2_draw_only)
+        return;
+    amount = (fminf(1.0f, r) - dead) / (1.0f - dead);
+    step = (0.35f + 0.65f * amount) * amount / r * g_turret_speed * 0.01f *
+           fminf(4.0f, ticks) / 60.0f;
+    if (g_turret_invert > 0.5f)
+        y = -y;
+    ts2_vr_set_view(player, TS2_MEMF(player + TS2P_YAW) - 120.0f * x * step,
+                    TS2_MEMF(player + TS2P_PITCH) + 90.0f * y * step);
+}
+
+/* The same temporary camera direction gives free look while mounted.
+ * The player forward vector is restored before targeting or firing. */
 /* The normal draw-only frame is a single refresh away from a player's
  * step. During a long pause the head can turn completely round. Let the
  * first-person camera copy a fresh forward vector so the game also culls
@@ -6387,7 +6451,8 @@ static uint32_t ts2_pause_camera(uint32_t saved[3])
 {
     uint32_t player = ts2_vr_player(), forward;
     float yaw, pitch;
-    if (!g_ts2_draw_only || !player || player != g_ts2_vr_body_player ||
+    if (!player || player != g_ts2_vr_body_player ||
+        (!g_ts2_draw_only && !(ts2_turret_free(player) && ts2_vr_live(player))) ||
         !k_ts2_vr.camera || !ts2_vr_ok(TS2_MEM32(player + 8), 0x310) ||
         TS2_MEM32(k_ts2_vr.camera) != TS2_MEM32(player + 8) || ts2_cam_to_texture())
         return 0;
@@ -6416,61 +6481,15 @@ static void ts2_vr_head_view(uint32_t player)
         g_ts2_vr_body_yaw = ts2_vr_f(player + TS2P_YAW) - head_yaw * 57.29578f;
         (void)xbox_vr_take_turn();
     }
-    g_ts2_vr_body_yaw += xbox_vr_take_turn() * 57.29578f;
-    {
-        /* Research (STATUS roadmap 14: turrets turned by the hands on their
-         * handles): on a turret -- movement state 7, the turret at
-         * character+0x1444 (set by its mount, sub_0015F800, which puts the
-         * player at its +0x110), whose definition (+0x124) gives the limits
-         * the player's update clamps the view to (0x0014911F: yaw within
-         * +0x38/+0x3C of the turret's heading +0x74, pitch +0x30) -- once as
-         * it is mounted, its record and definition as floats, and every two
-         * seconds while on it, the view, the turret's heading and each hand
-         * in the world and the camera's space: what the hands' control and
-         * the hands on its handles are to be fitted to. */
-        static uint32_t on_obj;
-        static double next;
-        uint32_t chr = TS2_MEM32(player + TS2P_CHR), obj = 0;
-        if (TS2_MEM32(player + TS2P_STATE) == 7 && ts2_vr_ok(chr + 0x1444, 4))
-            obj = TS2_MEM32(chr + 0x1444);
-        if (obj && ts2_vr_ok(obj, 0x130)) {
-            double t = ts2_vr_seconds();
-            int k;
-            if (obj != on_obj) {
-                uint32_t def = TS2_MEM32(obj + 0x124);
-                fprintf(stderr, "[TS2-VR] turret %08X mounted; its record as floats:", obj);
-                for (k = 0; k < 0x130; k += 4)
-                    fprintf(stderr, "%s%X:%g", k % 0x40 ? " " : "\n[TS2-VR]   ", (unsigned)k,
-                            (double)TS2_MEMF(obj + (uint32_t)k));
-                fprintf(stderr, "\n[TS2-VR] turret definition %08X:", def);
-                for (k = 0; ts2_vr_ok(def, 0x80) && k < 0x80; k += 4)
-                    fprintf(stderr, " %X:%g", (unsigned)k, (double)TS2_MEMF(def + (uint32_t)k));
-                fprintf(stderr, "\n");
-                next = 0.0;
-            }
-            if (t >= next) {
-                float o[3], d[3], w[2][3];
-                int ok[2];
-                next = t + 2.0;
-                for (k = 0; k < 2; k++)
-                    ok[k] = ts2_vr_hand_world(player, k, 0.0f, w[k]);
-                fprintf(stderr, "[TS2-VR] %.3f on the turret: view yaw %.1f pitch %.1f, its heading %.1f; "
-                        "eye %.2f %.2f %.2f; hands (world) L %s%.2f %.2f %.2f R %s%.2f %.2f %.2f; weapon slot %d\n",
-                        t, (double)ts2_vr_f(player + TS2P_YAW), (double)ts2_vr_f(player + TS2P_PITCH),
-                        (double)TS2_MEMF(obj + 0x74), (double)ts2_vr_f(player + TS2P_EYE),
-                        (double)ts2_vr_f(player + TS2P_EYE + 4), (double)ts2_vr_f(player + TS2P_EYE + 8),
-                        ok[0] ? "" : "(lost) ", (double)w[0][0], (double)w[0][1], (double)w[0][2],
-                        ok[1] ? "" : "(lost) ", (double)w[1][0], (double)w[1][1], (double)w[1][2],
-                        ts2_vr_ok(TS2_MEM32(chr + 0x124), 0xD0) ? (int)TS2_MEM32(TS2_MEM32(chr + 0x124) + 0xCC) : -1);
-                for (k = 0; k < 2; k++)
-                    if (xbox_vr_hand_aim(k, o, d))
-                        fprintf(stderr, "[TS2-VR]   hand %d in the camera's space: %.2f %.2f %.2f, aim %.2f %.2f %.2f\n",
-                                k, (double)o[0], (double)o[1], (double)o[2], (double)d[0], (double)d[1],
-                                (double)d[2]);
-            }
-        }
-        on_obj = obj;
+    if (ts2_turret_free(player)) {
+        /* Discard any queued snap or smooth turn. The gun was already
+         * moved and clamped. Keep the body's reference heading fixed. */
+        (void)xbox_vr_take_turn();
+        TS2_MEMF(player + TS2P_SWAY_YAW) = 0;
+        TS2_MEMF(player + TS2P_SWAY_PITCH) = 0;
+        return;
     }
+    g_ts2_vr_body_yaw += xbox_vr_take_turn() * 57.29578f;
     pitch = head_pitch * 57.29578f;
     if (pitch > 89.0f) pitch = 89.0f;
     if (pitch < -89.0f) pitch = -89.0f;
@@ -6484,7 +6503,8 @@ static void ts2_vr_view_sway(void (*view_sway)(void))
     view_sway();
     if (ts2_vr_live(player)) {
         ts2_vr_head_view(player);
-        xbox_vr_set_camera_from_head(1);
+        if (!ts2_turret_free(player))  /* free look samples the pose in camera_update */
+            xbox_vr_set_camera_from_head(1);
         return;
     }
     if (ts2_vr_view_mode() == 1 && player && player == ts2_vr_player()) {
@@ -6694,6 +6714,7 @@ static void ts2_play_init(void)
         return;
     done = 1;
     if (xbox_vr_enabled() || getenv("RECOMP_VR_MENU_PREVIEW") || getenv("RECOMP_TS2_MAPGEN")) {
+        ts2_turret_menu();
         ts2_rando_menu();               /* the RANDOMIZER page (below) */
         ts2_mapgen_menu();              /* the MAPMAKER page (below) */
         xbox_vr_set_menu_tick(ts2_menu_tick);   /* the game is held while the menu is open */
@@ -8349,6 +8370,11 @@ static const char *g_rando_music_from;
 static float g_rando_armour_was[8];
 static int g_rando_armour_kept;
 
+/* Seeds typed in and the last runs kept (src/ts2_runs.h). */
+static void ts2_runs_menu(int page);
+static void ts2_runs_poll(void);
+static void ts2_runs_story(uint32_t level, uint32_t seed, int theme);
+
 static void ts2_rando_menu(void)
 {
     const char *v = getenv("RECOMP_TS2_RANDO");
@@ -8360,7 +8386,7 @@ static void ts2_rando_menu(void)
     xbox_vr_page_choice_at(1, "", "RANDOMIZER", &g_rando_on, k_rando_on, 2);
     xbox_vr_page_choice_at(1, "", "PRESET", &g_rando_preset, k_rando_presets, 4);
     xbox_vr_page_choice_at(1, "", "SEED TYPE", &g_rando_seed_type, k_rando_seed_types, 2);
-    xbox_vr_page_option_at(1, "", "SEED", &g_rando_seed, 1.0f, 999.0f, 1.0f);
+    xbox_vr_page_number_at(1, "", "SEED", &g_rando_seed, 1.0f, 999999.0f, 1.0f);
     xbox_vr_page_text(1, "", "THIS LEVEL", g_rando_said);
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "WEAPON SET", &g_rando_set, k_rando_sets, 17);
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "WEAPONS", &g_rando_weapons, k_rando_mix, 2);
@@ -8374,6 +8400,7 @@ static void ts2_rando_menu(void)
     /* Kept under a name of its own: as title_music it was MapMaker's too. */
     xbox_vr_row_saved_as("WHAT CHANGES", "MUSIC", "title_randomizer_music");
     xbox_vr_page_choice_at(1, "WHAT CHANGES", "MUSIC", &g_rando_music, k_rando_music_names, 2);
+    ts2_runs_menu(1);
     {
         /* What each row does, in the menu's right-hand column. */
         static const char *const k_help[][2] = {
@@ -9206,6 +9233,7 @@ static void ts2_rando_level_load(void (*load)(void))
     if (g_rando_live) {
         int theme = ts2_rando_set_for(g_rando_level);
         ts2_rando_twists(g_rando_level, g_rando_live_seed);
+        ts2_runs_story(g_rando_level, g_rando_live_seed, theme);
         snprintf(g_rando_said, sizeof g_rando_said, "Seed %u, %s set%s%s%s%s", g_rando_live_seed,
                  theme >= 0 ? k_rando_sets[theme + 3] : "own", g_rando_twist_said[0] ? ", " : "",
                  g_rando_twist_said, g_rando_music_from ? ", music of " : "",
@@ -9448,8 +9476,10 @@ static const uint8_t k_rando_preset_values[3][10] = {
 static void ts2_rando_poll(void)
 {
     static int last = -1;
-    int p = (int)(g_rando_preset + 0.5f), k;
+    int p, k;
 
+    ts2_runs_poll();
+    p = (int)(g_rando_preset + 0.5f);
     if (last < 0)
         last = p;                       /* as kept in vr_menu.conf */
     if (p >= 1 && p <= 3 && p != last) {
@@ -10280,7 +10310,7 @@ static const char *const k_mg_seed_types[2] = { "Random", "Fixed" };
  * under (texts 2007-2011, in that order). */
 static const char *const k_mg_themes[6] = { "Random", "Virtual", "Industrial", "Victorian", "Alien",
                                             "Gothic" };
-static const char *const k_mg_sizes[4] = { "Small", "Medium", "Large", "Huge" };
+static const char *const k_mg_sizes[5] = { "Small", "Medium", "Large", "Huge", "Giant" };
 /* What the map is mostly made of (Mixed: the weights drawn for each map),
  * and how many floors it has (Random: one to three). */
 static const char *const k_mg_styles[5] = { "Mixed", "Corridors", "Open areas", "Maze", "Rooms" };
@@ -10329,6 +10359,9 @@ static float g_mg_gun_items = 2.0f, g_mg_ammo = 2.0f, g_mg_health = 2.0f, g_mg_a
              g_mg_powerups = 1.0f, g_mg_place, g_mg_starts, g_mg_team_starts = 1.0f, g_mg_bases = 1.0f,
              g_mg_bag = 1.0f, g_mg_teleports = 1.0f, g_mg_zones = 1.0f;
 static float g_mg_music, g_mg_name_kind, g_mg_several, g_mg_keep;
+/* BEST OF: how many layouts of a seed are made, the best kept (src/ts2_mapscore.h). */
+static const char *const k_mg_bests[3] = { "First", "Three", "Ten" };
+static float g_mg_best;
 /* MADE FOR and PLAYERS set other rows (ts2_mg_preset_poll); MIRRORED and
  * FAIR STARTS are how the map is laid out and its items placed. */
 static const char *const k_mg_made_for[8] = { "Custom", "Deathmatch", "Team games", "Capture the Bag",
@@ -10340,6 +10373,7 @@ static float g_mg_made_for, g_mg_players, g_mg_mirror, g_mg_fair, g_mg_story;
 /* All of them as one job reads them, taken at the press (a row changed
  * while maps are being made changes the next press's). */
 static struct {
+    int theme, style, floors, lighting, light_fx, set, best;
     int size, loops, dead, twist, branch, braid, hall, spread, climb;
     int floor_light, light_zones, fx_kind, fx_speed, corridor_light;
     float bright;
@@ -10382,7 +10416,8 @@ static void ts2_mapgen_help(void)
                    "a different blend for each map." },
         { "FLOORS", "How many floors, joined by ramps and stairs. Random picks one to three." },
         { "SIZE", "How many tiles to aim for: about 24, 38 or 54. Huge keeps building until MapMaker's "
-                  "memory meter is nearly full." },
+                  "old limit is nearly full, Giant until the bigger one is: up to 100 tiles. In System "
+                  "Link, everyone needs a version that has Giant to play one." },
         { "MADE FOR", "Sets the game-mode rows for one kind of game: Deathmatch (starts only), Team "
                       "games (team starts, mirrored), Capture the Bag (bases too), Bag Tag (the bag), "
                       "Zones (zones and team starts, mirrored), Everything (all of them, as at "
@@ -10403,6 +10438,10 @@ static void ts2_mapgen_help(void)
         { "FAIR STARTS", "The lightest of the map's guns go beside the starts, one a start in turn "
                          "(as many as half the guns), and the heaviest go halfway between the two "
                          "teams' ends, or, with no team ends, as far from every start as they can." },
+        { "BEST OF", "How many layouts are tried for each seed. First keeps the first that works. Three or "
+                     "Ten keeps the best of that many: more ways round, fewer dead ends, starts further "
+                     "apart and guns as near to one start as to another. Ten takes about ten seconds "
+                     "longer." },
         { "LOOPS", "Corridors added at the end between open doorways, so there are more ways round. By "
                    "style uses the style's own number." },
         { "DEAD ENDS", "Corridors that lead nowhere. Shorter cuts each back by one piece; None cuts them "
@@ -10480,7 +10519,14 @@ static int ts2_mg_opt(float v, int n)
 /* The rows, as a press's job reads them. */
 static void ts2_mg_options(void)
 {
-    g_mo.size = ts2_mg_opt(g_mg_size, 4);
+    g_mo.theme = ts2_mg_opt(g_mg_theme, 6);
+    g_mo.style = ts2_mg_opt(g_mg_style, 5);
+    g_mo.floors = ts2_mg_opt(g_mg_floors, 4);
+    g_mo.lighting = ts2_mg_opt(g_mg_lighting, 8);
+    g_mo.light_fx = ts2_mg_opt(g_mg_light_fx, 3);
+    g_mo.set = ts2_mg_opt(g_mg_guns, 16);
+    g_mo.best = ts2_mg_opt(g_mg_best, 3);
+    g_mo.size = ts2_mg_opt(g_mg_size, 5);
     g_mo.loops = ts2_mg_opt(g_mg_loops, 4);
     g_mo.dead = ts2_mg_opt(g_mg_dead_ends, 3);
     g_mo.twist = ts2_mg_opt(g_mg_twist, 4);
@@ -10574,6 +10620,9 @@ static void ts2_mg_preset_poll(void)
     last_players = p;
 }
 
+#include "ts2_runs.h"
+#include "ts2_mapsize.h"
+
 static void ts2_mapgen_menu(void)
 {
     if (!k_ts2_mapgen.tiles)
@@ -10586,16 +10635,17 @@ static void ts2_mapgen_menu(void)
     xbox_vr_page_text(2, "", "Find it in", g_mg_where);    /* as written: not "Find IT IN" */
     xbox_vr_page_canvas(2, "THE LAST MAP", g_mg_shapes, &g_mg_nshapes, g_mg_caption);
     xbox_vr_page_choice_at(2, "THE MAP", "MAP SEED TYPE", &g_mg_seed_type, k_mg_seed_types, 2);
-    xbox_vr_page_option_at(2, "THE MAP", "MAP SEED", &g_mg_seed, 1.0f, 999.0f, 1.0f);
+    xbox_vr_page_number_at(2, "THE MAP", "MAP SEED", &g_mg_seed, 1.0f, 999999.0f, 1.0f);
     xbox_vr_page_choice_at(2, "THE MAP", "THEME", &g_mg_theme, k_mg_themes, 6);
     xbox_vr_page_choice_at(2, "THE MAP", "STYLE", &g_mg_style, k_mg_styles, 5);
     xbox_vr_page_choice_at(2, "THE MAP", "FLOORS", &g_mg_floors, k_mg_floor_names, 4);
-    xbox_vr_page_choice_at(2, "THE MAP", "SIZE", &g_mg_size, k_mg_sizes, 4);
+    xbox_vr_page_choice_at(2, "THE MAP", "SIZE", &g_mg_size, k_mg_sizes, 5);
     xbox_vr_page_choice_at(2, "THE MAP", "MADE FOR", &g_mg_made_for, k_mg_made_for, 8);
     xbox_vr_page_choice_at(2, "THE MAP", "PLAYERS", &g_mg_players, k_mg_players, 4);
     xbox_vr_page_choice_at(2, "THE MAP", "MIRRORED", &g_mg_mirror, k_mg_off_on, 2);
     xbox_vr_page_choice_at(2, "THE MAP", "FAIR STARTS", &g_mg_fair, k_mg_off_on, 2);
     xbox_vr_page_choice_at(2, "THE MAP", "STORY MISSION", &g_mg_story, k_mg_story, 5);
+    xbox_vr_page_choice_at(2, "LAYOUT", "BEST OF", &g_mg_best, k_mg_bests, 3);
     xbox_vr_page_choice_at(2, "LAYOUT", "LOOPS", &g_mg_loops, k_mg_loop_names, 4);
     xbox_vr_page_choice_at(2, "LAYOUT", "DEAD ENDS", &g_mg_dead_ends, k_mg_dead_names, 3);
     xbox_vr_page_choice_at(2, "LAYOUT", "TWISTING", &g_mg_twist, k_mg_lmh, 4);
@@ -10648,6 +10698,7 @@ static void ts2_mapgen_menu(void)
         for (k = 0; k < sizeof items / sizeof items[0]; k++)
             xbox_vr_page_advanced(2, "ITEMS", items[k]);
     }
+    ts2_runs_menu(2);
     ts2_maplist_menu();
     ts2_mapgen_help();
 }
@@ -11230,6 +11281,22 @@ static int ts2_mg_cost_ok(const int *types, int n)
     uint32_t s[4], third = g_ml.third;
     uint8_t seen[30];
     int i, k;
+    /* Giant: 95% of the bigger limit, and of what the level's own buffers
+     * hold (src/ts2_mapsize.h). The others keep the old one, so a seed
+     * still gives the map it gave. */
+    uint32_t most = g_mo.size == 4 ? TS2_MAP_NEW * 95 / 100 : 3325;
+
+    if (g_mo.size == 4) {
+        uint32_t real[3] = { 0, 0, 0 };
+        for (i = 0; i < g_ml.n; i++)
+            ts2_map_count((uint32_t)g_ml.t[i].type, real);
+        for (i = 0; i < n; i++)
+            ts2_map_count((uint32_t)types[i], real);
+        for (k = 0; g_ml.half && k < 3; k++)
+            real[k] *= 2;
+        if (ts2_map_share(real) > TS2_MAP_OLD * 95 / 100)
+            return 0;
+    }
 
     memcpy(s, g_ml.sum, sizeof s);
     memcpy(seen, g_ml.seen, sizeof seen);
@@ -11243,8 +11310,8 @@ static int ts2_mg_cost_ok(const int *types, int n)
     }
     if (g_ml.half)                      /* MIRRORED: the twins too, each a type already placed */
         return 2 * s[0] <= 2280 && 2 * s[1] <= 4180 && 2 * s[2] <= 190 &&
-               s[3] + third + g_ml.reserve <= 3325;
-    return s[0] <= 2280 && s[1] <= 4180 && s[2] <= 190 && s[3] + g_ml.reserve <= 3325;
+               s[3] + third + g_ml.reserve <= most;
+    return s[0] <= 2280 && s[1] <= 4180 && s[2] <= 190 && s[3] + g_ml.reserve <= most;
 }
 
 static int ts2_mg_fits(int t, int x, int z, int l, int r)
@@ -12919,7 +12986,7 @@ static void ts2_mg_lights(int set)
     };
     static const int k_npal[8] = { 1, 4, 4, 4, 4, 4, 6, 0 };
     static const float k_corridor[4] = { 0.9f, 1.0f, 0.6f, 1.25f };     /* CORRIDOR LIGHT */
-    int preset = (int)(g_mg_lighting + 0.5f), fx = (int)(g_mg_light_fx + 0.5f), i, z, at, f, groups;
+    int preset = g_mo.lighting, fx = g_mo.light_fx, i, z, at, f, groups;
     int nz[MG_LEVELS], zt[MG_LEVELS][12];
     float fxp;
     uint32_t zc[MG_LEVELS][12];
@@ -13029,7 +13096,7 @@ static void ts2_mg_put32(uint8_t *b, uint32_t v)
 static void ts2_mg_guns(uint16_t guns[5])
 {
     static const uint16_t k_default[5] = { 16, 22, 13, 10, 20 };
-    int at = (int)(g_mg_guns + 0.5f), pool[16], np = 0, t, k, n = 0;
+    int at = g_mo.set, pool[16], np = 0, t, k, n = 0;
     uint32_t set = 0;
 
     memcpy(guns, k_default, sizeof k_default);
@@ -13938,6 +14005,34 @@ static uint32_t ts2_ms_put_logic(uint8_t *buf, uint32_t len, uint32_t cap)
  * zero key -- and written as the save "MapMaker: <name>": its folder (named
  * from that as XAPI names it), SaveMeta.xbx, saveimage.xbx, anicemap.mkr.
  * 1 if written; the folder's guest path in folder. */
+/* A different map already saved here is set aside first, in DELETED on the
+ * SAVES page, so making or bringing in a map never loses one. 0 if it could
+ * not be, and the save is then not written. */
+static int ts2_mg_aside(const char *folder, const uint8_t *buf, uint32_t len)
+{
+    uint8_t old[1024];
+    char path[200];
+    uint32_t at = 0;
+    size_t got;
+    int same = 1;
+    FILE *f;
+
+    snprintf(path, sizeof path, "%s\\anicemap.mkr", folder);
+    if (!(f = xbox_guest_fopen(path, "rb")))
+        return 1;
+    while (same && (got = fread(old, 1, sizeof old, f)) > 0) {
+        same = at + got <= len && !memcmp(old, buf + at, got);
+        at += (uint32_t)got;
+    }
+    fclose(f);
+    if (same && at == len)
+        return 1;
+    same = xbox_vr_saves_trash(strrchr(folder, '\\') + 1);
+    fprintf(stderr, "[TS2] MapMaker maps: another map in %s %s\n", folder,
+            same ? "set aside first" : "could not be set aside: nothing written");
+    return same;
+}
+
 static int ts2_mg_write_save(uint8_t *buf, uint32_t len, const char *name, char *folder, size_t fn)
 {
     unsigned char digest[20], key[16];
@@ -13957,6 +14052,8 @@ static int ts2_mg_write_save(uint8_t *buf, uint32_t len, const char *name, char 
     for (c = save; *c; c++)
         h = (h * 65536u + (uint8_t)*c) % ((1ull << 48) - 59u);
     snprintf(folder, fn, "\\Device\\Harddisk0\\Partition1\\UDATA\\4553000a\\%012llX", (unsigned long long)h);
+    if (!ts2_mg_aside(folder, buf, len))
+        return 0;
     snprintf(path, sizeof path, "%s\\anicemap.mkr", folder);
     if (!(f = xbox_guest_fopen(path, "wb")))
         return 0;
@@ -14222,6 +14319,16 @@ static int ts2_ml_keep(const MlEntry *e)
     }
     safe[i] = 0;
     snprintf(to, sizeof to, "%s" ML_SEP "%s.mkr", g_ml_lib, safe[0] ? safe : e->key);
+    for (i = 2; i < 100; i++) {
+        /* another map's copy of this name is left: this one is (2), (3)... */
+        uint32_t n = 0;
+        uint8_t *was = ts2_ml_read(to, 0x4000, &n);
+        int other = was && (n != size || memcmp(was, b, n));
+        free(was);
+        if (!other)
+            break;
+        snprintf(to, sizeof to, "%s" ML_SEP "%s (%d).mkr", g_ml_lib, safe[0] ? safe : e->key, i);
+    }
     ok = (f = (FILE *)xbox_vr_files_open(to, "wb")) != NULL;
     if (ok) {
         ok = fwrite(b, 1, size, f) == size;
@@ -14602,6 +14709,9 @@ static void ts2_mg_name(uint32_t seed, char *out, size_t n)
 enum { MJ_IDLE, MJ_READ, MJ_LAYOUT, MJ_CHECK, MJ_DRESS, MJ_SAVE, MJ_DONE, MJ_FAIL };
 static struct {
     int stage, shown, attempt, n, nitems, set, style, floors, target;
+    int cand, best, chosen;             /* BEST OF: the layout being made, the best yet, whether it is that one again */
+    float best_score;
+    uint32_t rng;                       /* the first layout's stream, where it starts */
     double since;
     uint32_t seed;
     MgPak l100, l102;
@@ -14829,7 +14939,7 @@ static int ts2_mj_save(void)
                 k_mg_themes[g_mj.set + 1], k_mg_style_words[g_mj.style], g_mj.floors,
                 g_mj.floors > 1 ? "s" : "", per[0], per[1], per[2], n, types, g_mj.nitems, g_mj.modes,
                 g_mj.music, g_ml.sum[0] * 100 / 2400, g_ml.sum[1] * 100 / 4400, g_ml.sum[2] * 100 / 200,
-                (g_ml.sum[3] + g_ml.reserve) * 100 / 3500, g_mj.guns[0], g_mj.guns[1], g_mj.guns[2],
+                (g_ml.sum[3] + g_ml.reserve) * 100 / (g_mo.size == 4 ? TS2_MAP_NEW : TS2_MAP_OLD), g_mj.guns[0], g_mj.guns[1], g_mj.guns[2],
                 g_mj.guns[3], g_mj.guns[4], len + 24, folder);
     }
     return 1;
@@ -14940,10 +15050,56 @@ static void ts2_mg_draw(void)
     g_mg_nshapes = n;
 }
 
+#include "ts2_mapscore.h"
+
+static const int k_mg_best_n[3] = { 1, 3, 10 };
+
+/* The streams a layout is made from: the first one's are the seed's own, so
+ * BEST OF's First makes what the seed always made. */
+static void ts2_mj_stream(int attempt)
+{
+    uint32_t c = (uint32_t)g_mj.cand;
+    if (attempt < 0 && !c)
+        g_mg_rng = g_mj.rng;
+    else
+        g_mg_rng = ts2_rando_hash(g_mj.seed, c ? 0xBE570000u + (c << 8) + (uint32_t)(attempt + 1)
+                                               : 0x51E7u + (uint32_t)attempt);
+}
+
+/* BEST OF: a layout made (its score) or not (below 0); the next to make, or
+ * the best made again if it was not the last. 1 while there is one to lay. */
+static int ts2_mj_next(float score)
+{
+    char what[24];
+    if (!g_mo.best || g_mj.chosen)
+        return 0;
+    if (score > g_mj.best_score || !g_mj.cand) {
+        g_mj.best = g_mj.cand;
+        g_mj.best_score = score;
+    }
+    if (g_mj.cand + 1 < k_mg_best_n[g_mo.best])
+        g_mj.cand++;
+    else {
+        g_mj.chosen = 1;
+        if (g_mj.best_score < 0.0f)
+            return 0;
+        fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: layout %d of %d kept, %.1f of 100\n", g_mj.seed,
+                g_mj.best + 1, g_mj.cand + 1, (double)g_mj.best_score);
+        if (g_mj.best == g_mj.cand)
+            return 0;
+        g_mj.cand = g_mj.best;          /* its streams give the same layout again */
+    }
+    g_mj.attempt = 0;
+    snprintf(what, sizeof what, g_mj.chosen ? "Keeping number %d" : "Trying number %d", g_mj.cand + 1);
+    ts2_mj_to(MJ_LAYOUT, 0.25f + 0.4f * (float)g_mj.cand / (float)k_mg_best_n[g_mo.best], what);
+    g_mj.since -= 0.3;                  /* several of these: each shown less long */
+    return 1;
+}
+
 /* One step of the job, if the last has been shown long enough. */
 static void ts2_mj_step(void)
 {
-    static const int sizes[4] = { 24, 38, 54, MG_TILES };   /* Huge: as far as the meter lets it */
+    static const int sizes[5] = { 24, 38, 54, MG_TILES, MG_TILES };    /* Huge, Giant: as far as the meter lets them */
     int t, i, traps;
 
     if (g_mj.stage == MJ_IDLE || g_mj.stage == MJ_DONE || g_mj.stage == MJ_FAIL)
@@ -14961,18 +15117,19 @@ static void ts2_mj_step(void)
             return;
         }
         g_mg_rng = ts2_rando_hash(g_mj.seed, 0x4D41u);
-        g_mj.set = (int)(g_mg_theme + 0.5f) - 1;
+        g_mj.set = g_mo.theme - 1;
         if (g_mj.set < 0 || g_mj.set > 4)
             g_mj.set = (int)ts2_mg_rand(5);
-        g_mj.style = (int)(g_mg_style + 0.5f);
+        g_mj.style = g_mo.style;
         if (g_mj.style < 0 || g_mj.style > 4)
             g_mj.style = MG_MIXED;
-        g_mj.floors = (int)(g_mg_floors + 0.5f);
+        g_mj.floors = g_mo.floors;
         if (g_mj.floors < 1 || g_mj.floors > 3) {
             static const int k_floors[4] = { 1, 2, 2, 3 };
             g_mj.floors = k_floors[ts2_mg_rand(4)];
         }
         g_mj.target = sizes[g_mo.size];
+        g_mj.rng = g_mg_rng;
         if (!ts2_mg_pak_open(&g_mj.l100, "\\Device\\CdRom0\\data\\arcade\\l_100.pak") ||
             !ts2_mg_pak_open(&g_mj.l102, "\\Device\\CdRom0\\data\\arcade\\l_102.pak") ||
             !(g_mj.ref = ts2_mg_pak_get(&g_mj.l102, "mapmaker/builtinmaps/001.dat", &g_mj.ref_n))) {
@@ -15001,8 +15158,11 @@ static void ts2_mj_step(void)
         }
         return;
     case MJ_LAYOUT:
+        ts2_mj_stream(-1);
         g_mj.n = ts2_mg_layout(g_mj.style, g_mj.floors, g_mj.target);
         if (g_mj.n < 2) {
+            if (ts2_mj_next(-1.0f))
+                return;
             ts2_mj_fail("no layout");
             return;
         }
@@ -15010,6 +15170,8 @@ static void ts2_mj_step(void)
             char what[24];
             snprintf(what, sizeof what, "%d tiles: ways back", g_mj.n);
             ts2_mj_to(MJ_CHECK, 0.5f, what);
+            if (g_mo.best)
+                g_mj.since -= 0.3;
         }
         return;
     case MJ_CHECK:
@@ -15035,7 +15197,7 @@ static void ts2_mj_step(void)
         for (i = 0; traps != 0 && i < 4 && g_mj.attempt < MG_TRIES - 1; i++) {
             fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: %d places with no way back that could "
                     "not be joined; made again\n", g_mj.seed, traps);
-            g_mg_rng = ts2_rando_hash(g_mj.seed, 0x51E7u + (uint32_t)g_mj.attempt++);
+            ts2_mj_stream(g_mj.attempt++);
             g_mj.n = ts2_mg_layout(g_mj.style, g_mj.floors, g_mj.target);
             traps = g_mj.n < 2 ? 1 : ts2_mg_join_pits();
             if (traps == 0 && g_mo.mirror)
@@ -15048,6 +15210,8 @@ static void ts2_mj_step(void)
             g_mj.since -= 0.25;         /* the next few soon */
             return;
         }
+        if ((g_mj.n < 2 || traps != 0) && ts2_mj_next(-1.0f))
+            return;
         if (g_mj.n < 2) {
             ts2_mj_fail("no layout");
             return;
@@ -15071,6 +15235,8 @@ static void ts2_mj_step(void)
                     k_mg_style_words[g_mj.style], g_mj.floors, g_mj.target, (int)g_ml.reserve, line);
         }
         ts2_mj_to(MJ_DRESS, 0.7f, "Items, lights, name");
+        if (g_mo.best && !g_mj.chosen)
+            g_mj.since -= 0.3;
         return;
     case MJ_DRESS:
         ts2_mg_lights(g_mj.set);
@@ -15087,6 +15253,13 @@ static void ts2_mj_step(void)
             g_mg_light[g_ms.exit_tile] = 0x30FE50u << 8 | 0xFFu;   /* STORY MISSION's exit: green, */
             g_mg_fx[g_ms.exit_tile] = 3 * 4 + 1;                    /* pulsing, medium */
             g_mg_phase[g_ms.exit_tile] = 0;
+        }
+        if (g_mo.best && !g_mj.chosen) {
+            float score = ts2_mg_score(g_mj.item_type, g_mj.item_tile, g_mj.nitems, g_mj.target);
+            fprintf(stderr, "[TS2] MapMaker randomizer: seed %u: layout %d scores %.1f (%d tiles)\n", g_mj.seed,
+                    g_mj.cand + 1, (double)score, g_mj.n);
+            if (ts2_mj_next(score))
+                return;
         }
         g_mj.music = 0;                 /* the track the built-in arenas have */
         if (g_mo.music && k_ts2_mapgen.music)
@@ -15119,6 +15292,7 @@ static void ts2_mj_step(void)
             snprintf(g_mg_said, sizeof g_mg_said, "done %d of %d", g_mg_batch_at, g_mg_batch_n);
         else
             snprintf(g_mg_said, sizeof g_mg_said, "done");
+        ts2_runs_made(g_mj.seed, g_mj.name);
         ts2_mj_to(MJ_DONE, 1.0f, "Done");
         ts2_mg_draw();
         ts2_ml_scan();                  /* the new map shown in the Xbox list */
@@ -15151,6 +15325,7 @@ static void ts2_mapgen_poll(void)
         env = 2;
         g_mg_presses++;
     }
+    ts2_runs_poll();
     if (!k_ts2_mapgen.tiles)
         return;
     ts2_maplist_poll();
@@ -15161,6 +15336,7 @@ static void ts2_mapgen_poll(void)
             static const int k_batch[3] = { 1, 3, 5 };
             uint32_t seed;
             ts2_mg_options();           /* the rows as they are at the press */
+            ts2_runs_pressed();
             if (g_mg_seed_type > 0.5f)
                 seed = (uint32_t)(g_mg_seed + 0.5f);    /* FIXED: the MAP SEED row's */
             else
@@ -15174,7 +15350,7 @@ static void ts2_mapgen_poll(void)
         g_mg_batch_at = g_mg_batch_n;   /* MAKE SEVERAL stops at a map not made */
     else if (g_mj.stage == MJ_DONE && g_mg_batch_at < g_mg_batch_n && ts2_mg_now() - g_mj.since > 0.6) {
         /* MAKE SEVERAL: the next, from the next seed (FIXED) or a new one */
-        uint32_t seed = g_mg_seed_type > 0.5f ? g_mj.seed + 1u
+        uint32_t seed = g_mg_seed_type > 0.5f ? ts2_runs_next(g_mj.seed)
                       : 1000u + ts2_rando_hash(g_mj.seed, (uint32_t)g_mg_batch_at) % 999000u;
         g_mg_batch_at++;
         ts2_mj_start(seed);
@@ -15792,6 +15968,11 @@ static void ts2_vr_sticks(void (*read_sticks)(void))
         ts2_vr_ok(look, 8)) {
         TS2_MEMF(look) = 0.0f;
         TS2_MEMF(look + 4) = 0.0f;
+        if (ts2_turret_stick(player) && ts2_vr_live(player) && k_ts2_vr.ticks) {
+            float x, y;
+            xbox_vr_turn_stick(&x, &y);
+            ts2_turret_move(player, x, y, TS2_MEMF(k_ts2_vr.ticks));
+        }
     }
     if (player && player == ts2_vr_player())
         ts2_vr_cam_point(player);           /* a camera view: turned by the pointer */
@@ -15856,6 +16037,8 @@ static void ts2_vr_aim(void (*aim_update)(void))
     uint32_t player = ts2_vr_current(), arms;
 
     aim_update();
+    if (ts2_turret_free(player) && ts2_vr_live(player))
+        return;                         /* keep the mounted gun's aim */
     if (ts2_vr_live(player) && (arms = ts2_vr_arms(player)) != 0) {
         /* The main gun's hand by default; each shot is re-aimed by the hand
          * that fires it (ts2_vr_fire), for the second gun of a pair. */
@@ -16054,7 +16237,8 @@ static void ts2_vr_fire(void (*fire)(void))
      * hand 0 (the second gun) is the left controller, hand 1 the right.
      * Re-aimed just before the shot leaves; the next frame's aim update
      * puts the main gun's ray back. */
-    if (player && ts2_vr_live(player) && (hand == player + TS2P_HAND0 || hand == player + TS2P_HAND1)) {
+    if (player && ts2_vr_live(player) && !ts2_turret_free(player) &&
+        (hand == player + TS2P_HAND0 || hand == player + TS2P_HAND1)) {
         uint32_t arms = ts2_vr_arms(player);
         if (arms)
             ts2_vr_point_aim(player, arms, hand == player + TS2P_HAND0 ? XBOX_VR_HAND_LEFT
@@ -16443,7 +16627,8 @@ static void ts2_vr_shot(void (*spawn_shot)(void))
     float keep[3] = { 0, 0, 0 };
     int moved = 0, k;
 
-    if (player && ts2_vr_live(player) && TS2_MEM32(g_esp + 0x1C) == ts2_vr_arms(player)) {
+    if (player && ts2_vr_live(player) && !ts2_turret_free(player) &&
+        TS2_MEM32(g_esp + 0x1C) == ts2_vr_arms(player)) {
         uint32_t arms = ts2_vr_arms(player);
         int vr_hand = -1;
 
@@ -19023,28 +19208,23 @@ static void ts2_vr_instance_draw(void (*draw)(void), void (*batch_flush)(void))
  * camera the player looks through, or the cut-away to the other end of a
  * phone call (Chicago), which is to stay in first person. To tell the two
  * apart from the headset's log. */
-/* Research (STATUS roadmap 14, turrets by the hands): the player's
- * movement state (+0x158), the camera mode and what the character holds
- * at +0x1444 (a mounted turret, by its mount, sub_0015F800), each time
- * one of them changes, in VR. A turret used in the headset never showed
- * the head view's own turret line (state 7), so which state a turret
- * really is, and whether the head view runs on one, is to come from here.
- * At most 400 lines. */
+/* State 7 stores the turret on the character's arms, just as state 8
+ * stores the security camera. */
 static void ts2_vr_note_state(void)
 {
     static int last_state = -99, lines;
     static uint32_t last_obj = 1, last_mode = 99;
-    uint32_t player = ts2_vr_player(), chr, obj = 0, mode, type = 0;
+    uint32_t player = ts2_vr_player(), arms, obj = 0, mode, type = 0;
     int state;
 
     if (!player) {
         last_state = -99;
         return;
     }
-    chr = TS2_MEM32(player + TS2P_CHR);
+    arms = ts2_vr_arms(player);
     state = (int)TS2_MEM32(player + TS2P_STATE);
-    if (ts2_vr_ok(chr + 0x1444, 4))
-        obj = TS2_MEM32(chr + 0x1444);
+    if (arms && (state == 7 || state == 8))
+        obj = TS2_MEM32(arms + 0x1444);
     mode = k_ts2_vr.camera_mode ? TS2_MEM32(k_ts2_vr.camera_mode) : 99u;
     if ((state == last_state && obj == last_obj && mode == last_mode) || lines >= 400)
         return;
@@ -19056,7 +19236,7 @@ static void ts2_vr_note_state(void)
     lines++;
     if (ts2_vr_ok(obj, 0x10))
         type = TS2_MEM32(obj + 8);
-    fprintf(stderr, "[TS2-VR] %.3f player state %d, camera mode %u, character+0x1444 %08X (type %03X), "
+    fprintf(stderr, "[TS2-VR] %.3f player state %d, camera mode %u, arms+0x1444 %08X (type %03X), "
             "slot %d, playing %d\n", ts2_vr_seconds(), state, mode, obj, type,
             ts2_vr_arms(player) ? (int)TS2_MEM32(ts2_vr_arms(player) + TS2A_SLOT_HELD) : -1,
             ts2_vr_playing());
@@ -21464,6 +21644,20 @@ static void ts2_vr_gun_sizes(uint32_t player)
     }
 }
 
+static void ts2_turret_sight(void)
+{
+    static int shown;
+    uint32_t p = g_turret_control > 0.5f && xbox_vr_active() ? ts2_vr_player() : 0;
+    if (ts2_turret_stick(p) && ts2_vr_live(p) && p == g_ts2_vr_body_player) {
+        xbox_vr_set_mounted_sight(1, (TS2_MEMF(p + TS2P_YAW) - g_ts2_vr_body_yaw) * 0.017453292f,
+                                  TS2_MEMF(p + TS2P_PITCH) * 0.017453292f);
+        shown = 1;
+    } else if (shown) {
+        xbox_vr_set_mounted_sight(0, 0, 0);
+        shown = 0;
+    }
+}
+
 static void ts2_vr_frame(void)
 {
     if (xbox_vr_menu_redrawing())
@@ -21564,7 +21758,9 @@ static void ts2_vr_frame(void)
             else
                 ts2_vr_wheel(arms);
             ts2_vr_scope(player);
-            xbox_vr_set_laser_allowed(!g_ts2_vr_scene && ts2_vr_laser_gun(player, arms));
+            xbox_vr_set_laser_allowed(!g_ts2_vr_scene && !ts2_turret_free(player) &&
+                                      ts2_vr_laser_gun(player, arms));
+            xbox_vr_set_bare_hands(ts2_vr_fists_inst(player) != 0);
             ts2_vr_hit_haptics(arms);
         } else {
             if (g_ts2_vr_scope) {
@@ -21572,6 +21768,7 @@ static void ts2_vr_frame(void)
                 xbox_vr_set_scope(0, 60.0f, 60.0f);
             }
             xbox_vr_set_laser_allowed(0);
+            xbox_vr_set_bare_hands(0);
             ts2_vr_hit_haptics(0);
             /* The crouch's lift is kept through a pause (the paused world is
              * still drawn from the head); anything else ends it. */

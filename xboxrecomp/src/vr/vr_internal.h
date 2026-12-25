@@ -338,6 +338,7 @@ int  vr_core_menu_place_reset(void);
  * and the square of the layer to show (the half-height of the layer it
  * spans: the layer's aspect is the runtime's). */
 typedef struct VrScopeView {
+    int    mounted;                     /* sight without a handheld lens */
     int    on;
     VrPose lens;
     float  size;

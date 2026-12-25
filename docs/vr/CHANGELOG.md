@@ -3,6 +3,54 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.4.0
+
+- **Wild West**, **Notre Dame**, **Chicago** and **NeoTokyo** join local Arcade Custom
+  on both platforms, with no unlock required, in every mode but Assault: Capture
+  the Bag, BagTag, Zones, Flame Tag, Virus and the rest. See arena details: [Wild West](wild-west.md), [Notre Dame](notre-dame.md),
+  [Chicago](chicago.md), [NeoTokyo](neotokyo.md).
+- **Siberia Dam** can be played in every mode but Assault too.
+- Quest: in Arcade matches with many bots, only the nearest are drawn in full
+  detail, which takes work off the graphics chip.
+- **Randomizer and MapMaker**: seeds from 1 to 999999, typed on a keypad. The
+  last eight runs of each are kept with all their settings, to use again.
+- **MapMaker maps**: a **Giant** size, up to 100 tiles, and **Best of** three or
+  ten layouts. Making a map no longer replaces a different one of the same
+  name: the old one is set aside in Deleted on the Saves page.
+- MapMaker's editor takes bigger maps before its memory meter is full, and
+  counts what the game never checked. In System Link, everyone needs this
+  version to play a map past the old limit.
+- Liquid from shot barrels, such as Chicago's whisky, stays in the world and no
+  longer follows the view.
+- **Gun angle**: tips the gun up or down in your hand, up to 45 degrees each
+  way, for guns that point too high with the wrist held straight:
+  Weapons > Position in hand. Shots, laser and scopes follow it. 0 is as before.
+- **Mounted guns** can be aimed with the turning stick while you look around
+  freely: Weapons > Mounted guns > Turret control.
+- Getting on a **mounted gun** no longer hangs with the stick still turning you.
+  Before, it only worked if you were already facing the way the gun wanted.
+- **VR menu**: once you use a stick, it keeps the highlight until you point
+  somewhere else or pull a trigger. On PC VR the pointer is steadier. Aiming
+  guns is unchanged.
+- Arenas made from Story levels, **Siberia Dam** included, now default to that
+  level's own weapons.
+- PC VR: **Smooth movement** (Graphics page, on by default). At 72 Hz and
+  above, characters, doors and your own walking and turning are drawn between
+  the game's 60 steps a second. Before, only your head and hands moved in
+  every frame.
+- PC VR: **Extra CPU threads** (Graphics page, on by default) share the
+  game's drawing work between more processor cores, for a steadier 90 or 120.
+- PC VR: **Show on monitor** (Menu & screen page, on by default) shows what your
+  left eye sees in the game's window, for recording or for people watching.
+- PC VR: ray traced shadows, reflections and bounced light fade in and out
+  instead of switching, and one slow frame no longer turns them off. When they
+  do not fit, they wait longer before each new try.
+- PC VR: ray traced reflections and bounced light no longer draw pale streaks
+  and smudges on walls and ceilings near lamps and lit windows, as in Chicago.
+- PC VR: starting the game no longer stalls while the headset is off or not
+  showing it.
+- [Full release notes](../../release/notes/v1.4.0.md)
+
 ## 1.3.0
 
 - **Siberia Dam** joins local Arcade Custom Deathmatch and Team Deathmatch
