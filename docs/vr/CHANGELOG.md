@@ -3,6 +3,14 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## 1.4.1
+
+- Button presses are no longer missed when the game is drawn faster than its 60
+  steps a second. Reload, the quick weapon switch, crouch and a gamepad's buttons
+  could be read in a frame that only draws and be over by the next step: about
+  half of all presses at 120 Hz, a third at 90 Hz. On PC VR this happened with
+  the default settings; on Quest only with Frame rate on Full or Auto.
+
 ## 1.4.0
 
 - **Wild West**, **Notre Dame**, **Chicago** and **NeoTokyo** join local Arcade Custom

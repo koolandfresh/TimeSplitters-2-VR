@@ -855,7 +855,7 @@ int   xbox_vr_full_rate_holds(void);
  * the rest (a preset is how the frames are paced as well as the picture),
  * a slot of the player's keeps it, and the log's settings line names it. */
 void  xbox_vr_menu_rate_choice(float *value, float steady, float full, float automatic);
-/* While on, the pad the title reads (vr_core_pad) is the one it read last:
+/* While on, the pad the title reads (controller 1) is the one it read last:
  * a frame that does not step its world reads no new press, and the press
  * is not lost either -- the next step sees it. */
 void  xbox_vr_hold_pad(int on);

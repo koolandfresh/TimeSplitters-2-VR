@@ -7449,7 +7449,10 @@ void vr_core_set_controls(const VrControls *in, double now_s)
             press(i);
 }
 
-/* xbox_vr_hold_pad: what the title read last, given again while held. */
+/* xbox_vr_hold_pad: what the title read last, given again while held
+ * (xbox_vr_pad_merge). A title finds a new press by comparing one read with
+ * the one before, so a press first read in a frame that does not step its
+ * world is over by the frame that does. */
 static struct {
     int      on, have;
     uint16_t buttons;
@@ -7463,13 +7466,15 @@ void xbox_vr_set_world_paced(int on) { g_world_paced = on ? 1 : 0; }
 int  xbox_vr_world_paced(void) { return g_world_paced; }
 int  xbox_vr_full_rate_holds(void) { return vr_rt_full_rate_holds(); }
 
-void vr_core_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
+/* The pad about to be read: kept, or while held, what was kept in its place. */
+static void pad_hold(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 {
     if (S.menu_open || !g_pad_held.on || !g_pad_held.have) {
-        g_pad_held.buttons = S.buttons;
-        memcpy(g_pad_held.analog, S.analog, 8);
-        memcpy(g_pad_held.sticks, S.sticks, sizeof g_pad_held.sticks);
+        g_pad_held.buttons = *buttons;
+        memcpy(g_pad_held.analog, analog, 8);
+        memcpy(g_pad_held.sticks, sticks, sizeof g_pad_held.sticks);
         g_pad_held.have = 1;
+        return;
     }
     *buttons = g_pad_held.buttons;
     memcpy(analog, g_pad_held.analog, 8);
@@ -10076,12 +10081,15 @@ void xbox_vr_pad_merge(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
 {
     int i;
 
-    if (!S.active)
+    if (!S.active) {
+        g_pad_held.have = 0;
         return;
+    }
     if (xbox_vr_menu_redrawing()) {
         *buttons = 0;
         memset(analog, 0, 8);
         memset(sticks, 0, 4 * sizeof *sticks);
+        g_pad_held.have = 0;            /* nothing from before the menu is given again after it */
         return;
     }
     *buttons |= S.buttons;
@@ -10091,6 +10099,7 @@ void xbox_vr_pad_merge(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4])
     for (i = 0; i < 4; i++)
         if (S.sticks[i])
             sticks[i] = S.sticks[i];
+    pad_hold(buttons, analog, sticks);
 }
 
 int xbox_vr_prepare_device(void)

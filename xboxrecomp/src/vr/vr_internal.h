@@ -371,8 +371,6 @@ int  vr_core_menu_preview_view(VrMenuView *out, int page, int sel);
 int  vr_core_menu_shot_pending(void);
 int  vr_core_menu_take_shot(void);
 int  vr_core_menu_quit(void);           /* QUIT GAME confirmed in the VR menu */
-/* The pad the title reads while VR runs: the controllers, mapped. */
-void vr_core_pad(uint16_t *buttons, uint8_t analog[8], int16_t sticks[4]);
 /* Settings that the runtime reads. */
 float vr_core_hud_distance(void);
 float vr_core_hud_height_deg(void);
