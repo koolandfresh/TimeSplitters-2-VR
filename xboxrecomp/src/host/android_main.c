@@ -363,6 +363,51 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
     (*env)->ReleaseStringUTFChars(env, jvalue, value);
 }
 
+/* ---- nothing can be drawn --------------------------------------------- */
+
+static void *cannot_draw_thread(void *arg)
+{
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject act = (jobject)SDL_GetAndroidActivity();
+
+    if (env && act) {
+        jclass cls = (*env)->GetObjectClass(env, act);
+        jmethodID m = (*env)->GetMethodID(env, cls, "cannotDraw", "(Ljava/lang/String;)V");
+        if (m) {
+            jstring s = (*env)->NewStringUTF(env, (const char *)arg);
+            (*env)->CallVoidMethod(env, act, m, s);
+        }
+        if ((*env)->ExceptionCheck(env))
+            (*env)->ExceptionClear(env);
+    }
+    return NULL;
+}
+
+/* The renderer or the headset's session could not be made. A desktop title
+ * runs on without its window; here that is a game that is only heard, that
+ * nothing on the screen can close. So the setup screen says `why`
+ * (RecompActivity.cannotDraw) and the process ends. Does not return. */
+void android_cannot_draw(const char *why)
+{
+    extern void xbox_HostExit(const char *);
+    static volatile int once;
+    pthread_t th;
+
+    if (__sync_lock_test_and_set(&once, 1))
+        for (;;)
+            pause();
+    fprintf(stderr, "[ANDROID] closing: %s\n", why);
+    fflush(NULL);
+    /* Asked from a thread of its own: the caller may be one of the title's. */
+    if (pthread_create(&th, NULL, cannot_draw_thread, (void *)why) == 0)
+        pthread_join(th, NULL);
+    /* The activity ends this process once the setup screen is asked for;
+     * this is for when it could not. The log's last lines get out as well. */
+    usleep(2500 * 1000);
+    xbox_HostExit("nothing can be drawn");
+    _exit(0);
+}
+
 __attribute__((visibility("default")))
 int SDL_main(int argc, char *argv[])
 {

@@ -3,6 +3,20 @@
 What each public build of TimeSplitters 2 VR changes. It starts with the
 first public build; the history before it is not published.
 
+## Quest 2 test (1.4.1-quest2-test1)
+
+A preliminary test for the Quest 2 and the Quest Pro. It has not been run on
+either headset yet; a short run on a Quest 3 set to draw the same way worked.
+
+- The game can draw on the Quest 2 and the Quest Pro. Their graphics driver is
+  Vulkan 1.1 and the game needed 1.3, so there was sound and no picture. On these
+  headsets it now draws in a way their driver supports. The Quest 3 and Quest 3S
+  draw as before.
+- No anti-aliasing on the Quest 2 and the Quest Pro: their driver lacks what it
+  is made with.
+- If the graphics cannot start, the game closes and says so, instead of playing
+  on with only sound.
+
 ## 1.4.1
 
 - Button presses are no longer missed when the game is drawn faster than its 60

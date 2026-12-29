@@ -51,6 +51,7 @@ import java.util.List;
 public class SetupActivity extends Activity {
     static final String PREFS = "xboxrecomp";
     static final String KEY_GAME = "game_dir";
+    static final String KEY_PROBLEM = "problem";          // RecompActivity.cannotDraw
     private static final int MAX_DEPTH = 4;
     private static final int PICK_FOLDER = 1, PICK_IMAGE = 2;
 
@@ -63,7 +64,47 @@ public class SetupActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         UpdateCheck.start(this);                          // in the background (UpdateCheck.java)
-        String saved =getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GAME, null);
+        String problem = getIntent() != null ? getIntent().getStringExtra(KEY_PROBLEM) : null;
+        if (problem != null) {
+            showProblem(problem);
+            return;
+        }
+        begin();
+    }
+
+    /* The game closed because it could not draw: what it said, where its log
+     * is, and another try. */
+    private void showProblem(String problem) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(Theme.background());
+        scroll.setFillViewport(true);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        int pad = dp(32);
+        box.setPadding(pad, pad, pad, pad);
+        scroll.addView(box);
+        box.addView(Theme.text(this, "The game had to close", 28, Theme.TEXT, true));
+        TextView what = Theme.text(this, problem, 18, Theme.WARN, false);
+        what.setPadding(0, dp(14), 0, dp(14));
+        box.addView(what);
+        TextView log = Theme.text(this, "The log says what went wrong:\n"
+                                  + "Android/data/" + getPackageName() + "/files/xboxrecomp.log",
+                                  14, Theme.TEXT_DIM, false);
+        log.setPadding(0, 0, 0, dp(18));
+        box.addView(log);
+        LinearLayout.LayoutParams lp = wide();
+        lp.setMargins(dp(6), dp(6), dp(6), dp(6));
+        View again = button("Try again", "Start the game once more", v -> begin());
+        box.addView(again, lp);
+        box.addView(button("Close", "Leave the game", v -> finishAndRemoveTask()),
+                    new LinearLayout.LayoutParams(lp));
+        setContentView(scroll);
+        again.requestFocus();
+    }
+
+    private void begin() {
+        String saved = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_GAME, null);
         // A disc image chosen before and deleted since: the game unpacked
         // from it is still here (BuildActivity.imageGone), so it goes on.
         if (hasGame(saved) || BuildActivity.imageGone(this, saved, bootXbe())) {

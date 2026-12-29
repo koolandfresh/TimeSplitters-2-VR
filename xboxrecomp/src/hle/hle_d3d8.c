@@ -1149,6 +1149,12 @@ static void shadow_create(uint32_t pp_va)
     if (FAILED(hr) || !g_shadow) {
         fprintf(stderr, "[HLE-D3D8] shadow: CreateDevice failed (0x%08lX)\n", (unsigned long)hr);
         g_shadow = NULL;
+#if defined(__ANDROID__)
+        {
+            extern void android_cannot_draw(const char *why);
+            android_cannot_draw("The game could not start its graphics on this device.");
+        }
+#endif
         shadow_window_close(hwnd);
         return;
     }

@@ -383,6 +383,8 @@ folder on a PC) or an environment variable `RECOMP_<NAME>` in upper case.
 | `vr_refresh` | 120 on a Quest (its preset's), else 90 | 72, 90 or 120 Hz. The game runs at 60, which only 120 holds evenly: at 72 and 90 Hz a title frame is shown for one headset frame and for two by turns. A headset that does not list 120 Hz has it switched off in its own settings (the log says so) |
 | `vr_eye_scale` | 1.0 on a Quest (its preset's), else 1.2 | Of the runtime's recommended eye size |
 | `RECOMP_VR_DEVICE` | (found) | `quest2`, `quest3` or `none`: which headset's preset is this one's own. Found from the headset's model otherwise (`[VR] headset:` in the log): a Quest Pro goes with the Quest 2, a Quest 3S and any newer Meta headset with the Quest 3 |
+| `RECOMP_VK_API11` | 0 | `1` draws the way the Quest 2 and the Quest Pro are drawn (Vulkan 1.1 and extensions, in render passes) on any headset, to try it there |
+| `RECOMP_VK_REFUSE` | 0 | `1` makes the graphics fail to start, to see the game close and say so |
 | `vr_single_pass` | 1 | The game's own frame draws both eyes (multiview); 0 draws the frame again for each eye and for the HUD |
 | `vr_rerender` | 0 | (`vr_single_pass 0` only) Draw both eyes again for every headset frame instead of letting the compositor re-project the second |
 | `vr_gun_detect` | 1 | Take 3D draws through a much nearer near plane than the world's as the gun (the game's own gun tags work either way) |

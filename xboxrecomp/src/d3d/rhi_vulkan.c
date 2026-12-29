@@ -12,6 +12,10 @@
  *    sets cached for the frame with the constant buffers as dynamic
  *    offsets (bind_descriptors), or push descriptors
  *    (RECOMP_VK_PUSH_DESCRIPTORS=1, the old way).
+ *  - A Vulkan 1.1 driver with the extensions those came from is taken too
+ *    (V.vk11, "Vulkan 1.1" below): the Quest 2's and the Quest Pro's, which
+ *    have all of it but dynamic rendering, so there a scope is a render
+ *    pass and a framebuffer. RECOMP_VK_API11=1 draws that way on any device.
  *  - HLSL goes to SPIR-V through DXC (rhi_vulkan_dxc.cpp), after the same
  *    d3d8_hlsl_note the D3D11 backend calls.
  *  - The RHI's binding model looks immediate; the pipeline is found or
@@ -280,9 +284,17 @@ typedef struct {
     VkCommandBuffer side[2];
     uint32_t        nside;
     int             side_begun;
+    /* Vulkan 1.1 (V.vk11): a render pass cannot begin in a secondary
+     * command buffer, so there the side lists are primaries and the frame's
+     * own commands are cut where one is played: `cmd` is the part being
+     * recorded, `done` what goes before it, in order. One part otherwise. */
+    VkCommandBuffer part[3];
+    uint32_t        npart;
+    VkCommandBuffer done[4];
+    uint32_t        ndone;
 } Frame;
 
-enum { T_BUFFER, T_IMAGE, T_VIEW, T_SAMPLER, T_MODULE };
+enum { T_BUFFER, T_IMAGE, T_VIEW, T_SAMPLER, T_MODULE, T_FRAMEBUFFER };
 typedef struct {
     int      kind;
     uint64_t serial;
@@ -350,6 +362,8 @@ static struct {
      * one (0 none: a side list's scope, or past PT_MAX). */
     const char              *tag;
     uint32_t                 scope_pt;
+    int                      vk11;          /* driven through Vulkan 1.1 and extensions */
+    int                      feat_store_none;   /* a pass may leave an attachment unstored */
     int                      feat_msrtss;   /* VK_EXT_multisampled_render_to_single_sampled */
     uint32_t                 scope_msaa;    /* the open scope's samples, so drawn; 0 none */
     int                      validation;
@@ -581,7 +595,10 @@ static VkFormat vk_format(RhiFormat f)
     case RHI_FORMAT_B5G5R5A1_UNORM:     return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     case RHI_FORMAT_B8G8R8A8_UNORM:     return VK_FORMAT_B8G8R8A8_UNORM;
     case RHI_FORMAT_B8G8R8X8_UNORM:     return VK_FORMAT_B8G8R8A8_UNORM;   /* alpha forced in views */
-    case RHI_FORMAT_B4G4R4A4_UNORM:     return VK_FORMAT_A4R4G4B4_UNORM_PACK16;
+    /* Core only in 1.3, and the Quest 2 has no VK_EXT_4444_formats: there the
+     * same bits under a 1.0 name, put in order in views. */
+    case RHI_FORMAT_B4G4R4A4_UNORM:     return V.vk11 ? VK_FORMAT_R4G4B4A4_UNORM_PACK16
+                                                      : VK_FORMAT_A4R4G4B4_UNORM_PACK16;
     default:                            return VK_FORMAT_UNDEFINED;
     }
 }
@@ -672,11 +689,15 @@ static void audit_formats(void)
 
 /* A handle the GPU may still be reading goes here with the serial of the
  * next submission; it is destroyed once that submission has finished. */
+static void fb_forget(VkImageView v);
+
 static void trash(int kind, uint64_t h, VmaAllocation a)
 {
     Trash *t;
     if (!h)
         return;
+    if (kind == T_VIEW)
+        fb_forget((VkImageView)h);      /* Vulkan 1.1: the framebuffers made with it */
     if (V.ntrash == V.trash_cap) {
         uint32_t cap = V.trash_cap ? V.trash_cap * 2 : 256;
         Trash *n = realloc(V.trash, cap * sizeof *n);
@@ -700,6 +721,7 @@ static void destroy_now(const Trash *t)
     case T_VIEW:    vkDestroyImageView(V.dev, (VkImageView)t->h, NULL); break;
     case T_SAMPLER: vkDestroySampler(V.dev, (VkSampler)t->h, NULL); break;
     case T_MODULE:  vkDestroyShaderModule(V.dev, (VkShaderModule)t->h, NULL); break;
+    case T_FRAMEBUFFER: vkDestroyFramebuffer(V.dev, (VkFramebuffer)t->h, NULL); break;
     }
 }
 
@@ -1147,6 +1169,8 @@ static void begin_recording(void)
     vkResetCommandPool(V.dev, f->pool, 0);
     f->nside = 0;                       /* the side lists went with the pool */
     f->side_begun = 0;
+    f->npart = f->ndone = 0;
+    f->cmd = f->part[0];
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(f->cmd, &bi);
     if (V.ts_pool) {
@@ -1187,8 +1211,9 @@ static void submit(VkSemaphore signal)
 {
     Frame *f = &V.frames[V.fi];
     VkSemaphoreSubmitInfo waits[1], signals[2];
-    VkCommandBufferSubmitInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO };
+    VkCommandBufferSubmitInfo cbi[5];
     VkSubmitInfo2 si = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+    uint32_t i, ncb = 0;
 
     if (!V.recording)
         begin_recording();
@@ -1215,9 +1240,14 @@ static void submit(VkSemaphore signal)
 
     memset(waits, 0, sizeof waits);
     memset(signals, 0, sizeof signals);
-    cbi.commandBuffer = f->cmd;
-    si.commandBufferInfoCount = 1;
-    si.pCommandBufferInfos = &cbi;
+    memset(cbi, 0, sizeof cbi);
+    for (i = 0; i < f->ndone; i++)
+        cbi[ncb++].commandBuffer = f->done[i];
+    cbi[ncb++].commandBuffer = f->cmd;
+    for (i = 0; i < ncb; i++)
+        cbi[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    si.commandBufferInfoCount = ncb;
+    si.pCommandBufferInfos = cbi;
     if (SC.wait_pending) {
         waits[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         waits[0].semaphore = f->acquire;
@@ -1379,6 +1409,7 @@ static void destroy_swapchain_views(void)
 {
     uint32_t i;
     for (i = 0; i < SC.count; i++) {
+        fb_forget(SC.views[i]);
         if (SC.views[i]) vkDestroyImageView(V.dev, SC.views[i], NULL);
         if (SC.done[i]) vkDestroySemaphore(V.dev, SC.done[i], NULL);
         SC.views[i] = VK_NULL_HANDLE;
@@ -1539,6 +1570,307 @@ static VkFormat image_format(const RhiImage *img)
     return img->swapchain ? SC.format : img->format;
 }
 
+/* ---- Vulkan 1.1: render passes and framebuffers ----------------------------------------------
+ *
+ * The Quest 2's and the Quest Pro's drivers are Vulkan 1.1 (1.1.295, driver
+ * 512.819) with extensions for all this renderer takes from later versions
+ * but dynamic rendering. There a scope is a render pass (VK_KHR_create_
+ * renderpass2) and a framebuffer, both made on first use and kept. The
+ * scope itself is decided in begin_rendering as ever: these only say it
+ * another way, so the two ways draw the same.
+ *
+ * A pipeline is made with the pass that loads and stores everything; it may
+ * be used in any pass that differs from it only in how it loads and stores
+ * (render pass compatibility), which is what RpKey's last fields are. */
+typedef struct {
+    VkFormat color, depth;              /* VK_FORMAT_UNDEFINED: none */
+    uint32_t samples, view_mask, fdm;
+    uint32_t clear_c, clear_d, clear_s; /* cleared as the pass begins; loaded otherwise */
+    uint32_t keep_d;                    /* the depth and stencil not stored */
+} RpKey;
+
+static struct { RpKey k; VkRenderPass rp; } g_rp[128];
+static uint32_t g_nrp;
+
+typedef struct {
+    VkImageView   c, d, m;              /* colour, depth, density map */
+    VkRenderPass  rp;                   /* the pass it was made with: the compatible one */
+    uint32_t      w, h;
+    VkFramebuffer fb;
+} FbEntry;
+
+static FbEntry *g_fb;
+static uint32_t g_nfb, g_fb_cap;
+
+static VkRenderPass rp_make(const RpKey *k)
+{
+    VkAttachmentDescription2 a[3];
+    VkAttachmentReference2 rc = { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
+    VkAttachmentReference2 rd = { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2 };
+    VkSubpassDescription2 sp = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 };
+    VkRenderPassCreateInfo2 ci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2 };
+    VkRenderPassFragmentDensityMapCreateInfoEXT fi = {
+        VK_STRUCTURE_TYPE_RENDER_PASS_FRAGMENT_DENSITY_MAP_CREATE_INFO_EXT };
+    VkRenderPass rp = VK_NULL_HANDLE;
+    uint32_t n = 0;
+    VkResult r;
+
+    memset(a, 0, sizeof a);
+    if (k->color) {
+        a[n].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        a[n].format = k->color;
+        a[n].samples = (VkSampleCountFlagBits)k->samples;
+        a[n].loadOp = k->clear_c ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        a[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[n].initialLayout = a[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rc.attachment = n++;
+        rc.layout = VK_IMAGE_LAYOUT_GENERAL;
+        rc.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        sp.colorAttachmentCount = 1;
+        sp.pColorAttachments = &rc;
+    }
+    if (k->depth) {
+        VkAttachmentStoreOp store = k->keep_d ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        int st = has_stencil(k->depth);
+        a[n].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        a[n].format = k->depth;
+        a[n].samples = (VkSampleCountFlagBits)k->samples;
+        a[n].loadOp = k->clear_d ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        a[n].storeOp = store;
+        a[n].stencilLoadOp = !st ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                           : k->clear_s ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        a[n].stencilStoreOp = st ? store : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[n].initialLayout = a[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rd.attachment = n++;
+        rd.layout = VK_IMAGE_LAYOUT_GENERAL;
+        rd.aspectMask = aspect_of(k->depth);
+        sp.pDepthStencilAttachment = &rd;
+    }
+    if (k->fdm) {
+        a[n].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        a[n].format = VK_FORMAT_R8G8_UNORM;
+        a[n].samples = VK_SAMPLE_COUNT_1_BIT;
+        a[n].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        a[n].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a[n].initialLayout = a[n].finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+        fi.fragmentDensityMapAttachment.attachment = n++;
+        fi.fragmentDensityMapAttachment.layout = VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+        ci.pNext = &fi;
+    }
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.viewMask = k->view_mask;
+    ci.attachmentCount = n;
+    ci.pAttachments = a;
+    ci.subpassCount = 1;
+    ci.pSubpasses = &sp;
+    r = vkCreateRenderPass2(V.dev, &ci, NULL, &rp);
+    if (r != VK_SUCCESS) {
+        static int said;
+        if (said++ < 10)
+            fprintf(stderr, "[RHI] vulkan: a render pass could not be made (%d): colour %d, depth %d, "
+                    "%u samples, views 0x%X, foveation %u\n", (int)r, (int)k->color, (int)k->depth,
+                    k->samples, k->view_mask, k->fdm);
+        return VK_NULL_HANDLE;
+    }
+    return rp;
+}
+
+static VkRenderPass rp_get(const RpKey *k)
+{
+    static uint32_t last;
+    uint32_t i;
+
+    if (last < g_nrp && !memcmp(&g_rp[last].k, k, sizeof *k))
+        return g_rp[last].rp;
+    for (i = 0; i < g_nrp; i++)
+        if (!memcmp(&g_rp[i].k, k, sizeof *k)) {
+            last = i;
+            return g_rp[i].rp;
+        }
+    if (g_nrp == sizeof g_rp / sizeof g_rp[0]) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[RHI] vulkan: more kinds of render pass than there is room for; "
+                    "their draws are skipped\n");
+        return VK_NULL_HANDLE;
+    }
+    g_rp[g_nrp].k = *k;
+    if ((g_rp[g_nrp].rp = rp_make(k)) == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    last = g_nrp++;
+    return g_rp[last].rp;
+}
+
+/* The pass a pipeline or framebuffer is made with: everything loaded and
+ * stored, compatible with every other way of beginning and ending it. */
+static VkRenderPass rp_plain(VkFormat color, VkFormat depth, uint32_t samples, uint32_t view_mask,
+                             uint32_t fdm)
+{
+    RpKey k;
+    memset(&k, 0, sizeof k);
+    k.color = color;
+    k.depth = depth;
+    k.samples = samples ? samples : 1;
+    k.view_mask = view_mask;
+    k.fdm = fdm ? 1 : 0;
+    return rp_get(&k);
+}
+
+/* A view is going: the framebuffers made with it go after the last
+ * submission that can have used them. */
+static void fb_forget(VkImageView v)
+{
+    uint32_t i = 0;
+
+    if (v == VK_NULL_HANDLE)
+        return;
+    while (i < g_nfb) {
+        if (g_fb[i].c == v || g_fb[i].d == v || g_fb[i].m == v) {
+            VkFramebuffer fb = g_fb[i].fb;
+            g_fb[i] = g_fb[--g_nfb];
+            trash(T_FRAMEBUFFER, (uint64_t)fb, NULL);
+        } else {
+            i++;
+        }
+    }
+}
+
+static VkFramebuffer fb_get(VkRenderPass rp, VkImageView c, VkImageView d, VkImageView m,
+                            uint32_t w, uint32_t h)
+{
+    static uint32_t last;
+    VkFramebufferCreateInfo ci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    VkImageView at[3];
+    FbEntry *e;
+    uint32_t i, n = 0;
+
+#define FB_IS(e_) ((e_)->c == c && (e_)->d == d && (e_)->m == m && (e_)->rp == rp && \
+                   (e_)->w == w && (e_)->h == h)
+    if (last < g_nfb && FB_IS(&g_fb[last]))
+        return g_fb[last].fb;
+    for (i = 0; i < g_nfb; i++)
+        if (FB_IS(&g_fb[i])) {
+            last = i;
+            return g_fb[i].fb;
+        }
+#undef FB_IS
+    if (g_nfb == g_fb_cap) {
+        uint32_t cap = g_fb_cap ? g_fb_cap * 2 : 64;
+        FbEntry *p = realloc(g_fb, cap * sizeof *p);
+        if (!p)
+            return VK_NULL_HANDLE;
+        g_fb = p;
+        g_fb_cap = cap;
+    }
+    if (c) at[n++] = c;
+    if (d) at[n++] = d;
+    if (m) at[n++] = m;
+    ci.renderPass = rp;
+    ci.attachmentCount = n;
+    ci.pAttachments = at;
+    ci.width = w;
+    ci.height = h;
+    ci.layers = 1;                      /* with multiview, the view mask says which */
+    e = &g_fb[g_nfb];
+    e->c = c;
+    e->d = d;
+    e->m = m;
+    e->rp = rp;
+    e->w = w;
+    e->h = h;
+    if (vkCreateFramebuffer(V.dev, &ci, NULL, &e->fb) != VK_SUCCESS) {
+        static int said;
+        if (said++ < 10)
+            fprintf(stderr, "[RHI] vulkan: a %ux%u framebuffer could not be made\n", w, h);
+        return VK_NULL_HANDLE;
+    }
+    last = g_nfb++;
+    return e->fb;
+}
+
+static void rp_destroy_all(void)
+{
+    uint32_t i;
+    for (i = 0; i < g_nfb; i++)
+        vkDestroyFramebuffer(V.dev, g_fb[i].fb, NULL);
+    for (i = 0; i < g_nrp; i++)
+        vkDestroyRenderPass(V.dev, g_rp[i].rp, NULL);
+    free(g_fb);
+    g_fb = NULL;
+    g_nfb = g_fb_cap = g_nrp = 0;
+    memset(g_rp, 0, sizeof g_rp);
+}
+
+/* The format a view is drawn in: its own (an sRGB image of a headset's is
+ * drawn through a UNORM view), or its image's. */
+static VkFormat target_format(const RhiView *v)
+{
+    return v->format ? v->format : image_format(v->image);
+}
+
+/* begin_rendering's scope as a render pass. The framebuffer is as large as
+ * the attachments, whatever part is drawn, so dynamic resolution makes no
+ * new ones. */
+static int rp_begin(const RhiView *c, const RhiView *d, VkImageView cv, VkImageView dv,
+                    const VkRenderingInfo *ri, VkImageAspectFlags clear_d)
+{
+    VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    VkSubpassBeginInfo sb = { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO };
+    VkClearValue cl[3];
+    VkImageView map = V.scope_fdm ? V.fdm.view : VK_NULL_HANDLE;
+    VkRenderPass plain;
+    RpKey k;
+    uint32_t n = 0, w, h;
+
+    memset(&k, 0, sizeof k);
+    memset(cl, 0, sizeof cl);
+    k.samples = c ? c->image->desc.samples : d->image->desc.samples;
+    if (!k.samples)
+        k.samples = 1;
+    k.view_mask = ri->viewMask;
+    k.fdm = V.scope_fdm ? 1 : 0;
+    if (c) {
+        k.color = target_format(c);
+        k.clear_c = ri->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        cl[n++] = ri->pColorAttachments[0].clearValue;
+    }
+    if (d) {
+        k.depth = d->image->format;
+        k.clear_d = (clear_d & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+        k.clear_s = has_stencil(k.depth) && (clear_d & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+        k.keep_d = V.scope_keep_d ? 1 : 0;
+        cl[n++] = ri->pDepthAttachment->clearValue;
+    }
+    if (map)
+        n++;
+    w = c ? c->width : d->width;
+    h = c ? c->height : d->height;
+    if (c && d) {
+        if (d->width < w) w = d->width;
+        if (d->height < h) h = d->height;
+    }
+    plain = rp_plain(k.color, k.depth, k.samples, k.view_mask, k.fdm);
+    if (plain == VK_NULL_HANDLE || (bi.renderPass = rp_get(&k)) == VK_NULL_HANDLE ||
+        (bi.framebuffer = fb_get(plain, cv, dv, map, w, h)) == VK_NULL_HANDLE)
+        return 0;
+    bi.renderArea = ri->renderArea;
+    bi.clearValueCount = n;
+    bi.pClearValues = cl;
+    sb.contents = VK_SUBPASS_CONTENTS_INLINE;
+    vkCmdBeginRenderPass2(cmd(), &bi, &sb);
+    return 1;
+}
+
+static void rp_end(void)
+{
+    VkSubpassEndInfo se = { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
+    vkCmdEndRenderPass2(cmd(), &se);
+}
+
 /* ---- rendering scopes (section 4.8) -------------------------------------------------------- */
 
 /* Ends the open scope, if there is one, and nothing else. */
@@ -1548,7 +1880,10 @@ static void scope_close(const char *why)
 
     if (!V.rendering)
         return;
-    vkCmdEndRendering(cmd());
+    if (V.vk11)
+        rp_end();
+    else
+        vkCmdEndRendering(cmd());
     if (!g_side_on) {
         pt_end(cmd(), V.scope_pt);
         V.scope_pt = 0;
@@ -1750,7 +2085,8 @@ static int begin_rendering(void)
             if (di->dk_n >= 32)
                 dk_epoch(di);
             V.scope_dk = (int)di->dk_n++;
-            V.scope_keep_d = !g_begin_writes && !(di->dk_prev & (1u << V.scope_dk)) && depth_keep_on();
+            V.scope_keep_d = !g_begin_writes && !(di->dk_prev & (1u << V.scope_dk)) &&
+                             V.feat_store_none && depth_keep_on();
         }
     }
     if (c) {
@@ -1843,7 +2179,18 @@ static int begin_rendering(void)
     }
     if (!g_side_on)
         V.scope_pt = pt_begin(cmd(), V.tag ? V.tag : "the scene");
-    vkCmdBeginRendering(cmd(), &ri);
+    if (!V.vk11) {
+        vkCmdBeginRendering(cmd(), &ri);
+    } else if (!rp_begin(c, d, cv, dv, &ri, clear_d)) {
+        if (!g_side_on) {
+            pt_end(cmd(), V.scope_pt);
+            V.scope_pt = 0;
+        }
+        V.scope_keep_d = 0;
+        V.scope_dk = -1;
+        V.scope_fdm = 0;
+        return 0;
+    }
     V.rendering = 1;
     V.scope_c = c;
     V.scope_d = d;
@@ -2255,7 +2602,21 @@ static void side_play(void)
     end_rendering();                    /* the frame's scope: a list is played outside any */
     cb = cmd();
     full_barrier(cb);
-    {
+    if (V.vk11) {
+        /* The list is a primary of its own: the frame's commands end here,
+         * the list goes after them, and the rest is recorded in the next
+         * part. All of them are one submission, in this order, and a
+         * barrier holds across them as it does inside one. */
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        uint32_t k = pt_begin(cb, "the HUD's side list");
+        vkEndCommandBuffer(cb);
+        f->done[f->ndone++] = cb;
+        f->done[f->ndone++] = side;
+        f->cmd = cb = f->part[++f->npart];
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        pt_end(cb, k);
+    } else {
         uint32_t k = pt_begin(cb, "the HUD's side list");
         vkCmdExecuteCommands(cb, 1, &side);
         pt_end(cb, k);
@@ -2484,6 +2845,19 @@ static VkResult create_native_surface(const RhiNativeWindow *nw)
 }
 #endif
 
+/* Drawn with Vulkan 1.1 and extensions on a device that has more: asked for,
+ * to try the Quest 2's way of drawing on another, or because the instance
+ * could only be made for 1.1 (create_instance). */
+static int g_instance11;
+
+static int api11_forced(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = env_on("RECOMP_VK_API11");
+    return on || g_instance11;
+}
+
 static int create_instance(int want_validation, const void *window)
 {
     const char *layer = "VK_LAYER_KHRONOS_validation";
@@ -2521,7 +2895,7 @@ static int create_instance(int want_validation, const void *window)
         exts[next++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     app.pApplicationName = "xboxrecomp";
     app.pEngineName = "xboxrecomp";
-    app.apiVersion = VK_API_VERSION_1_3;
+    app.apiVersion = api11_forced() ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = next;
     ici.ppEnabledExtensionNames = exts;
@@ -2537,7 +2911,16 @@ static int create_instance(int want_validation, const void *window)
     }
     if (g_xr_set) {
         void *inst = NULL;
-        if (g_xr.create_instance(g_xr.ctx, &ici, (void *)vkGetInstanceProcAddr, &inst) != 0 || !inst) {
+        int made = g_xr.create_instance(g_xr.ctx, &ici, (void *)vkGetInstanceProcAddr, &inst) == 0 && inst;
+        if (!made && app.apiVersion > VK_API_VERSION_1_1) {
+            /* A runtime whose newest Vulkan is older may refuse it. */
+            fprintf(stderr, "[RHI] vulkan: no instance for 1.3 from the XR runtime; asking for 1.1\n");
+            app.apiVersion = VK_API_VERSION_1_1;
+            inst = NULL;
+            made = g_xr.create_instance(g_xr.ctx, &ici, (void *)vkGetInstanceProcAddr, &inst) == 0 && inst;
+            g_instance11 = made;
+        }
+        if (!made) {
             fprintf(stderr, "[RHI] vulkan: the XR runtime could not make the instance\n");
             return -1;
         }
@@ -2582,6 +2965,45 @@ static int ci_contains(const char *hay, const char *needle)
     return 0;
 }
 
+/* Whether this device can be drawn with, and which way: 0, or -1. */
+static int device_version_ok(void)
+{
+    static const char *const need[] = {
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+    };
+    uint32_t i;
+    int ok = 1;
+
+    V.vk11 = 0;
+    if (env_on("RECOMP_VK_REFUSE")) {   /* to see what the app does then */
+        fprintf(stderr, "[RHI] vulkan: %s refused (RECOMP_VK_REFUSE=1)\n", V.props.deviceName);
+        return -1;
+    }
+    if (V.props.apiVersion >= VK_API_VERSION_1_3 && !api11_forced())
+        return 0;
+    if (V.props.apiVersion < VK_API_VERSION_1_1) {
+        fprintf(stderr, "[RHI] vulkan: %s is Vulkan %u.%u; this backend needs 1.3, or 1.1 with "
+                "extensions\n", V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+                VK_API_VERSION_MINOR(V.props.apiVersion));
+        return -1;
+    }
+    for (i = 0; i < sizeof need / sizeof need[0]; i++)
+        if (!has_device_ext(need[i])) {
+            fprintf(stderr, "[RHI] vulkan: %s is Vulkan %u.%u without %s, which this backend needs there\n",
+                    V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+                    VK_API_VERSION_MINOR(V.props.apiVersion), need[i]);
+            ok = 0;
+        }
+    if (!ok)
+        return -1;
+    V.vk11 = 1;
+    fprintf(stderr, "[RHI] vulkan: drawn with Vulkan 1.1 and extensions, in render passes%s\n",
+            g_instance11 ? " (the instance is 1.1's)" : api11_forced() ? " (RECOMP_VK_API11=1)" : "");
+    return 0;
+}
+
 static int pick_physical_device(void)
 {
     VkPhysicalDevice pds[8];
@@ -2601,7 +3023,7 @@ static int pick_physical_device(void)
         V.pd = (VkPhysicalDevice)pd;
         vkGetPhysicalDeviceProperties(V.pd, &V.props);
         fprintf(stderr, "[RHI] vulkan: the XR runtime's device: %s\n", V.props.deviceName);
-        return V.props.apiVersion >= VK_API_VERSION_1_3 ? 0 : -1;
+        return device_version_ok();
     }
     VKCHECK(vkEnumeratePhysicalDevices(V.instance, &n, pds), "vkEnumeratePhysicalDevices");
     if (!n) {
@@ -2639,10 +3061,48 @@ static int pick_physical_device(void)
         pick = (uint32_t)wanted;
     V.pd = pds[pick];
     vkGetPhysicalDeviceProperties(V.pd, &V.props);
-    if (V.props.apiVersion < VK_API_VERSION_1_3) {
-        fprintf(stderr, "[RHI] vulkan: %s is Vulkan %u.%u; this backend needs 1.3\n",
-                V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
-                VK_API_VERSION_MINOR(V.props.apiVersion));
+    return device_version_ok();
+}
+
+/* Vulkan 1.1: the calls this renderer makes by their later core names, as
+ * the extensions they came from name them. Taken even where the core name
+ * answers (RECOMP_VK_API11), so that what is tried is what the Quest 2
+ * runs. */
+static int alias_calls11(void)
+{
+    vkCmdPipelineBarrier2 = vkCmdPipelineBarrier2KHR;
+    vkQueueSubmit2 = vkQueueSubmit2KHR;
+    vkCmdWriteTimestamp2 = vkCmdWriteTimestamp2KHR;
+    vkWaitSemaphores = vkWaitSemaphoresKHR;
+    vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
+    vkResetQueryPool = vkResetQueryPoolEXT;     /* may be missing: V.feat_query_reset */
+    vkCreateRenderPass2 = vkCreateRenderPass2KHR;
+    vkCmdBeginRenderPass2 = vkCmdBeginRenderPass2KHR;
+    vkCmdEndRenderPass2 = vkCmdEndRenderPass2KHR;
+    vkCmdSetCullMode = vkCmdSetCullModeEXT;
+    vkCmdSetFrontFace = vkCmdSetFrontFaceEXT;
+    vkCmdSetPrimitiveTopology = vkCmdSetPrimitiveTopologyEXT;
+    vkCmdSetViewportWithCount = vkCmdSetViewportWithCountEXT;
+    vkCmdSetScissorWithCount = vkCmdSetScissorWithCountEXT;
+    vkCmdBindVertexBuffers2 = vkCmdBindVertexBuffers2EXT;
+    vkCmdSetDepthTestEnable = vkCmdSetDepthTestEnableEXT;
+    vkCmdSetDepthWriteEnable = vkCmdSetDepthWriteEnableEXT;
+    vkCmdSetDepthCompareOp = vkCmdSetDepthCompareOpEXT;
+    vkCmdSetStencilTestEnable = vkCmdSetStencilTestEnableEXT;
+    vkCmdSetStencilOp = vkCmdSetStencilOpEXT;
+    vkCmdSetDepthBiasEnable = vkCmdSetDepthBiasEnableEXT;
+    vkCmdSetPrimitiveRestartEnable = vkCmdSetPrimitiveRestartEnableEXT;
+    /* None of this backend's in 1.1: a call left behind stops here. */
+    vkCmdBeginRendering = NULL;
+    vkCmdEndRendering = NULL;
+    if (!vkCmdPipelineBarrier2 || !vkQueueSubmit2 || !vkCmdWriteTimestamp2 || !vkWaitSemaphores ||
+        !vkGetSemaphoreCounterValue || !vkCreateRenderPass2 || !vkCmdBeginRenderPass2 ||
+        !vkCmdEndRenderPass2 || !vkCmdSetCullMode || !vkCmdSetFrontFace || !vkCmdSetPrimitiveTopology ||
+        !vkCmdSetViewportWithCount || !vkCmdSetScissorWithCount || !vkCmdBindVertexBuffers2 ||
+        !vkCmdSetDepthTestEnable || !vkCmdSetDepthWriteEnable || !vkCmdSetDepthCompareOp ||
+        !vkCmdSetStencilTestEnable || !vkCmdSetStencilOp || !vkCmdSetDepthBiasEnable ||
+        !vkCmdSetPrimitiveRestartEnable) {
+        fprintf(stderr, "[RHI] vulkan: the driver lists its extensions but not all of their calls\n");
         return -1;
     }
     return 0;
@@ -2672,7 +3132,18 @@ static int create_device(void)
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     /* Anti-aliasing for a target that stays single-sampled (a headset's
      * scene, which much reads mid-frame): see begin_rendering. */
-    int msrtss_ext = has_device_ext(VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME);
+    int msrtss_ext = !V.vk11 && has_device_ext(VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME);
+    /* Vulkan 1.1 (V.vk11): each feature by its own struct, since the ones
+     * that gather a version's came with 1.2. */
+    VkPhysicalDeviceMultiviewFeatures mv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
+    VkPhysicalDeviceSynchronization2Features sy = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES };
+    VkPhysicalDeviceHostQueryResetFeatures qr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
+    VkPhysicalDeviceScalarBlockLayoutFeatures sl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT e1 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT e2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
+    int qr_ext = has_device_ext(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    int sl_ext = has_device_ext(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
     {
         /* For the bandwidth work: what this driver
          * offers to read an attachment in its pass or end one without a
@@ -2694,7 +3165,7 @@ static int create_device(void)
     }
     VkPhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT have_ms = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_FEATURES_EXT };
     VkPhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT fms = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_FEATURES_EXT };
-    const char *exts[8];
+    const char *exts[32];
     uint32_t next = 0;
     int border_ext = has_device_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     /* A portability driver (MoltenVK) lists VK_KHR_portability_subset and
@@ -2742,15 +3213,45 @@ static int create_device(void)
         have_ms.pNext = have13.pNext;
         have13.pNext = &have_ms;
     }
+    if (V.vk11) {
+        /* The same chain with those structs in the place of the versions'. */
+        have.pNext = &mv;
+        mv.pNext = &tl;
+        tl.pNext = &sy;
+        sy.pNext = &e1;
+        e1.pNext = &e2;
+        e2.pNext = have13.pNext;
+        if (qr_ext) {
+            qr.pNext = e2.pNext;
+            e2.pNext = &qr;
+        }
+        if (sl_ext) {
+            sl.pNext = e2.pNext;
+            e2.pNext = &sl;
+        }
+    }
     vkGetPhysicalDeviceFeatures2(V.pd, &have);
+    if (V.vk11) {
+        have11.multiview = mv.multiview;
+        have12.timelineSemaphore = tl.timelineSemaphore;
+        have12.hostQueryReset = qr_ext && qr.hostQueryReset;
+        have12.scalarBlockLayout = sl_ext && sl.scalarBlockLayout;
+        have13.synchronization2 = sy.synchronization2;
+        if (!sy.synchronization2 || !tl.timelineSemaphore || !e1.extendedDynamicState ||
+            !e2.extendedDynamicState2) {
+            fprintf(stderr, "[RHI] vulkan: %s lacks synchronization2, timeline semaphores or "
+                            "extended dynamic state\n", V.props.deviceName);
+            return -1;
+        }
+    }
     /* Of the portability subset's gaps, one reaches this renderer: a
      * sampler's LOD bias (D3DTSS_MIPMAPLODBIAS), which Metal has no per-
      * sampler equivalent for. It is left at zero there, said once at the
      * first sampler that asks. The rest (triangle fans, point fill, the
      * tessellation modes) are things the renderer never asks for. */
     V.feat_lod_bias = !portability || have_ps.samplerMipLodBias;
-    if (!have13.dynamicRendering || !have13.synchronization2 || !have13.maintenance4 ||
-        !have12.timelineSemaphore) {
+    if (!V.vk11 && (!have13.dynamicRendering || !have13.synchronization2 || !have13.maintenance4 ||
+                    !have12.timelineSemaphore)) {
         fprintf(stderr, "[RHI] vulkan: %s lacks dynamic rendering, synchronization2, "
                         "maintenance4 or timeline semaphores\n", V.props.deviceName);
         return -1;
@@ -2810,6 +3311,53 @@ static int create_device(void)
         exts[next++] = VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME;
         V.feat_msrtss = 1;
     }
+    V.feat_store_none = 1;              /* core in 1.3 */
+    if (V.vk11) {
+        /* What was asked for above, by the extensions' own structs, and the
+         * extensions themselves. */
+        void *more = f13.pNext;         /* the border colour's and the density map's */
+        mv.multiview = f11.multiview;
+        mv.multiviewGeometryShader = mv.multiviewTessellationShader = VK_FALSE;
+        e2.extendedDynamicState2LogicOp = e2.extendedDynamicState2PatchControlPoints = VK_FALSE;
+        f2.pNext = &mv;
+        mv.pNext = &tl;
+        tl.pNext = &sy;
+        sy.pNext = &e1;
+        e1.pNext = &e2;
+        e2.pNext = more;
+        if (V.feat_query_reset) {
+            qr.pNext = e2.pNext;
+            e2.pNext = &qr;
+            exts[next++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
+        }
+        if (f12.scalarBlockLayout) {
+            sl.pNext = e2.pNext;
+            e2.pNext = &sl;
+            exts[next++] = VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME;
+        }
+        exts[next++] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME;
+        exts[next++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
+        exts[next++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+        exts[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+        exts[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
+        if (has_device_ext(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
+            exts[next++] = VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
+        V.feat_store_none = 0;
+        {
+            static const char *const none[] = {
+                "VK_QCOM_render_pass_store_ops", "VK_EXT_load_store_op_none", "VK_KHR_load_store_op_none",
+            };
+            for (i = 0; i < 3 && !V.feat_store_none; i++)
+                if (has_device_ext(none[i])) {
+                    exts[next++] = none[i];
+                    V.feat_store_none = 1;
+                }
+        }
+        fprintf(stderr, "[RHI] vulkan: 1.1's extensions: multiview %s, foveation %s, border colours %s, "
+                "visibility tests %s, a pass without a depth store %s\n",
+                f11.multiview ? "yes" : "no", V.feat_fdm ? "yes" : "no", V.feat_border ? "yes" : "no",
+                V.feat_query_reset ? "yes" : "no", V.feat_store_none ? "yes" : "no");
+    }
     fprintf(stderr, "[RHI] vulkan: multisampled render to single sampled %s\n",
             V.feat_msrtss ? "on (anti-aliasing for the targets that ask)"
                           : msrtss_ext ? "listed, not usable" : "not offered");
@@ -2829,6 +3377,8 @@ static int create_device(void)
         VKCHECK(vkCreateDevice(V.pd, &dci, NULL, &V.dev), "vkCreateDevice");
     }
     volkLoadDevice(V.dev);
+    if (V.vk11 && alias_calls11() != 0)
+        return -1;
     vkGetDeviceQueue(V.dev, V.qfamily, 0, &V.queue);
     if (V.feat_fdm) {
         VkPhysicalDeviceFragmentDensityMapPropertiesEXT fp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT };
@@ -2859,7 +3409,7 @@ static int create_allocator(void)
     memset(&ai, 0, sizeof ai);
     fn.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
     fn.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
-    ai.vulkanApiVersion = VK_API_VERSION_1_3;
+    ai.vulkanApiVersion = V.vk11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
     ai.physicalDevice = V.pd;
     ai.device = V.dev;
     ai.instance = V.instance;
@@ -3118,9 +3668,10 @@ static int create_frames(void)
         VKCHECK(vkCreateCommandPool(V.dev, &pci, NULL, &V.frames[i].pool), "command pool");
         ai.commandPool = V.frames[i].pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        ai.commandBufferCount = 1;
-        VKCHECK(vkAllocateCommandBuffers(V.dev, &ai, &V.frames[i].cmd), "command buffer");
-        ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        ai.commandBufferCount = V.vk11 ? 3 : 1;
+        VKCHECK(vkAllocateCommandBuffers(V.dev, &ai, V.frames[i].part), "command buffer");
+        V.frames[i].cmd = V.frames[i].part[0];
+        ai.level = V.vk11 ? VK_COMMAND_BUFFER_LEVEL_PRIMARY : VK_COMMAND_BUFFER_LEVEL_SECONDARY;
         ai.commandBufferCount = 2;
         if (vkAllocateCommandBuffers(V.dev, &ai, V.frames[i].side) != VK_SUCCESS)
             V.frames[i].side[0] = V.frames[i].side[1] = VK_NULL_HANDLE;   /* no side list */
@@ -3440,6 +3991,7 @@ static void v_device_destroy(void)
             free(V.pipes[i]);
         }
     free(V.pipes);
+    rp_destroy_all();
     for (i = 0; i < FRAMES; i++) {
         Frame *f = &V.frames[i];
         for (k = 0; k < f->ring.n; k++)
@@ -4506,6 +5058,12 @@ static RhiView *v_view_create(RhiImage *img, uint32_t kind, const RhiViewDesc *d
         /* The formats Vulkan has no exact twin for (section 4.9). */
         if (rf == RHI_FORMAT_A8_UNORM) {
             ci.components.r = ci.components.g = ci.components.b = VK_COMPONENT_SWIZZLE_ZERO;
+            ci.components.a = VK_COMPONENT_SWIZZLE_R;
+        } else if (rf == RHI_FORMAT_B4G4R4A4_UNORM && V.vk11) {
+            /* a r g b from the high bits down, read as r g b a (vk_format) */
+            ci.components.r = VK_COMPONENT_SWIZZLE_G;
+            ci.components.g = VK_COMPONENT_SWIZZLE_B;
+            ci.components.b = VK_COMPONENT_SWIZZLE_A;
             ci.components.a = VK_COMPONENT_SWIZZLE_R;
         } else if (rf == RHI_FORMAT_B8G8R8X8_UNORM) {
             ci.components.a = VK_COMPONENT_SWIZZLE_ONE;
@@ -5604,8 +6162,17 @@ static Pipe *build_pipeline(const PipeKey *key)
     gci.pColorBlendState = &cb;
     gci.pDynamicState = &dy;
     gci.layout = V.pipe_layout;
-    if (key->fdm)
+    if (V.vk11) {
+        gci.pNext = NULL;
+        gci.renderPass = rp_plain(key->color, key->depth, key->samples, key->view_mask, key->fdm);
+        if (gci.renderPass == VK_NULL_HANDLE) {
+            if (linked)
+                vkDestroyShaderModule(V.dev, linked, NULL);
+            return p;                   /* no pipeline: its draws are skipped */
+        }
+    } else if (key->fdm) {
         gci.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_DENSITY_MAP_ATTACHMENT_BIT_EXT;
+    }
     {
         /* A pipeline for an anti-aliased scope says so (begin_rendering). */
         static VkMultisampledRenderToSingleSampledInfoEXT mi;

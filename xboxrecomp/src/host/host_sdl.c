@@ -15,6 +15,9 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -667,6 +670,15 @@ static void dispatch_event(const SDL_Event *e)
 {
     host_window *w = &g_window;
 
+#if defined(__ANDROID__)
+    /* The activity is going (SDLActivity.onDestroy): the process goes with
+     * it, whether or not it has a window, or the sound would play on. */
+    if (!g_window_open && e->type == SDL_EVENT_QUIT) {
+        fprintf(stderr, "[HOST] the activity is closing, with no window open\n");
+        fflush(NULL);
+        _exit(0);
+    }
+#endif
     if (!g_window_open)
         return;
     switch (e->type) {

@@ -17,7 +17,7 @@ I first bought TS2 on release, nearly 25 years ago (actually, I may have rented 
 ## Features
 
 Features:
-- Stereo 3D in-game on Quest 3 and Quest 2 (tested mainly on Quest 3)
+- Stereo 3D in-game on Quest 3; Quest 2 and Quest Pro support is a preliminary test and has not been run on either yet
 - Full PCVR version available with enhanced lighting and raytracing
 - Motion control for guns, including dual wielding and gun melee
 - Head tracking and room-scale movement

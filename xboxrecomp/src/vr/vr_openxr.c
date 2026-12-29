@@ -709,6 +709,9 @@ static int hook_create_device(void *ctx, void *pd, const void *dci, void *gipa, 
 }
 
 static int create_session(void);
+#if defined(__ANDROID__)
+void android_cannot_draw(const char *why);      /* src/host/android_main.c; does not return */
+#endif
 
 static void hook_device_ready(void *ctx, void *instance, void *pd, void *device,
                               uint32_t qfamily, uint32_t qindex)
@@ -726,8 +729,12 @@ static void hook_device_ready(void *ctx, void *instance, void *pd, void *device,
          ? "single pass: the title's own frame draws both eyes (multiview)"
          : rhi_vulkan_multiview() ? "the eyes are drawn again from each frame's kept draws (vr_single_pass 0)"
                                   : "the device has no multiview: the eyes are drawn again from each frame's kept draws");
-    if (!create_session())
-        LOGF("[VR] no session: the game runs, but nothing reaches the headset\n");
+    if (!create_session()) {
+        LOGF("[VR] no session: nothing would reach the headset\n");
+#if defined(__ANDROID__)
+        android_cannot_draw("The headset's VR system did not accept the game's graphics.");
+#endif
+    }
 }
 
 int vr_rt_prepare_device(void)
@@ -751,6 +758,10 @@ int vr_rt_prepare_device(void)
 
 void vr_rt_device_failed(void)
 {
+#if defined(__ANDROID__)
+    /* A window behind an immersive activity is never seen. */
+    android_cannot_draw("The game could not start its graphics on this headset.");
+#endif
     rhi_vulkan_set_xr_hooks(NULL);
     X.wanted = 0;
 }

@@ -1,5 +1,6 @@
 package org.xboxrecomp.app;
 
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -47,6 +48,24 @@ public class RecompActivity extends SDLActivity implements GameMenu.Host {
         }
         super.onCreate(state);
         menu = new GameMenu(this, this);
+    }
+
+    /* The engine could not draw (android_main.c, android_cannot_draw; called
+     * on a thread of its own): the setup screen says so, in this activity's
+     * place, and this process ends. */
+    public void cannotDraw(String why) {
+        runOnUiThread(() -> {
+            try {
+                Intent i = new Intent(this, SetupActivity.class);
+                i.putExtra(SetupActivity.KEY_PROBLEM, why);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(i);
+            } catch (Exception e) {
+                Log.e("xboxrecomp", "cannot show the setup screen: " + e);
+            }
+            new Handler(Looper.getMainLooper()).postDelayed(
+                () -> android.os.Process.killProcess(android.os.Process.myPid()), 1000);
+        });
     }
 
     @Override

@@ -229,6 +229,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/vr_screen_button)    # portable: the VR menu's button beside the virtual screen
     add_subdirectory(tests/hle_state_gate)      # portable: the states polled before a draw, with the comparison on
     add_subdirectory(tests/hle_device_thread)   # portable: the device thread's queue, waits and stretches
+    add_subdirectory(tests/rhi_eyes)            # two-eye drawing, either Vulkan way (run by hand)
     if(NOT WIN32)
         add_subdirectory(tests/host_window)     # needs a display; run by hand
         add_subdirectory(tests/audio_output)    # muted; skips with no device
